@@ -13,7 +13,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::export::build_model_artifacts;
-use super::process::{sanitize_stem, simulate_element, simulate_wafer, WaferParams};
+use super::pdk::{generate_pdk, pdk_summary, PdkTarget};
+use super::process::{
+    sanitize_stem, simulate_element_with_materials, simulate_wafer_with_materials, WaferParams,
+};
 use super::model::TechError;
 use super::store::TechStore;
 
@@ -238,7 +241,8 @@ pub fn execute_job(
             "INFO",
             "Расчёт производства уединённого элемента (Deal–Grove, LSS, диффузия, thermal budget)…",
         )?;
-        let element = simulate_element(&route, &batch, &steps)?;
+        let materials = store.list_materials()?;
+        let element = simulate_element_with_materials(&route, &batch, &steps, &materials)?;
 
         let total = element.steps.len();
         for step in &element.steps {
@@ -282,7 +286,7 @@ pub fn execute_job(
 
         store.append_log(job_id, "INFO", "Расчёт по всей пластине (раскрой, CP-карта, выход)…")?;
         let wafer_params = WaferParams::for_device(&element.device, batch.diameter_mm);
-        let wafer = simulate_wafer(&route, &batch, &steps, &wafer_params)?;
+        let wafer = simulate_wafer_with_materials(&route, &batch, &steps, &wafer_params, &materials)?;
         store.append_log(
             job_id,
             "INFO",
@@ -350,11 +354,39 @@ pub fn execute_job(
             &wafer_json,
         )?;
 
+        // PDK для топологических САПР: Cadence Virtuoso и Tanner EDA.
+        for target in [PdkTarget::Virtuoso, PdkTarget::Tanner] {
+            let bundle = generate_pdk(target, device, &route)?;
+            let bundle_dir = artifacts_dir.join(format!("{stem}_{}", bundle.directory));
+            bundle.write_to(&bundle_dir)?;
+            let manifest = bundle
+                .files
+                .iter()
+                .map(|f| {
+                    format!(
+                        "===== {} =====\n{}\n",
+                        f.path, f.content
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let manifest_path = artifacts_dir.join(format!("{stem}_{}.txt", bundle.directory));
+            std::fs::write(&manifest_path, &manifest)?;
+            store.append_log(job_id, "INFO", &format!("{}", pdk_summary(&bundle)))?;
+            store.add_artifact(
+                job_id,
+                target.dir_name(),
+                &format!("{stem}_{}.txt", bundle.directory),
+                &bundle_dir.display().to_string(),
+                &manifest,
+            )?;
+        }
+
         store.append_log(
             job_id,
             "INFO",
             &format!(
-                "Артефакты: {} (модуль {}), {} (subckt {}), {}, {}",
+                "Артефакты: {} (модуль {}), {} (subckt {}), {}, {}, PDK Virtuoso/Tanner",
                 va_path.display(),
                 artifacts.module_name,
                 sp_path.display(),

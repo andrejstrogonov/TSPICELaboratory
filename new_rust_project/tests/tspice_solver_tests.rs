@@ -245,7 +245,14 @@ fn tech_store_substrate_ladder_and_crud() {
 
     let store = TechStore::in_memory().expect("open in-memory store");
     let routes = store.list_routes().expect("seed routes");
-    assert_eq!(routes.len(), substrate_presets().len());
+    assert!(routes.len() >= substrate_presets().len());
+    for kind in DeviceKind::ALL {
+        assert!(
+            routes.iter().any(|r| r.device_kind == kind.as_str()),
+            "нет маршрута для семейства {}",
+            kind.as_str()
+        );
+    }
     let diameters: Vec<f64> = substrate_presets().iter().map(|p| p.diameter_mm).collect();
     assert_eq!(diameters, vec![25.0, 50.0, 100.0, 150.0, 200.0, 300.0, 450.0]);
 
@@ -292,6 +299,7 @@ fn tech_store_substrate_ladder_and_crud() {
             dose_cm2: 0.0,
             energy_kev: 0.0,
             notes: "unit-test".into(),
+            material_id: None,
         })
         .expect("create op");
     let mut updated = OperationInput {
@@ -303,6 +311,7 @@ fn tech_store_substrate_ladder_and_crud() {
         dose_cm2: 0.0,
         energy_kev: 0.0,
         notes: "unit-test".into(),
+        material_id: None,
     };
     store.update_operation(op.id, &updated).expect("update op");
     let fetched = store.get_operation(op.id).expect("get op").expect("op exists");
@@ -320,6 +329,7 @@ fn tech_store_substrate_ladder_and_crud() {
         .create_route(&RouteInput {
             name: "Тестовый маршрут".into(),
             substrate_size_id: "si450".into(),
+            device_kind: String::new(),
             wafer_count: 13,
             description: "unit-test".into(),
             operation_ids: ops.clone(),
@@ -335,6 +345,7 @@ fn tech_store_substrate_ladder_and_crud() {
             &RouteInput {
                 name: "Тестовый маршрут 2".into(),
                 substrate_size_id: "si25".into(),
+                device_kind: "hemt".into(),
                 wafer_count: 10,
                 description: "updated".into(),
                 operation_ids: ops[..2].to_vec(),
@@ -342,6 +353,7 @@ fn tech_store_substrate_ladder_and_crud() {
         )
         .expect("update route");
     assert_eq!(route.diameter_mm, 25.0);
+    assert_eq!(route.device_kind, "hemt");
     assert_eq!(store.route_steps(route.id).expect("steps2").len(), 2);
 
     // CRUD партии
@@ -530,7 +542,7 @@ fn tech_job_execution_produces_valid_artifacts() {
         let logs = store.list_logs(job.id).expect("logs");
         assert!(logs.len() > 5);
         let artifacts = store.list_artifacts(job.id).expect("artifacts");
-        assert_eq!(artifacts.len(), 4);
+        assert_eq!(artifacts.len(), 6);
         for a in &artifacts {
             assert!(std::path::Path::new(&a.path).exists(), "artifact file {}", a.path);
             match a.kind.as_str() {
@@ -548,9 +560,317 @@ fn tech_job_execution_produces_valid_artifacts() {
                     assert!(a.content.contains("\"map_lines\""));
                     assert!(a.content.contains("\"yield_pct\""));
                 }
+                "pdk_virtuoso" => {
+                    assert!(a.content.contains("techfile.tf"));
+                    assert!(a.content.contains("build_oa_pdk.il"));
+                    assert!(a.content.contains("corners.scs"));
+                }
+                "pdk_tanner" => {
+                    assert!(a.content.contains("setup_layers.tcl"));
+                    assert!(a.content.contains("corners.lib"));
+                    assert!(a.content.contains("testbench.sp"));
+                }
                 other => panic!("неожиданный артефакт {other}"),
             }
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tech_all_device_families_stepwise_audit() {
+    use tspice_solver::tech::{
+        build_model_artifacts, simulate_element, simulate_wafer, validate_spice, validate_verilog_a,
+        Batch, TechStore, WaferParams, OPERATION_KINDS,
+    };
+
+    let store = TechStore::in_memory().expect("store");
+    let ops = store.list_operations().expect("ops");
+    let op_kinds: std::collections::BTreeSet<String> =
+        ops.iter().map(|o| o.kind.clone()).collect();
+    let missing_ops: Vec<&str> = OPERATION_KINDS
+        .iter()
+        .copied()
+        .filter(|k| !op_kinds.contains(*k))
+        .collect();
+    println!("missing seeded op kinds: {missing_ops:?}");
+
+    let route = store.list_routes().expect("routes").into_iter().next().expect("route");
+    let steps = store.route_steps(route.id).expect("steps");
+    let batch = Batch {
+        id: 0,
+        lot: "AUDIT".into(),
+        route_id: route.id,
+        route_name: route.name.clone(),
+        diameter_mm: route.diameter_mm,
+        wafer_count: 25,
+        substrate: "Si (100)".into(),
+        status: "calc".into(),
+        created_at: 0,
+        updated_at: 0,
+    };
+
+    let seeded_kinds: std::collections::BTreeSet<String> = store
+        .list_routes()
+        .expect("routes")
+        .into_iter()
+        .map(|r| r.device_kind)
+        .collect();
+
+    let mut failures = Vec::new();
+    for kind in DeviceKind::ALL {
+        let mut r = route.clone();
+        r.device_kind = kind.as_str().to_string();
+        let res = simulate_element(&r, &batch, &steps).and_then(|element| {
+            let a = build_model_artifacts(&element.device)?;
+            validate_verilog_a(&a.verilog_a)
+                .map_err(|e| tspice_solver::tech::TechError::Artifact(format!("VA {kind:?}: {e}")))?;
+            validate_spice(&a.spice)
+                .map_err(|e| tspice_solver::tech::TechError::Artifact(format!("SP {kind:?}: {e}")))?;
+            let params = WaferParams::for_device(&element.device, batch.diameter_mm);
+            simulate_wafer(&r, &batch, &steps, &params).map(|_| ())
+        });
+        if let Err(e) = res {
+            failures.push(format!("{}: {e}", kind.as_str()));
+        }
+    }
+    println!("stepwise failures: {failures:?}");
+
+    let missing_kinds: Vec<&str> = DeviceKind::ALL
+        .iter()
+        .map(|k| k.as_str())
+        .filter(|k| !seeded_kinds.contains(*k))
+        .collect();
+    println!("seeded route families: {seeded_kinds:?}");
+    println!("families without seeded route: {missing_kinds:?}");
+    println!("families without seeded route: {missing_kinds:?}");
+    assert!(missing_ops.is_empty() && failures.is_empty() && missing_kinds.is_empty());
+}
+
+#[test]
+fn tech_materials_crud_and_process_effect() {
+    use tspice_solver::tech::{
+        simulate_element, simulate_element_with_materials, Batch, MaterialInput, TechStore,
+    };
+
+    let store = TechStore::in_memory().expect("store");
+    let mats = store.list_materials().expect("materials");
+    assert!(mats.len() >= 20, "материалов: {}", mats.len());
+    for slug in ["si", "sio2", "hfo2", "sic_4h", "gan", "gaas", "inp", "cu", "al", "diamond"] {
+        assert!(
+            store.get_material_by_slug(slug).expect("lookup").is_some(),
+            "нет материала {slug}"
+        );
+    }
+
+    // CRUD материала.
+    let input = MaterialInput {
+        slug: "test_oxide".into(),
+        name: "Тестовый оксид".into(),
+        kind: "dielectric".into(),
+        bandgap_ev: 5.0,
+        epsilon_r: 18.0,
+        electron_mobility_cm2_vs: 0.0,
+        hole_mobility_cm2_vs: 0.0,
+        thermal_conductivity_w_mk: 2.0,
+        cte_ppm_k: 4.0,
+        notes: "unit-test".into(),
+    };
+    let created = store.create_material(&input).expect("create material");
+    assert_eq!(created.slug, "test_oxide");
+    let mut changed = input.clone();
+    changed.epsilon_r = 20.0;
+    let updated = store.update_material(created.id, &changed).expect("update material");
+    assert_eq!(updated.epsilon_r, 20.0);
+    assert!(store
+        .create_material(&MaterialInput {
+            slug: "BAD SLUG".into(),
+            ..input.clone()
+        })
+        .is_err());
+    store.delete_material(created.id).expect("delete material");
+    assert!(store.get_material(created.id).expect("get").is_none());
+
+    // Привязка материала к операции и влияние на расчёт.
+    let route = store
+        .list_routes()
+        .expect("routes")
+        .into_iter()
+        .find(|r| r.name.contains("4H-SiC"))
+        .expect("SiC route");
+    let steps = store.route_steps(route.id).expect("steps");
+    let batch = Batch {
+        id: 0,
+        lot: "MAT-TEST".into(),
+        route_id: route.id,
+        route_name: route.name.clone(),
+        diameter_mm: route.diameter_mm,
+        wafer_count: 25,
+        substrate: "4H-SiC".into(),
+        status: "calc".into(),
+        created_at: 0,
+        updated_at: 0,
+    };
+    let mats = store.list_materials().expect("materials");
+    let element = simulate_element_with_materials(&route, &batch, &steps, &mats).expect("element");
+    assert!(element.device.bandgap_ev > 2.5, "Eg={}", element.device.bandgap_ev);
+    assert!(
+        element.steps.iter().any(|s| s.effect_note.contains("материал")),
+        "в эффектах шагов должен быть материал"
+    );
+
+    // Меняем характеристику материала в БД — результат расчёта должен измениться.
+    let route2 = store
+        .list_routes()
+        .expect("routes")
+        .into_iter()
+        .find(|r| r.name.contains("GaN-on-SiC"))
+        .expect("GaN route");
+    let steps2 = store.route_steps(route2.id).expect("steps2");
+    let batch2 = Batch {
+        lot: "MAT-GAN".into(),
+        route_id: route2.id,
+        route_name: route2.name.clone(),
+        ..batch.clone()
+    };
+    let mats_now = store.list_materials().expect("materials_now");
+    let before = simulate_element_with_materials(&route2, &batch2, &steps2, &mats_now).expect("gan");
+    let al2o3 = store.get_material_by_slug("al2o3").expect("lookup").expect("al2o3");
+    let mut low_k = MaterialInput {
+        slug: al2o3.slug.clone(),
+        name: al2o3.name.clone(),
+        kind: al2o3.kind.clone(),
+        bandgap_ev: al2o3.bandgap_ev,
+        epsilon_r: 2.0,
+        electron_mobility_cm2_vs: al2o3.electron_mobility_cm2_vs,
+        hole_mobility_cm2_vs: al2o3.hole_mobility_cm2_vs,
+        thermal_conductivity_w_mk: al2o3.thermal_conductivity_w_mk,
+        cte_ppm_k: al2o3.cte_ppm_k,
+        notes: al2o3.notes.clone(),
+    };
+    store.update_material(al2o3.id, &low_k).expect("update al2o3");
+    let mats_low = store.list_materials().expect("materials_low");
+    let after = simulate_element_with_materials(&route2, &batch2, &steps2, &mats_low).expect("gan2");
+    low_k.epsilon_r = al2o3.epsilon_r;
+    store.update_material(al2o3.id, &low_k).expect("restore al2o3");
+    assert!(
+        (before.device.epsilon_r_ox - after.device.epsilon_r_ox).abs() > 1e-6,
+        "изменение материала должно влиять на расчёт: {} vs {}",
+        before.device.epsilon_r_ox,
+        after.device.epsilon_r_ox
+    );
+    let _ = simulate_element(&route2, &batch2, &steps2).expect("default materials");
+}
+
+#[test]
+fn tech_non_silicon_recipes_are_producible_and_pdk_generated() {
+    use tspice_solver::tech::{
+        generate_pdk, non_silicon_substrates, process_recipes, simulate_element_with_materials,
+        validate_spice, validate_verilog_a, Batch, PdkTarget, TechStore, WaferParams,
+    };
+
+    let store = TechStore::in_memory().expect("store");
+    let mats = store.list_materials().expect("materials");
+    let recipes = process_recipes();
+    assert!(recipes.len() >= 8, "рецептов: {}", recipes.len());
+    for preset in non_silicon_substrates() {
+        assert!(!preset.is_silicon);
+        assert!(
+            mats.iter().any(|m| m.slug == preset.material_slug),
+            "нет материала подложки {}",
+            preset.material_slug
+        );
+    }
+
+    let mut non_si_slugs = Vec::new();
+    for recipe in &recipes {
+        let route = store
+            .get_route_by_name(recipe.name)
+            .expect("lookup")
+            .unwrap_or_else(|| panic!("маршрут не засеян: {}", recipe.name));
+        let steps = store.route_steps(route.id).expect("steps");
+        assert_eq!(steps.len(), recipe.steps.len());
+        assert!(steps.iter().any(|s| s.operation.material.is_some()));
+        let preset = tspice_solver::tech::substrate_preset(&route.substrate_size_id)
+            .unwrap_or_else(|| panic!("нет пресета {}", route.substrate_size_id));
+        non_si_slugs.push(preset.material_slug.to_string());
+        let batch = Batch {
+            id: 0,
+            lot: format!("NS-{}", route.id),
+            route_id: route.id,
+            route_name: route.name.clone(),
+            diameter_mm: preset.diameter_mm,
+            wafer_count: preset.wafer_count,
+            substrate: preset.material_slug.into(),
+            status: "calc".into(),
+            created_at: 0,
+            updated_at: 0,
+        };
+        let element = simulate_element_with_materials(&route, &batch, &steps, &mats)
+            .unwrap_or_else(|e| panic!("{}: {e}", recipe.name));
+        element.device.validate().expect("device valid");
+        assert!(element.final_tox_nm > 0.0 && element.final_length_um > 0.0);
+        // Thermal budget учитывает высокотемпературные шаги (кроме низкотемпературного стекла).
+        if !recipe.name.contains("стеклянного") {
+            assert!(
+                element.total_thermal_budget_min_1000c > 0.0,
+                "{}: budget=0",
+                recipe.name
+            );
+        }
+
+        let params = WaferParams::for_device(&element.device, batch.diameter_mm);
+        let wafer = tspice_solver::tech::simulate_wafer_with_materials(
+            &route, &batch, &steps, &params, &mats,
+        )
+        .unwrap_or_else(|e| panic!("wafer {}: {e}", recipe.name));
+        assert!(wafer.dies_per_wafer > 0);
+
+        for target in PdkTarget::ALL {
+            let bundle = generate_pdk(target, &element.device, &route)
+                .unwrap_or_else(|e| panic!("PDK {target:?} {}: {e}", recipe.name));
+            bundle.validate().expect("PDK valid");
+            assert!(!bundle.files.is_empty());
+            let dir = temp_dir(&format!("pdk_{}_{}", target.as_str(), route.id));
+            let written = bundle.write_to(&dir).expect("write PDK");
+            assert!(written.exists());
+            if target == PdkTarget::Virtuoso {
+                for f in [
+                    "techfile.tf",
+                    "display.drf",
+                    "build_oa_pdk.il",
+                    "corners.scs",
+                    "cds.lib",
+                    ".cdsinit",
+                    "device.va",
+                    "testbench.sp",
+                    "qrcTechFile",
+                ] {
+                    assert!(written.join(f).exists(), "нет файла {f}");
+                }
+                let va = std::fs::read_to_string(written.join("device.va")).expect("va");
+                validate_verilog_a(&va).expect("VA valid");
+                let sp = std::fs::read_to_string(written.join("model.sp")).expect("sp");
+                validate_spice(&sp).expect("SPICE valid");
+            }
+            if target == PdkTarget::Tanner {
+                for f in [
+                    "model.va",
+                    "corners.lib",
+                    "setup_layers.tcl",
+                    "testbench.sp",
+                    "device.sym",
+                    "drc_rules.tcl",
+                ] {
+                    assert!(written.join(f).exists(), "нет файла {f}");
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+    assert!(non_si_slugs.iter().any(|s| s == "sic_4h"));
+    assert!(non_si_slugs.iter().any(|s| s == "gaas"));
+    assert!(non_si_slugs.iter().any(|s| s == "inp"));
+    assert!(non_si_slugs.iter().any(|s| s == "sapphire"));
+    assert!(non_si_slugs.iter().any(|s| s == "diamond"));
 }

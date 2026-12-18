@@ -10,15 +10,85 @@ use serde_json::{json, Value};
 
 use crate::domain::{Device, DeviceKind};
 
+use super::materials::{default_materials, Material};
 use super::model::{Batch, Route, RouteStep, TechError};
+use super::presets::substrate_preset;
+
+fn find_material<'a>(materials: &'a [Material], slug: &str) -> Option<&'a Material> {
+    materials.iter().find(|m| m.slug == slug)
+}
+
+fn substrate_material(route: &Route, materials: &[Material]) -> Material {
+    let slug = substrate_preset(&route.substrate_size_id)
+        .map(|p| p.material_slug)
+        .unwrap_or("si");
+    if let Some(m) = find_material(materials, slug) {
+        return m.clone();
+    }
+    let defaults = default_materials();
+    if let Some(d) = defaults.iter().find(|m| m.slug == slug) {
+        return Material {
+            id: 0,
+            slug: d.slug.clone(),
+            name: d.name.clone(),
+            kind: d.kind.clone(),
+            bandgap_ev: d.bandgap_ev,
+            epsilon_r: d.epsilon_r,
+            electron_mobility_cm2_vs: d.electron_mobility_cm2_vs,
+            hole_mobility_cm2_vs: d.hole_mobility_cm2_vs,
+            thermal_conductivity_w_mk: d.thermal_conductivity_w_mk,
+            cte_ppm_k: d.cte_ppm_k,
+            notes: d.notes.clone(),
+            created_at: 0,
+            updated_at: 0,
+        };
+    }
+    Material {
+        id: 0,
+        slug: "si".into(),
+        name: "Кремний Si".into(),
+        kind: "substrate".into(),
+        bandgap_ev: 1.12,
+        epsilon_r: 11.7,
+        electron_mobility_cm2_vs: 1400.0,
+        hole_mobility_cm2_vs: 450.0,
+        thermal_conductivity_w_mk: 148.0,
+        cte_ppm_k: 2.6,
+        notes: String::new(),
+        created_at: 0,
+        updated_at: 0,
+    }
+}
 
 const KB_EV: f64 = 8.617_333e-5; // эВ/К
 
 /// Базовый прибор по семейству маршрута и диаметру подложки.
-pub(crate) fn base_device(route: &Route, batch: &Batch) -> Device {
+pub(crate) fn base_device(route: &Route, batch: &Batch, materials: &[Material]) -> Device {
     let kind = DeviceKind::from_str_id(&route.device_kind).unwrap_or(DeviceKind::PlanarMosfet);
     let name = format!("{}_{}", sanitize_stem(&batch.lot), kind.as_str());
     let mut device = Device::new(name, kind);
+    let substrate = substrate_material(route, materials);
+    if substrate.bandgap_ev > 0.0 {
+        device.bandgap_ev = substrate.bandgap_ev;
+    }
+    if substrate.epsilon_r > 1.0 {
+        device.epsilon_r = substrate.epsilon_r;
+    }
+    if substrate.electron_mobility_cm2_vs > 0.0 {
+        device.electron_mobility_cm2_vs = substrate.electron_mobility_cm2_vs;
+    }
+    if substrate.hole_mobility_cm2_vs > 0.0 {
+        device.hole_mobility_cm2_vs = substrate.hole_mobility_cm2_vs;
+    }
+    device
+        .geometry
+        .insert("substrate_material_id".into(), substrate.id as f64);
+    device
+        .geometry
+        .insert("substrate_thermal_k".into(), substrate.thermal_conductivity_w_mk);
+    device
+        .geometry
+        .insert("substrate_bandgap_ev".into(), substrate.bandgap_ev);
 
     // Меньшие подложки = более старые/крупные техпроцессы.
     let scale = (300.0 / batch.diameter_mm.max(10.0)).powf(0.5).clamp(0.35, 4.0);
@@ -239,11 +309,12 @@ fn apply_physical_step(
     device: &mut Device,
     step: &RouteStep,
     state: &mut StepState,
+    materials: &[Material],
 ) -> String {
     let op = &step.operation;
     let temp_factor = (op.temperature_c / 1000.0).clamp(0.02, 1.5);
 
-    let note = match op.kind.as_str() {
+    let mut note = match op.kind.as_str() {
         // 1. Подготовка пластин
         "cleaning" => {
             device.doping_cm3 = device.doping_cm3.max(1e14);
@@ -342,7 +413,14 @@ fn apply_physical_step(
                 device.doping_cm3 = (device.doping_cm3 * boost).clamp(1e13, 1e21);
             }
             device.nd_cm3 = device.doping_cm3;
-            let (rp, drp) = implant_range_nm(op.energy_kev);
+            let (rp_raw, drp_raw) = implant_range_nm(op.energy_kev);
+            // Стопорящая способность материала: чем шире зона, тем меньше пробег.
+            let stop = op
+                .material
+                .as_ref()
+                .map(|m| (1.12 / m.bandgap_ev.max(0.3)).sqrt().clamp(0.4, 2.0))
+                .unwrap_or(1.0);
+            let (rp, drp) = (rp_raw * stop, drp_raw * stop);
             let xj = rp + 2.0 * drp;
             state.junction_depth_nm = state.junction_depth_nm.max(xj);
             state.implant = Some(ImplantSummary {
@@ -359,7 +437,12 @@ fn apply_physical_step(
         }
         // 6. Термический отжиг
         "rta" | "anneal" => {
-            let dx = anneal_diffusion_nm(op.temperature_c, op.duration_min);
+            let diff_scale = op
+                .material
+                .as_ref()
+                .map(|m| (m.bandgap_ev / 1.12).clamp(0.4, 3.0))
+                .unwrap_or(1.0);
+            let dx = anneal_diffusion_nm(op.temperature_c, op.duration_min) * diff_scale;
             state.junction_depth_nm += dx;
             let improve = 1.0 + 0.05 * temp_factor;
             device.electron_mobility_cm2_vs =
@@ -451,21 +534,94 @@ fn apply_physical_step(
         }
         other => format!("Операция '{other}' без изменения параметров прибора"),
     };
+
+    // Актуальные характеристики материала берём из каталога (их могли изменить в БД
+    // после загрузки маршрута), иначе используем снимок из операции.
+    let fresh = op.material.as_ref().and_then(|m| {
+        materials
+            .iter()
+            .find(|x| x.id == m.id)
+            .or_else(|| materials.iter().find(|x| x.slug == m.slug))
+    });
+    if let Some(mat) = fresh.or(op.material.as_ref()) {
+        match op.kind.as_str() {
+            "oxidation" | "cvd" | "ald" | "deposition" | "epitaxy" => {
+                if mat.kind == "dielectric" {
+                    device.epsilon_r_ox = (0.5 * device.epsilon_r_ox + 0.5 * mat.epsilon_r).clamp(3.9, 25.0);
+                }
+                // Полупроводниковый слой, выращиваемый эпитаксией, задаёт канал прибора.
+                if op.kind == "epitaxy" && mat.kind != "dielectric" && mat.kind != "conductor" {
+                    if mat.bandgap_ev > 0.0 {
+                        device.bandgap_ev = mat.bandgap_ev;
+                    }
+                    if mat.electron_mobility_cm2_vs > 0.0 {
+                        device.electron_mobility_cm2_vs = mat.electron_mobility_cm2_vs;
+                    }
+                    if mat.hole_mobility_cm2_vs > 0.0 {
+                        device.hole_mobility_cm2_vs = mat.hole_mobility_cm2_vs;
+                    }
+                    if mat.epsilon_r > 1.0 {
+                        device.epsilon_r = mat.epsilon_r;
+                    }
+                }
+                note.push_str(&format!(
+                    " [{}: εr={:.1}, Eg={:.2} эВ, μn={:.0}] Материал операции: {}",
+                    mat.slug, mat.epsilon_r, mat.bandgap_ev, mat.electron_mobility_cm2_vs, mat.name
+                ));
+            }
+            _ => {
+                note.push_str(&format!(" [материал операции: {}]", mat.name));
+            }
+        }
+    }
     note
 }
 
 /// Пошаговая физическая модель производства уединённого элемента.
+pub fn default_material_catalog() -> Vec<Material> {
+    default_materials()
+        .into_iter()
+        .enumerate()
+        .map(|(i, m)| Material {
+            id: (i + 1) as i64,
+            slug: m.slug,
+            name: m.name,
+            kind: m.kind,
+            bandgap_ev: m.bandgap_ev,
+            epsilon_r: m.epsilon_r,
+            electron_mobility_cm2_vs: m.electron_mobility_cm2_vs,
+            hole_mobility_cm2_vs: m.hole_mobility_cm2_vs,
+            thermal_conductivity_w_mk: m.thermal_conductivity_w_mk,
+            cte_ppm_k: m.cte_ppm_k,
+            notes: m.notes,
+            created_at: 0,
+            updated_at: 0,
+        })
+        .collect()
+}
+
 pub fn simulate_element(
     route: &Route,
     batch: &Batch,
     steps: &[RouteStep],
+) -> Result<ElementProcessReport, TechError> {
+    let defaults = default_material_catalog();
+    simulate_element_with_materials(route, batch, steps, &defaults)
+}
+
+/// Пошаговая физическая модель с учётом каталога материалов (из БД).
+pub fn simulate_element_with_materials(
+    route: &Route,
+    batch: &Batch,
+    steps: &[RouteStep],
+    materials: &[Material],
 ) -> Result<ElementProcessReport, TechError> {
     if steps.is_empty() {
         return Err(TechError::Validation(
             "Маршрут не содержит технологических операций".into(),
         ));
     }
-    let mut device = base_device(route, batch);
+    let mut device = base_device(route, batch, materials);
     device
         .validate()
         .map_err(|e| TechError::Artifact(format!("Базовый прибор невалиден: {e}")))?;
@@ -480,7 +636,7 @@ pub fn simulate_element(
 
     for step in steps {
         let op = &step.operation;
-        let effect = apply_physical_step(&mut device, step, &mut state);
+        let effect = apply_physical_step(&mut device, step, &mut state, materials);
         let budget = thermal_budget_min_1000c(op.temperature_c, op.duration_min);
         state.thermal_budget += budget;
         state.notes.push(format!("{}: {}", op.name, effect));
@@ -666,6 +822,18 @@ pub fn simulate_wafer(
     steps: &[RouteStep],
     params: &WaferParams,
 ) -> Result<WaferReport, TechError> {
+    let defaults = default_material_catalog();
+    simulate_wafer_with_materials(route, batch, steps, params, &defaults)
+}
+
+/// Расчёт по всей пластине с учётом каталога материалов (из БД).
+pub fn simulate_wafer_with_materials(
+    route: &Route,
+    batch: &Batch,
+    steps: &[RouteStep],
+    params: &WaferParams,
+    materials: &[Material],
+) -> Result<WaferReport, TechError> {
     if !(params.die_width_mm > 0.0 && params.die_height_mm > 0.0) {
         return Err(TechError::Validation(
             "Размер кристалла должен быть положительным".into(),
@@ -682,7 +850,7 @@ pub fn simulate_wafer(
         ));
     }
 
-    let element = simulate_element(route, batch, steps)?;
+    let element = simulate_element_with_materials(route, batch, steps, materials)?;
 
     let diameter_mm = batch.diameter_mm;
     let usable_diameter_mm = diameter_mm - 2.0 * params.edge_exclusion_mm;

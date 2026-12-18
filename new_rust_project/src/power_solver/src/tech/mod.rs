@@ -1,30 +1,32 @@
-//! Технологический контур: операции, маршруты, партии на Si-подложках,
-//! Jenkins-подобные джобы с логами и экспортом Verilog-A / SPICE.
-//!
-//! Слой хранит всё в SQLite (`TechStore`), исполняет маршрут как джобу
-//! (`runner`) и синтезирует готовый прибор для генераторов `export`.
-
 pub mod export;
+pub mod materials;
 pub mod model;
+pub mod pdk;
 pub mod presets;
 pub mod process;
 pub mod runner;
 pub mod store;
 
 pub use export::{
-    build_model_artifacts, generate_memory_spice_subckt, generate_spice_subckt, generate_verilog_a,
-    validate_spice, validate_verilog_a, ModelArtifacts,
+    build_model_artifacts, generate_memory_spice_subckt, generate_spice_subckt,
+    generate_verilog_a, validate_spice, validate_verilog_a, ModelArtifacts,
 };
+pub use materials::{default_materials, Material, MaterialInput, MATERIAL_KINDS};
 pub use model::{
-    operation_category_label, operation_kind_label, Artifact, Batch, BatchInput, Job, JobLog,
-    Operation, OperationInput, Route, RouteInput, RouteStep, SubstratePreset, TechError,
+    now_ts, operation_category_label, operation_kind_label, Artifact, Batch, BatchInput, Job,
+    JobLog, Operation, OperationInput, Route, RouteInput, RouteStep, SubstratePreset, TechError,
     OPERATION_CATEGORIES, OPERATION_KINDS,
 };
-pub use presets::{substrate_presets, substrate_preset};
+pub use pdk::{generate_pdk, pdk_summary, PdkBundle, PdkFile, PdkTarget};
+pub use presets::{
+    extra_device_routes, non_silicon_substrates, process_recipes, substrate_preset,
+    substrate_presets, ProcessRecipe, RecipeStep, SeedRoute,
+};
 pub use process::{
     anneal_diffusion_nm, deal_grove_oxide_nm, implant_range_nm, simulate_element,
-    simulate_wafer, thermal_budget_min_1000c, ElementProcessReport, ElementStepReport,
-    ImplantSummary, WaferParams, WaferReport, ZoneMetrics,
+    simulate_element_with_materials, simulate_wafer, simulate_wafer_with_materials,
+    thermal_budget_min_1000c, ElementProcessReport, ElementStepReport, ImplantSummary, WaferParams,
+    WaferReport, ZoneMetrics,
 };
 pub use runner::{
     execute_job, job_files_dir, spawn_job, trigger_jenkins_build, JenkinsTrigger,

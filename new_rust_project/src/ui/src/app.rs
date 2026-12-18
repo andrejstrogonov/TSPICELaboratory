@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 use tspice_solver::domain::{CurveResult, Device, DeviceKind, SweepConfig};
 use tspice_solver::engine;
 use tspice_solver::tech::{
-    self, Artifact, Batch, BatchInput, Job, JobLog, Operation, OperationInput, Route, RouteInput,
-    TechStore, OPERATION_CATEGORIES, OPERATION_KINDS,
+    self, Artifact, Batch, BatchInput, Job, JobLog, Material, MaterialInput, Operation,
+    OperationInput, PdkBundle, PdkTarget, Route, RouteInput, TechStore, MATERIAL_KINDS,
+    OPERATION_CATEGORIES, OPERATION_KINDS,
 };
 
 const DEFAULT_DB_PATH: &str = "data/tspice_lab.sqlite";
@@ -41,6 +42,8 @@ enum Tab {
     Batches,
     Jobs,
     Calc,
+    Materials,
+    Pdk,
 }
 
 #[derive(Clone)]
@@ -53,6 +56,7 @@ struct OperationForm {
     dose_cm2: f64,
     energy_kev: f64,
     notes: String,
+    material_id: Option<i64>,
 }
 
 impl Default for OperationForm {
@@ -66,6 +70,7 @@ impl Default for OperationForm {
             dose_cm2: 0.0,
             energy_kev: 0.0,
             notes: String::new(),
+            material_id: None,
         }
     }
 }
@@ -81,6 +86,7 @@ impl OperationForm {
             dose_cm2: op.dose_cm2,
             energy_kev: op.energy_kev,
             notes: op.notes.clone(),
+            material_id: op.material_id,
         }
     }
 
@@ -94,6 +100,70 @@ impl OperationForm {
             dose_cm2: self.dose_cm2,
             energy_kev: self.energy_kev,
             notes: self.notes.clone(),
+            material_id: self.material_id,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct MaterialForm {
+    slug: String,
+    name: String,
+    kind: String,
+    bandgap_ev: f64,
+    epsilon_r: f64,
+    electron_mobility_cm2_vs: f64,
+    hole_mobility_cm2_vs: f64,
+    thermal_conductivity_w_mk: f64,
+    cte_ppm_k: f64,
+    notes: String,
+}
+
+impl Default for MaterialForm {
+    fn default() -> Self {
+        Self {
+            slug: String::new(),
+            name: String::new(),
+            kind: "semiconductor".into(),
+            bandgap_ev: 1.12,
+            epsilon_r: 11.7,
+            electron_mobility_cm2_vs: 1400.0,
+            hole_mobility_cm2_vs: 450.0,
+            thermal_conductivity_w_mk: 148.0,
+            cte_ppm_k: 2.6,
+            notes: String::new(),
+        }
+    }
+}
+
+impl MaterialForm {
+    fn from_material(m: &Material) -> Self {
+        Self {
+            slug: m.slug.clone(),
+            name: m.name.clone(),
+            kind: m.kind.clone(),
+            bandgap_ev: m.bandgap_ev,
+            epsilon_r: m.epsilon_r,
+            electron_mobility_cm2_vs: m.electron_mobility_cm2_vs,
+            hole_mobility_cm2_vs: m.hole_mobility_cm2_vs,
+            thermal_conductivity_w_mk: m.thermal_conductivity_w_mk,
+            cte_ppm_k: m.cte_ppm_k,
+            notes: m.notes.clone(),
+        }
+    }
+
+    fn to_input(&self) -> MaterialInput {
+        MaterialInput {
+            slug: self.slug.clone(),
+            name: self.name.clone(),
+            kind: self.kind.clone(),
+            bandgap_ev: self.bandgap_ev,
+            epsilon_r: self.epsilon_r,
+            electron_mobility_cm2_vs: self.electron_mobility_cm2_vs,
+            hole_mobility_cm2_vs: self.hole_mobility_cm2_vs,
+            thermal_conductivity_w_mk: self.thermal_conductivity_w_mk,
+            cte_ppm_k: self.cte_ppm_k,
+            notes: self.notes.clone(),
         }
     }
 }
@@ -102,6 +172,7 @@ impl OperationForm {
 struct RouteForm {
     name: String,
     substrate_size_id: String,
+    device_kind: String,
     wafer_count: i64,
     description: String,
     operation_ids: Vec<i64>,
@@ -115,6 +186,7 @@ impl Default for RouteForm {
                 .first()
                 .map(|p| p.id.to_string())
                 .unwrap_or_default(),
+            device_kind: String::new(),
             wafer_count: 25,
             description: String::new(),
             operation_ids: Vec::new(),
@@ -127,6 +199,7 @@ impl RouteForm {
         Self {
             name: route.name.clone(),
             substrate_size_id: route.substrate_size_id.clone(),
+            device_kind: route.device_kind.clone(),
             wafer_count: route.wafer_count,
             description: route.description.clone(),
             operation_ids: steps.iter().map(|s| s.operation.id).collect(),
@@ -198,6 +271,16 @@ pub struct TspiceWorkbenchApp {
     calc_defects: f64,
     calc_wafer: Option<tech::WaferReport>,
     calc_element: Option<tech::ElementProcessReport>,
+
+    // Материалы и PDK
+    materials: Vec<Material>,
+    selected_material: Option<i64>,
+    material_form: MaterialForm,
+    pdk_route_id: Option<i64>,
+    pdk_target: PdkTarget,
+    pdk_bundle: Option<PdkBundle>,
+    pdk_selected_file: Option<usize>,
+    pdk_dir: String,
 }
 
 impl Default for TspiceWorkbenchApp {
@@ -243,6 +326,14 @@ impl Default for TspiceWorkbenchApp {
             calc_defects: 0.05,
             calc_wafer: None,
             calc_element: None,
+            materials: Vec::new(),
+            selected_material: None,
+            material_form: MaterialForm::default(),
+            pdk_route_id: None,
+            pdk_target: PdkTarget::Virtuoso,
+            pdk_bundle: None,
+            pdk_selected_file: None,
+            pdk_dir: String::new(),
         }
     }
 }
@@ -484,6 +575,10 @@ impl TspiceWorkbenchApp {
         let routes = store.list_routes();
         let batches = store.list_batches();
         let jobs = store.list_jobs();
+        let materials = store.list_materials();
+        if let Ok(m) = materials {
+            self.materials = m;
+        }
         match (ops, routes, batches, jobs) {
             (Ok(ops), Ok(routes), Ok(batches), Ok(jobs)) => {
                 self.operations = ops;
@@ -612,6 +707,7 @@ impl TspiceWorkbenchApp {
         let input = RouteInput {
             name: self.route_form.name.clone(),
             substrate_size_id: self.route_form.substrate_size_id.clone(),
+            device_kind: self.route_form.device_kind.clone(),
             wafer_count: self.route_form.wafer_count,
             description: self.route_form.description.clone(),
             operation_ids: self.route_form.operation_ids.clone(),
@@ -892,11 +988,12 @@ impl TspiceWorkbenchApp {
                     for op in &self.operations {
                         let selected = self.selected_op == Some(op.id);
                         let text = format!(
-                            "#{} {} [{} · {}]",
+                            "#{} {} [{} · {} · материал: {}]",
                             op.id,
                             op.name,
                             op.kind,
-                            tech::operation_category_label(&op.category)
+                            tech::operation_category_label(&op.category),
+                            op.material_name()
                         );
                         if ui.selectable_label(selected, text).clicked() {
                             to_select = Some(op.id);
@@ -940,6 +1037,30 @@ impl TspiceWorkbenchApp {
                                         &mut self.op_form.kind,
                                         k.to_string(),
                                         format!("{k} — {}", tech::operation_kind_label(k)),
+                                    );
+                                }
+                            });
+                        ui.end_row();
+                        ui.label("Материал");
+                        let mat_label = self
+                            .op_form
+                            .material_id
+                            .and_then(|id| self.materials.iter().find(|m| m.id == id))
+                            .map(|m| format!("#{} {} ({})", m.id, m.name, m.slug))
+                            .unwrap_or_else(|| "— без материала —".into());
+                        egui::ComboBox::from_id_source("op_material_combo")
+                            .selected_text(mat_label)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.op_form.material_id, None, "— без материала —");
+                                for m in &self.materials {
+                                    ui.selectable_value(
+                                        &mut self.op_form.material_id,
+                                        Some(m.id),
+                                        format!(
+                                            "#{} {} [{}] εr={:.1}, Eg={:.2}, μn={:.0}, k={:.0}",
+                                            m.id, m.name, m.kind, m.epsilon_r, m.bandgap_ev,
+                                            m.electron_mobility_cm2_vs, m.thermal_conductivity_w_mk
+                                        ),
                                     );
                                 }
                             });
@@ -1027,6 +1148,34 @@ impl TspiceWorkbenchApp {
                                         &mut self.route_form.substrate_size_id,
                                         preset.id.to_string(),
                                         format!("{} · {}", preset.label, preset.tech_node),
+                                    );
+                                }
+                            });
+                        ui.end_row();
+                        ui.label("Семейство прибора");
+                        let selected_kind = if self.route_form.device_kind.trim().is_empty() {
+                            format!(
+                                "по подложке ({})",
+                                tech::substrate_preset(&self.route_form.substrate_size_id)
+                                    .map(|p| p.device_kind)
+                                    .unwrap_or("planar_mosfet")
+                            )
+                        } else {
+                            self.route_form.device_kind.clone()
+                        };
+                        egui::ComboBox::from_id_source("route_device_kind_combo")
+                            .selected_text(selected_kind)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.route_form.device_kind,
+                                    String::new(),
+                                    "по подложке",
+                                );
+                                for kind in DeviceKind::ALL {
+                                    ui.selectable_value(
+                                        &mut self.route_form.device_kind,
+                                        kind.as_str().to_string(),
+                                        kind.as_str(),
                                     );
                                 }
                             });
@@ -1400,7 +1549,8 @@ impl TspiceWorkbenchApp {
             defect_density_cm2: self.calc_defects.max(0.0),
             ..tech::WaferParams::default()
         };
-        match tech::simulate_wafer(&route, &batch, &steps, &params) {
+        let materials = store.list_materials().unwrap_or_default();
+        match tech::simulate_wafer_with_materials(&route, &batch, &steps, &params, &materials) {
             Ok(wafer) => {
                 let element = wafer.element.clone();
                 self.status = format!(
@@ -1609,6 +1759,299 @@ impl TspiceWorkbenchApp {
         });
     }
 
+    // ------------------------------------------------------------------
+    // UI: материалы
+    // ------------------------------------------------------------------
+
+    fn save_material(&mut self, update: bool) {
+        let Some(store) = self.store.as_ref() else {
+            self.error = Some("БД не открыта".into());
+            return;
+        };
+        let input = self.material_form.to_input();
+        let result = if update {
+            match self.selected_material {
+                Some(id) => store.update_material(id, &input),
+                None => Err(tech::TechError::Validation("Материал не выбран".into())),
+            }
+        } else {
+            store.create_material(&input)
+        };
+        match result {
+            Ok(m) => {
+                self.status = format!("Материал #{} сохранён: {}", m.id, m.name);
+                self.selected_material = Some(m.id);
+                self.error = None;
+                self.refresh_all();
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    fn delete_material(&mut self) {
+        let (Some(store), Some(id)) = (self.store.as_ref(), self.selected_material) else {
+            return;
+        };
+        match store.delete_material(id) {
+            Ok(()) => {
+                self.status = format!("Материал #{id} удалён");
+                self.selected_material = None;
+                self.material_form = MaterialForm::default();
+                self.error = None;
+                self.refresh_all();
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    fn materials_tab_ui(&mut self, ui: &mut egui::Ui) {
+        let mut to_select: Option<i64> = None;
+        let mut create_new = false;
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(320.0);
+                ui.heading("Каталог материалов");
+                if ui.button("Новый материал").clicked() {
+                    create_new = true;
+                }
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for m in &self.materials {
+                        let selected = self.selected_material == Some(m.id);
+                        let text = format!(
+                            "#{} {} [{}] εr={:.1} Eg={:.2} k={:.0}",
+                            m.id, m.name, m.slug, m.epsilon_r, m.bandgap_ev, m.thermal_conductivity_w_mk
+                        );
+                        if ui.selectable_label(selected, text).clicked() {
+                            to_select = Some(m.id);
+                        }
+                    }
+                });
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                ui.heading(if self.selected_material.is_some() {
+                    "Редактирование материала"
+                } else {
+                    "Новый материал"
+                });
+                egui::Grid::new("material_form_grid")
+                    .num_columns(2)
+                    .spacing(egui::vec2(8.0, 4.0))
+                    .show(ui, |ui| {
+                        ui.label("Slug");
+                        ui.add(egui::TextEdit::singleline(&mut self.material_form.slug).desired_width(320.0));
+                        ui.end_row();
+                        ui.label("Название");
+                        ui.add(egui::TextEdit::singleline(&mut self.material_form.name).desired_width(320.0));
+                        ui.end_row();
+                        ui.label("Тип");
+                        egui::ComboBox::from_id_source("material_kind_combo")
+                            .selected_text(self.material_form.kind.clone())
+                            .show_ui(ui, |ui| {
+                                for k in MATERIAL_KINDS {
+                                    ui.selectable_value(&mut self.material_form.kind, k.to_string(), k);
+                                }
+                            });
+                        ui.end_row();
+                        num_field(ui, "Eg [эВ]", &mut self.material_form.bandgap_ev);
+                        num_field(ui, "εr", &mut self.material_form.epsilon_r);
+                        num_field(ui, "μn [см²/В·с]", &mut self.material_form.electron_mobility_cm2_vs);
+                        num_field(ui, "μp [см²/В·с]", &mut self.material_form.hole_mobility_cm2_vs);
+                        num_field(ui, "k тепл. [Вт/м·К]", &mut self.material_form.thermal_conductivity_w_mk);
+                        num_field(ui, "CTE [ppm/К]", &mut self.material_form.cte_ppm_k);
+                        ui.label("Примечания");
+                        ui.add(egui::TextEdit::singleline(&mut self.material_form.notes).desired_width(320.0));
+                        ui.end_row();
+                    });
+                ui.horizontal(|ui| {
+                    if ui.button("Создать").clicked() {
+                        self.save_material(false);
+                    }
+                    if ui.button("Обновить").clicked() {
+                        self.save_material(true);
+                    }
+                    if ui.button("Удалить").clicked() {
+                        self.delete_material();
+                    }
+                });
+            });
+        });
+        if let Some(id) = to_select {
+            self.selected_material = Some(id);
+            if let Some(m) = self.materials.iter().find(|m| m.id == id) {
+                self.material_form = MaterialForm::from_material(m);
+            }
+        }
+        if create_new {
+            self.selected_material = None;
+            self.material_form = MaterialForm::default();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // UI: PDK для топологических САПР
+    // ------------------------------------------------------------------
+
+    fn generate_pdk_ui(&mut self) {
+        let Some(store) = self.store.as_ref() else {
+            self.error = Some("БД не открыта".into());
+            return;
+        };
+        let Some(route_id) = self.pdk_route_id else {
+            self.error = Some("Выберите маршрут для PDK".into());
+            return;
+        };
+        let route = match store.get_route(route_id) {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                self.error = Some(format!("Маршрут #{route_id} не найден"));
+                return;
+            }
+            Err(e) => {
+                self.error = Some(e.to_string());
+                return;
+            }
+        };
+        let steps = match store.route_steps(route_id) {
+            Ok(s) => s,
+            Err(e) => {
+                self.error = Some(e.to_string());
+                return;
+            }
+        };
+        let batch = self
+            .batches
+            .iter()
+            .find(|b| b.route_id == route_id)
+            .cloned()
+            .or_else(|| {
+                let preset = tech::substrate_preset(&route.substrate_size_id);
+                Some(Batch {
+                    id: 0,
+                    lot: format!("PDK-{route_id}"),
+                    route_id,
+                    route_name: route.name.clone(),
+                    diameter_mm: preset.map(|p| p.diameter_mm).unwrap_or(100.0),
+                    wafer_count: route.wafer_count.max(1),
+                    substrate: "material".into(),
+                    status: "pdk".into(),
+                    created_at: 0,
+                    updated_at: 0,
+                })
+            });
+        let Some(batch) = batch else {
+            self.error = Some("Не удалось подготовить партию".into());
+            return;
+        };
+        let materials = store.list_materials().unwrap_or_default();
+        let element = match tech::simulate_element_with_materials(&route, &batch, &steps, &materials) {
+            Ok(e) => e,
+            Err(e) => {
+                self.error = Some(e.to_string());
+                return;
+            }
+        };
+        match tech::generate_pdk(self.pdk_target, &element.device, &route) {
+            Ok(bundle) => {
+                let dir = match bundle.write_to(format!("data/pdk/route{route_id}")) {
+                    Ok(d) => d.display().to_string(),
+                    Err(e) => {
+                        self.error = Some(e.to_string());
+                        return;
+                    }
+                };
+                self.status = format!(
+                    "{} → {}",
+                    tech::pdk_summary(&bundle),
+                    dir
+                );
+                self.pdk_dir = dir;
+                self.pdk_selected_file = Some(0);
+                self.pdk_bundle = Some(bundle);
+                self.error = None;
+            }
+            Err(e) => {
+                self.error = Some(e.to_string());
+                self.status = format!("Ошибка PDK: {e}");
+            }
+        }
+    }
+
+    fn pdk_tab_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Генерация PDK для топологических САПР");
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Маршрут:");
+            let selected_route = self
+                .pdk_route_id
+                .and_then(|id| self.routes.iter().find(|r| r.id == id))
+                .map(|r| format!("#{} {} ({} мм)", r.id, r.name, r.diameter_mm))
+                .unwrap_or_else(|| "—".into());
+            egui::ComboBox::from_id_source("pdk_route_combo")
+                .selected_text(selected_route)
+                .show_ui(ui, |ui| {
+                    for r in &self.routes {
+                        ui.selectable_value(
+                            &mut self.pdk_route_id,
+                            Some(r.id),
+                            format!("#{} {} ({} мм, {})", r.id, r.name, r.diameter_mm, r.device_kind),
+                        );
+                    }
+                });
+            ui.label("САПР:");
+            egui::ComboBox::from_id_source("pdk_target_combo")
+                .selected_text(self.pdk_target.label())
+                .show_ui(ui, |ui| {
+                    for t in PdkTarget::ALL {
+                        ui.selectable_value(&mut self.pdk_target, t, t.label());
+                    }
+                });
+            if ui.button("Сгенерировать PDK").clicked() {
+                self.generate_pdk_ui();
+            }
+        });
+        if let Some(bundle) = &self.pdk_bundle {
+            ui.separator();
+            ui.label(format!(
+                "{} · {} файлов · записано в: {}",
+                tech::pdk_summary(bundle),
+                bundle.files.len(),
+                self.pdk_dir
+            ));
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(260.0);
+                    ui.label("Файлы PDK:");
+                    for (idx, f) in bundle.files.iter().enumerate() {
+                        let selected = self.pdk_selected_file == Some(idx);
+                        if ui
+                            .selectable_label(selected, format!("{} ({} байт)", f.path, f.content.len()))
+                            .clicked()
+                        {
+                            self.pdk_selected_file = Some(idx);
+                        }
+                    }
+                });
+                ui.separator();
+                ui.vertical(|ui| {
+                    let idx = self.pdk_selected_file.unwrap_or(0).min(bundle.files.len() - 1);
+                    let f = &bundle.files[idx];
+                    ui.label(format!("Файл: {}", f.path));
+                    egui::ScrollArea::both().max_height(520.0).show(ui, |ui| {
+                        let mut text = f.content.clone();
+                        ui.add(
+                            egui::TextEdit::multiline(&mut text)
+                                .code_editor()
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(26),
+                        );
+                    });
+                });
+            });
+        } else {
+            ui.label("Выберите маршрут и САПР, затем нажмите «Сгенерировать PDK». Файлы будут записаны в data/pdk/.");
+        }
+    }
+
     fn tech_toolbar_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label("БД:");
@@ -1633,6 +2076,8 @@ impl TspiceWorkbenchApp {
                 (Tab::Batches, "Партии"),
                 (Tab::Jobs, "Джобы"),
                 (Tab::Calc, "Расчёт пластины / элемента"),
+                (Tab::Materials, "Материалы"),
+                (Tab::Pdk, "PDK"),
             ] {
                 ui.selectable_value(&mut self.tab, tab, label);
             }
@@ -1686,6 +2131,8 @@ impl eframe::App for TspiceWorkbenchApp {
             Tab::Batches => self.batches_tab_ui(ui),
             Tab::Jobs => self.jobs_tab_ui(ui),
             Tab::Calc => self.calc_tab_ui(ui),
+            Tab::Materials => self.materials_tab_ui(ui),
+            Tab::Pdk => self.pdk_tab_ui(ui),
         });
     }
 }

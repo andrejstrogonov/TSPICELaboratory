@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use super::materials::Material;
+
 /// Ошибки технологического слоя (БД, валидация, генерация артефактов).
 #[derive(Debug, Clone, PartialEq)]
 pub enum TechError {
@@ -168,8 +170,20 @@ pub struct Operation {
     pub dose_cm2: f64,
     pub energy_kev: f64,
     pub notes: String,
+    /// Материал операции (если выбран): его свойства применяются в расчёте.
+    pub material_id: Option<i64>,
+    pub material: Option<Material>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+impl Operation {
+    pub fn material_name(&self) -> &str {
+        self.material
+            .as_ref()
+            .map(|m| m.name.as_str())
+            .unwrap_or("—")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -182,6 +196,7 @@ pub struct OperationInput {
     pub dose_cm2: f64,
     pub energy_kev: f64,
     pub notes: String,
+    pub material_id: Option<i64>,
 }
 
 impl OperationInput {
@@ -218,6 +233,13 @@ impl OperationInput {
                 )));
             }
         }
+        if let Some(id) = self.material_id {
+            if id <= 0 {
+                return Err(TechError::Validation(
+                    "material_id должен быть положительным".into(),
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -231,6 +253,10 @@ pub struct SubstratePreset {
     pub wafer_count: i64,
     pub device_kind: &'static str,
     pub tech_node: &'static str,
+    /// Slug материала подложки из каталога материалов.
+    pub material_slug: &'static str,
+    /// `true` — кремниевая подложка из основной лестницы 25–450 мм.
+    pub is_silicon: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -250,6 +276,8 @@ pub struct Route {
 pub struct RouteInput {
     pub name: String,
     pub substrate_size_id: String,
+    /// Семейство прибора; пустая строка — взять по умолчанию из подложки.
+    pub device_kind: String,
     pub wafer_count: i64,
     pub description: String,
     pub operation_ids: Vec<i64>,
@@ -267,6 +295,14 @@ impl RouteInput {
             return Err(TechError::Validation(
                 "Маршрут должен содержать хотя бы одну технологическую операцию".into(),
             ));
+        }
+        if !self.device_kind.trim().is_empty()
+            && crate::domain::DeviceKind::from_str_id(self.device_kind.trim()).is_none()
+        {
+            return Err(TechError::Validation(format!(
+                "Неизвестное семейство прибора: {}",
+                self.device_kind
+            )));
         }
         Ok(())
     }

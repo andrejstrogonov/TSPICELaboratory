@@ -4,11 +4,68 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 
+use super::materials::{default_materials, Material, MaterialInput};
 use super::model::{
     now_ts, Artifact, Batch, BatchInput, Job, JobLog, Operation, OperationInput, Route, RouteInput,
     RouteStep, TechError,
 };
-use super::presets::{default_operations, substrate_preset, substrate_presets};
+use super::presets::{
+    default_operations, extra_device_routes, process_recipes, substrate_preset, substrate_presets,
+};
+
+const OP_COLUMNS: &str = "o.id, o.name, o.category, o.kind, o.temperature_c, o.duration_min, o.dose_cm2, o.energy_kev, o.notes, o.created_at, o.updated_at, o.material_id, m.id, m.slug, m.name, m.kind, m.bandgap_ev, m.epsilon_r, m.electron_mobility_cm2_vs, m.hole_mobility_cm2_vs, m.thermal_conductivity_w_mk, m.cte_ppm_k, m.notes, m.created_at, m.updated_at";
+const OP_FROM: &str = "operations o LEFT JOIN materials m ON m.id = o.material_id";
+
+fn map_operation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Operation> {
+    map_operation_row_offset(row, 0)
+}
+
+fn map_operation_row_offset(row: &rusqlite::Row<'_>, off: usize) -> rusqlite::Result<Operation> {
+    let material_id: Option<i64> = row.get(off + 11)?;
+    let mat_id: Option<i64> = row.get(off + 12)?;
+    let material = match mat_id {
+        Some(id) => Some(Material {
+            id,
+            slug: row.get(off + 13)?,
+            name: row.get(off + 14)?,
+            kind: row.get(off + 15)?,
+            bandgap_ev: row.get(off + 16)?,
+            epsilon_r: row.get(off + 17)?,
+            electron_mobility_cm2_vs: row.get(off + 18)?,
+            hole_mobility_cm2_vs: row.get(off + 19)?,
+            thermal_conductivity_w_mk: row.get(off + 20)?,
+            cte_ppm_k: row.get(off + 21)?,
+            notes: row.get(off + 22)?,
+            created_at: row.get(off + 23)?,
+            updated_at: row.get(off + 24)?,
+        }),
+        None => None,
+    };
+    Ok(Operation {
+        id: row.get(off)?,
+        name: row.get(off + 1)?,
+        category: row.get(off + 2)?,
+        kind: row.get(off + 3)?,
+        temperature_c: row.get(off + 4)?,
+        duration_min: row.get(off + 5)?,
+        dose_cm2: row.get(off + 6)?,
+        energy_kev: row.get(off + 7)?,
+        notes: row.get(off + 8)?,
+        created_at: row.get(off + 9)?,
+        updated_at: row.get(off + 10)?,
+        material_id,
+        material,
+    })
+}
+
+fn resolve_device_kind(input: &RouteInput, fallback: &str) -> String {
+    let kind = input.device_kind.trim();
+    if kind.is_empty() {
+        fallback.to_string()
+    } else {
+        kind.to_string()
+    }
+}
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS operations (
@@ -20,6 +77,22 @@ CREATE TABLE IF NOT EXISTS operations (
     duration_min REAL NOT NULL DEFAULT 10.0,
     dose_cm2 REAL NOT NULL DEFAULT 0.0,
     energy_kev REAL NOT NULL DEFAULT 0.0,
+    notes TEXT NOT NULL DEFAULT '',
+    material_id INTEGER REFERENCES materials(id) ON DELETE SET NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS materials (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'semiconductor',
+    bandgap_ev REAL NOT NULL DEFAULT 1.12,
+    epsilon_r REAL NOT NULL DEFAULT 11.7,
+    electron_mobility_cm2_vs REAL NOT NULL DEFAULT 1400.0,
+    hole_mobility_cm2_vs REAL NOT NULL DEFAULT 450.0,
+    thermal_conductivity_w_mk REAL NOT NULL DEFAULT 148.0,
+    cte_ppm_k REAL NOT NULL DEFAULT 2.6,
     notes TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
@@ -127,6 +200,11 @@ impl TechStore {
             "category",
             "category TEXT NOT NULL DEFAULT 'wafer_prep'",
         )?;
+        self.ensure_column(
+            "operations",
+            "material_id",
+            "material_id INTEGER REFERENCES materials(id) ON DELETE SET NULL",
+        )?;
         Ok(())
     }
 
@@ -146,6 +224,11 @@ impl TechStore {
     }
 
     fn seed_defaults(&self) -> Result<(), TechError> {
+        if self.list_materials()?.is_empty() {
+            for mat in default_materials() {
+                self.create_material(&mat)?;
+            }
+        }
         let existing: Vec<String> = self
             .list_operations()?
             .into_iter()
@@ -164,6 +247,7 @@ impl TechStore {
                 dose_cm2: op.dose_cm2,
                 energy_kev: op.energy_kev,
                 notes: op.notes.to_string(),
+                material_id: None,
             })?;
         }
 
@@ -180,6 +264,7 @@ impl TechStore {
                 self.create_route(&RouteInput {
                     name: format!("Маршрут {}", preset.label),
                     substrate_size_id: preset.id.to_string(),
+                    device_kind: preset.device_kind.to_string(),
                     wafer_count: preset.wafer_count,
                     description: format!(
                         "Кремниевая подложка {} мм: {} ({})",
@@ -188,6 +273,193 @@ impl TechStore {
                     operation_ids: all_ops.clone(),
                 })?;
             }
+            // Дополнительные семейства приборов, не привязанные к типоразмеру подложки.
+            for route in extra_device_routes() {
+                self.create_route(&RouteInput {
+                    name: route.name.to_string(),
+                    substrate_size_id: route.substrate_size_id.to_string(),
+                    device_kind: route.device_kind.to_string(),
+                    wafer_count: route.wafer_count,
+                    description: route.description.to_string(),
+                    operation_ids: all_ops.clone(),
+                })?;
+            }
+        }
+
+        // Не кремниевые маршруты (SiC, GaN, GaAs, InP, Ge-on-Si, сапфир, стекло, алмаз)
+        // и их операции с привязкой к материалам.
+        for recipe in process_recipes() {
+            if self.get_route_by_name(recipe.name)?.is_some() {
+                continue;
+            }
+            let mut step_ids = Vec::with_capacity(recipe.steps.len());
+            for step in recipe.steps {
+                let material_id = if step.material_slug.is_empty() {
+                    None
+                } else {
+                    self.get_material_by_slug(step.material_slug)?.map(|m| m.id)
+                };
+                let existing_op = self.get_operation_by_name(step.name)?;
+                let op_id = match existing_op {
+                    Some(op) => {
+                        if op.material_id.is_none() && material_id.is_some() {
+                            let mut input = OperationInput {
+                                name: op.name.clone(),
+                                category: op.category.clone(),
+                                kind: op.kind.clone(),
+                                temperature_c: op.temperature_c,
+                                duration_min: op.duration_min,
+                                dose_cm2: op.dose_cm2,
+                                energy_kev: op.energy_kev,
+                                notes: op.notes.clone(),
+                                material_id: None,
+                            };
+                            input.material_id = material_id;
+                            self.update_operation(op.id, &input)?;
+                        }
+                        op.id
+                    }
+                    None => {
+                        self.insert_operation_raw(&OperationInput {
+                            name: step.name.to_string(),
+                            category: step.category.to_string(),
+                            kind: step.kind.to_string(),
+                            temperature_c: step.temperature_c,
+                            duration_min: step.duration_min,
+                            dose_cm2: step.dose_cm2,
+                            energy_kev: step.energy_kev,
+                            notes: step.notes.to_string(),
+                            material_id,
+                        })?
+                        .id
+                    }
+                };
+                step_ids.push(op_id);
+            }
+            self.create_route(&RouteInput {
+                name: recipe.name.to_string(),
+                substrate_size_id: recipe.substrate_size_id.to_string(),
+                device_kind: recipe.device_kind.to_string(),
+                wafer_count: recipe.wafer_count,
+                description: recipe.description.to_string(),
+                operation_ids: step_ids,
+            })?;
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Материалы (CRUD)
+    // ------------------------------------------------------------------
+
+    fn map_material(row: &rusqlite::Row<'_>) -> rusqlite::Result<Material> {
+        Ok(Material {
+            id: row.get(0)?,
+            slug: row.get(1)?,
+            name: row.get(2)?,
+            kind: row.get(3)?,
+            bandgap_ev: row.get(4)?,
+            epsilon_r: row.get(5)?,
+            electron_mobility_cm2_vs: row.get(6)?,
+            hole_mobility_cm2_vs: row.get(7)?,
+            thermal_conductivity_w_mk: row.get(8)?,
+            cte_ppm_k: row.get(9)?,
+            notes: row.get(10)?,
+            created_at: row.get(11)?,
+            updated_at: row.get(12)?,
+        })
+    }
+
+    pub fn list_materials(&self) -> Result<Vec<Material>, TechError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, slug, name, kind, bandgap_ev, epsilon_r, electron_mobility_cm2_vs, hole_mobility_cm2_vs, thermal_conductivity_w_mk, cte_ppm_k, notes, created_at, updated_at FROM materials ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], Self::map_material)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_material(&self, id: i64) -> Result<Option<Material>, TechError> {
+        self.conn
+            .query_row(
+                "SELECT id, slug, name, kind, bandgap_ev, epsilon_r, electron_mobility_cm2_vs, hole_mobility_cm2_vs, thermal_conductivity_w_mk, cte_ppm_k, notes, created_at, updated_at FROM materials WHERE id = ?1",
+                params![id],
+                Self::map_material,
+            )
+            .optional()
+            .map_err(TechError::from)
+    }
+
+    pub fn get_material_by_slug(&self, slug: &str) -> Result<Option<Material>, TechError> {
+        self.conn
+            .query_row(
+                "SELECT id, slug, name, kind, bandgap_ev, epsilon_r, electron_mobility_cm2_vs, hole_mobility_cm2_vs, thermal_conductivity_w_mk, cte_ppm_k, notes, created_at, updated_at FROM materials WHERE slug = ?1",
+                params![slug],
+                Self::map_material,
+            )
+            .optional()
+            .map_err(TechError::from)
+    }
+
+    pub fn create_material(&self, input: &MaterialInput) -> Result<Material, TechError> {
+        input.validate()?;
+        let ts = now_ts();
+        self.conn.execute(
+            "INSERT INTO materials (slug, name, kind, bandgap_ev, epsilon_r, electron_mobility_cm2_vs, hole_mobility_cm2_vs, thermal_conductivity_w_mk, cte_ppm_k, notes, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+            params![
+                input.slug.trim(),
+                input.name.trim(),
+                input.kind,
+                input.bandgap_ev,
+                input.epsilon_r,
+                input.electron_mobility_cm2_vs,
+                input.hole_mobility_cm2_vs,
+                input.thermal_conductivity_w_mk,
+                input.cte_ppm_k,
+                input.notes,
+                ts
+            ],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        self.get_material(id)?
+            .ok_or_else(|| TechError::Database("материал не найден после вставки".into()))
+    }
+
+    pub fn update_material(&self, id: i64, input: &MaterialInput) -> Result<Material, TechError> {
+        input.validate()?;
+        let changed = self.conn.execute(
+            "UPDATE materials SET slug=?1, name=?2, kind=?3, bandgap_ev=?4, epsilon_r=?5, electron_mobility_cm2_vs=?6, hole_mobility_cm2_vs=?7, thermal_conductivity_w_mk=?8, cte_ppm_k=?9, notes=?10, updated_at=?11 WHERE id=?12",
+            params![
+                input.slug.trim(),
+                input.name.trim(),
+                input.kind,
+                input.bandgap_ev,
+                input.epsilon_r,
+                input.electron_mobility_cm2_vs,
+                input.hole_mobility_cm2_vs,
+                input.thermal_conductivity_w_mk,
+                input.cte_ppm_k,
+                input.notes,
+                now_ts(),
+                id
+            ],
+        )?;
+        if changed == 0 {
+            return Err(TechError::Validation(format!("Материал #{id} не найден")));
+        }
+        self.get_material(id)?
+            .ok_or_else(|| TechError::Database("материал не найден после обновления".into()))
+    }
+
+    pub fn delete_material(&self, id: i64) -> Result<(), TechError> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM materials WHERE id = ?1", params![id])?;
+        if changed == 0 {
+            return Err(TechError::Validation(format!("Материал #{id} не найден")));
         }
         Ok(())
     }
@@ -196,27 +468,11 @@ impl TechStore {
     // Операции (CRUD)
     // ------------------------------------------------------------------
 
-    fn map_operation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Operation> {
-        Ok(Operation {
-            id: row.get(0)?,
-            name: row.get(1)?,
-            category: row.get(2)?,
-            kind: row.get(3)?,
-            temperature_c: row.get(4)?,
-            duration_min: row.get(5)?,
-            dose_cm2: row.get(6)?,
-            energy_kev: row.get(7)?,
-            notes: row.get(8)?,
-            created_at: row.get(9)?,
-            updated_at: row.get(10)?,
-        })
-    }
-
     pub fn list_operations(&self) -> Result<Vec<Operation>, TechError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, name, category, kind, temperature_c, duration_min, dose_cm2, energy_kev, notes, created_at, updated_at FROM operations ORDER BY id",
-        )?;
-        let rows = stmt.query_map([], Self::map_operation)?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {OP_COLUMNS} FROM {OP_FROM} ORDER BY o.id"
+        ))?;
+        let rows = stmt.query_map([], map_operation_row)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -227,9 +483,20 @@ impl TechStore {
     pub fn get_operation(&self, id: i64) -> Result<Option<Operation>, TechError> {
         self.conn
             .query_row(
-                "SELECT id, name, category, kind, temperature_c, duration_min, dose_cm2, energy_kev, notes, created_at, updated_at FROM operations WHERE id = ?1",
+                &format!("SELECT {OP_COLUMNS} FROM {OP_FROM} WHERE o.id = ?1"),
                 params![id],
-                Self::map_operation,
+                map_operation_row,
+            )
+            .optional()
+            .map_err(TechError::from)
+    }
+
+    pub fn get_operation_by_name(&self, name: &str) -> Result<Option<Operation>, TechError> {
+        self.conn
+            .query_row(
+                &format!("SELECT {OP_COLUMNS} FROM {OP_FROM} WHERE o.name = ?1"),
+                params![name],
+                map_operation_row,
             )
             .optional()
             .map_err(TechError::from)
@@ -237,9 +504,16 @@ impl TechStore {
 
     fn insert_operation_raw(&self, input: &OperationInput) -> Result<Operation, TechError> {
         input.validate()?;
+        if let Some(mid) = input.material_id {
+            if self.get_material(mid)?.is_none() {
+                return Err(TechError::Validation(format!(
+                    "Материал #{mid} не найден"
+                )));
+            }
+        }
         let ts = now_ts();
         self.conn.execute(
-            "INSERT INTO operations (name, category, kind, temperature_c, duration_min, dose_cm2, energy_kev, notes, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+            "INSERT INTO operations (name, category, kind, temperature_c, duration_min, dose_cm2, energy_kev, notes, material_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
             params![
                 input.name.trim(),
                 input.category,
@@ -249,6 +523,7 @@ impl TechStore {
                 input.dose_cm2,
                 input.energy_kev,
                 input.notes,
+                input.material_id,
                 ts
             ],
         )?;
@@ -263,8 +538,15 @@ impl TechStore {
 
     pub fn update_operation(&self, id: i64, input: &OperationInput) -> Result<Operation, TechError> {
         input.validate()?;
+        if let Some(mid) = input.material_id {
+            if self.get_material(mid)?.is_none() {
+                return Err(TechError::Validation(format!(
+                    "Материал #{mid} не найден"
+                )));
+            }
+        }
         let changed = self.conn.execute(
-            "UPDATE operations SET name=?1, category=?2, kind=?3, temperature_c=?4, duration_min=?5, dose_cm2=?6, energy_kev=?7, notes=?8, updated_at=?9 WHERE id=?10",
+            "UPDATE operations SET name=?1, category=?2, kind=?3, temperature_c=?4, duration_min=?5, dose_cm2=?6, energy_kev=?7, notes=?8, material_id=?9, updated_at=?10 WHERE id=?11",
             params![
                 input.name.trim(),
                 input.category,
@@ -274,6 +556,7 @@ impl TechStore {
                 input.dose_cm2,
                 input.energy_kev,
                 input.notes,
+                input.material_id,
                 now_ts(),
                 id
             ],
@@ -346,28 +629,28 @@ impl TechStore {
             .map_err(TechError::from)
     }
 
+    pub fn get_route_by_name(&self, name: &str) -> Result<Option<Route>, TechError> {
+        self.conn
+            .query_row(
+                "SELECT id, name, substrate_size_id, diameter_mm, device_kind, wafer_count, description, created_at, updated_at FROM routes WHERE name = ?1",
+                params![name],
+                Self::map_route,
+            )
+            .optional()
+            .map_err(TechError::from)
+    }
+
     pub fn route_steps(&self, route_id: i64) -> Result<Vec<RouteStep>, TechError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT s.position, o.id, o.name, o.category, o.kind, o.temperature_c, o.duration_min, o.dose_cm2, o.energy_kev, o.notes, o.created_at, o.updated_at
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT s.position, {OP_COLUMNS}
              FROM route_steps s JOIN operations o ON o.id = s.operation_id
-             WHERE s.route_id = ?1 ORDER BY s.position",
-        )?;
+             LEFT JOIN materials m ON m.id = o.material_id
+             WHERE s.route_id = ?1 ORDER BY s.position"
+        ))?;
         let rows = stmt.query_map(params![route_id], |row| {
             Ok(RouteStep {
                 position: row.get(0)?,
-                operation: Operation {
-                    id: row.get(1)?,
-                    name: row.get(2)?,
-                    category: row.get(3)?,
-                    kind: row.get(4)?,
-                    temperature_c: row.get(5)?,
-                    duration_min: row.get(6)?,
-                    dose_cm2: row.get(7)?,
-                    energy_kev: row.get(8)?,
-                    notes: row.get(9)?,
-                    created_at: row.get(10)?,
-                    updated_at: row.get(11)?,
-                },
+                operation: map_operation_row_offset(row, 1)?,
             })
         })?;
         let mut out = Vec::new();
@@ -415,6 +698,7 @@ impl TechStore {
                 input.substrate_size_id
             ))
         })?;
+        let device_kind = resolve_device_kind(input, preset.device_kind);
         let ts = now_ts();
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
@@ -424,7 +708,7 @@ impl TechStore {
                 input.name.trim(),
                 preset.id,
                 preset.diameter_mm,
-                preset.device_kind,
+                device_kind,
                 input.wafer_count,
                 input.description,
                 ts
@@ -445,6 +729,7 @@ impl TechStore {
                 input.substrate_size_id
             ))
         })?;
+        let device_kind = resolve_device_kind(input, preset.device_kind);
         let tx = self.conn.unchecked_transaction()?;
         let changed = tx.execute(
             "UPDATE routes SET name=?1, substrate_size_id=?2, diameter_mm=?3, device_kind=?4, wafer_count=?5, description=?6, updated_at=?7 WHERE id=?8",
@@ -452,7 +737,7 @@ impl TechStore {
                 input.name.trim(),
                 preset.id,
                 preset.diameter_mm,
-                preset.device_kind,
+                device_kind,
                 input.wafer_count,
                 input.description,
                 now_ts(),
