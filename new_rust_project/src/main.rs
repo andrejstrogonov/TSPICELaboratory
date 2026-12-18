@@ -16,6 +16,6 @@ fn main() -> Result<(), eframe::Error> {
     eframe::run_native(
         "TSPICE Laboratory",
         options,
-        Box::new(|_cc| Ok(Box::new(TspiceWorkbenchApp::default()) as Box<dyn eframe::App>)),
+        Box::new(|_cc| Box::new(TspiceWorkbenchApp::default()) as Box<dyn eframe::App>),
     )
 }

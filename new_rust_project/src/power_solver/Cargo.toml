@@ -21,6 +21,7 @@ ndarray = { version = "0.15", optional = true }
 numpy = { version = "0.22", optional = true }
 ort = { version = "2.0.0-rc.4", features = ["ndarray"], optional = true }
 serde_json = "1.0"
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 [dev-dependencies]
 approx = "0.5"

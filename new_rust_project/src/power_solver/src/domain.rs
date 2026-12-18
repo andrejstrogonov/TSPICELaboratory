@@ -320,6 +320,12 @@ impl From<std::io::Error> for DomainError {
     }
 }
 
+impl From<serde_json::Error> for DomainError {
+    fn from(e: serde_json::Error) -> Self {
+        Self::Io(e.to_string())
+    }
+}
+
 /// Унифицированные результаты вычислений (общие для ядра, GUI и Python-моста).
 #[derive(Debug, Clone)]
 pub struct FieldResult {

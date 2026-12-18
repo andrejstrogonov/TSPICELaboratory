@@ -359,7 +359,7 @@ pub fn solve_quasistatic_electric_field(
     let result = crate::fem::solve_quasistatic_electric_field(&params, &op, grid_shape, &hw)
         .map_err(|e| DomainError::Unsupported(e.to_string()))?;
 
-    let backend = match result.potential.backend {
+    let backend: String = match result.potential.backend {
         crate::fem::ComputeBackend::CudaFp64 => "CUDA FP64".into(),
         crate::fem::ComputeBackend::CpuScipy => "CPU (sprs/CG)".into(),
     };

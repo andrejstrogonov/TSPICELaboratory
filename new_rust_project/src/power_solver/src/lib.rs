@@ -24,6 +24,7 @@ pub mod extraction;
 pub mod verification;
 pub mod gradient_comparison;
 pub mod hybrid_runtime;
+pub mod tech;
 
 #[cfg(feature = "python")]
 pub mod python_bridge;

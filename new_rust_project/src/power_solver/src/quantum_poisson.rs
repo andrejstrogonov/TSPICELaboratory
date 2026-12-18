@@ -325,7 +325,7 @@ impl PoissonStencilSystem {
         let vt = KB * params.temperature_k / Q_E;
         let doping_net = (params.na_cm3 - params.nd_cm3).abs().max(params.ni_cm3);
         let phi_bi = vt * (doping_net / params.ni_cm3).ln();
-        let v_src_tot = params.v_source + phi_bi;
+        let v_src_tot = cfg.v_source + phi_bi;
         let v_drn_tot = cfg.v_drain + phi_bi;
         let v_gate_eff = cfg.v_gate - params.flatband_voltage_v;
 
@@ -875,7 +875,7 @@ pub fn solve_quantum_charge_distribution(
         for ix in 0..nx {
             let frac_x = ix as f64 / ((nx - 1) as f64);
             // Квазиуровень Ферми электронов вдоль канала от истока к стоку
-            let v_fn = params.v_source + frac_x * (cfg.v_drain - params.v_source);
+            let v_fn = cfg.v_source + frac_x * (cfg.v_drain - cfg.v_source);
             let fermi_level_j = -Q_E * v_fn;
 
             for iy in 0..ny {

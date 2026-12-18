@@ -1,11 +1,26 @@
 //! Основное окно воркбенча TSPICE Laboratory (egui).
+//!
+//! Вкладки:
+//! - «Лаборатория» — расчёты прибора и экспорт модели (A-0..A-6);
+//! - «Операции» — CRUD технологических операций (SQLite);
+//! - «Маршруты» — CRUD маршрутов по кремниевым подложкам 25–450 мм;
+//! - «Партии» — CRUD партий и запуск джобы;
+//! - «Джобы» — очередь джоб как в Jenkins: статусы, логи, Verilog-A/SPICE.
 
 use egui::RichText;
 use egui_plot::{Legend, Line, Plot, PlotPoints};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use tspice_solver::domain::{CurveResult, Device, DeviceKind, SweepConfig};
 use tspice_solver::engine;
+use tspice_solver::tech::{
+    self, Artifact, Batch, BatchInput, Job, JobLog, Operation, OperationInput, Route, RouteInput,
+    TechStore, OPERATION_CATEGORIES, OPERATION_KINDS,
+};
+
+const DEFAULT_DB_PATH: &str = "data/tspice_lab.sqlite";
 
 #[derive(Default)]
 enum RunAction {
@@ -16,6 +31,126 @@ enum RunAction {
     Thermal,
     Electric,
     Quantum,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Lab,
+    Operations,
+    Routes,
+    Batches,
+    Jobs,
+    Calc,
+}
+
+#[derive(Clone)]
+struct OperationForm {
+    name: String,
+    category: String,
+    kind: String,
+    temperature_c: f64,
+    duration_min: f64,
+    dose_cm2: f64,
+    energy_kev: f64,
+    notes: String,
+}
+
+impl Default for OperationForm {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            category: "thermal_deposition".into(),
+            kind: "oxidation".into(),
+            temperature_c: 950.0,
+            duration_min: 30.0,
+            dose_cm2: 0.0,
+            energy_kev: 0.0,
+            notes: String::new(),
+        }
+    }
+}
+
+impl OperationForm {
+    fn from_op(op: &Operation) -> Self {
+        Self {
+            name: op.name.clone(),
+            category: op.category.clone(),
+            kind: op.kind.clone(),
+            temperature_c: op.temperature_c,
+            duration_min: op.duration_min,
+            dose_cm2: op.dose_cm2,
+            energy_kev: op.energy_kev,
+            notes: op.notes.clone(),
+        }
+    }
+
+    fn to_input(&self) -> OperationInput {
+        OperationInput {
+            name: self.name.clone(),
+            category: self.category.clone(),
+            kind: self.kind.clone(),
+            temperature_c: self.temperature_c,
+            duration_min: self.duration_min,
+            dose_cm2: self.dose_cm2,
+            energy_kev: self.energy_kev,
+            notes: self.notes.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RouteForm {
+    name: String,
+    substrate_size_id: String,
+    wafer_count: i64,
+    description: String,
+    operation_ids: Vec<i64>,
+}
+
+impl Default for RouteForm {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            substrate_size_id: tech::substrate_presets()
+                .first()
+                .map(|p| p.id.to_string())
+                .unwrap_or_default(),
+            wafer_count: 25,
+            description: String::new(),
+            operation_ids: Vec::new(),
+        }
+    }
+}
+
+impl RouteForm {
+    fn from_route(route: &Route, steps: &[tech::RouteStep]) -> Self {
+        Self {
+            name: route.name.clone(),
+            substrate_size_id: route.substrate_size_id.clone(),
+            wafer_count: route.wafer_count,
+            description: route.description.clone(),
+            operation_ids: steps.iter().map(|s| s.operation.id).collect(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct BatchForm {
+    lot: String,
+    route_id: i64,
+    wafer_count: i64,
+    substrate: String,
+}
+
+impl Default for BatchForm {
+    fn default() -> Self {
+        Self {
+            lot: String::new(),
+            route_id: 0,
+            wafer_count: 25,
+            substrate: "Si (100)".into(),
+        }
+    }
 }
 
 pub struct TspiceWorkbenchApp {
@@ -32,6 +167,37 @@ pub struct TspiceWorkbenchApp {
     status: String,
     error: Option<String>,
     last_backend: String,
+
+    // Технологический контур
+    tab: Tab,
+    db_path: String,
+    store: Option<TechStore>,
+    operations: Vec<Operation>,
+    routes: Vec<Route>,
+    batches: Vec<Batch>,
+    jobs: Vec<Job>,
+    selected_op: Option<i64>,
+    selected_route: Option<i64>,
+    selected_batch: Option<i64>,
+    selected_job: Option<i64>,
+    op_form: OperationForm,
+    route_form: RouteForm,
+    batch_form: BatchForm,
+    route_step_op: i64,
+    job_logs: Vec<JobLog>,
+    job_artifacts: Vec<Artifact>,
+    selected_artifact: Option<i64>,
+    last_refresh: Instant,
+
+    // Расчёт пластины / уединённого элемента
+    calc_route_id: Option<i64>,
+    calc_batch_id: Option<i64>,
+    calc_die_w: f64,
+    calc_die_h: f64,
+    calc_edge: f64,
+    calc_defects: f64,
+    calc_wafer: Option<tech::WaferReport>,
+    calc_element: Option<tech::ElementProcessReport>,
 }
 
 impl Default for TspiceWorkbenchApp {
@@ -50,6 +216,33 @@ impl Default for TspiceWorkbenchApp {
             status: "Готов к работе. Выберите тип прибора и запустите расчёт.".into(),
             error: None,
             last_backend: "—".into(),
+            tab: Tab::Lab,
+            db_path: DEFAULT_DB_PATH.into(),
+            store: None,
+            operations: Vec::new(),
+            routes: Vec::new(),
+            batches: Vec::new(),
+            jobs: Vec::new(),
+            selected_op: None,
+            selected_route: None,
+            selected_batch: None,
+            selected_job: None,
+            op_form: OperationForm::default(),
+            route_form: RouteForm::default(),
+            batch_form: BatchForm::default(),
+            route_step_op: 0,
+            job_logs: Vec::new(),
+            job_artifacts: Vec::new(),
+            selected_artifact: None,
+            last_refresh: Instant::now() - Duration::from_secs(5),
+            calc_route_id: None,
+            calc_batch_id: None,
+            calc_die_w: 1.0,
+            calc_die_h: 1.0,
+            calc_edge: 3.0,
+            calc_defects: 0.05,
+            calc_wafer: None,
+            calc_element: None,
         }
     }
 }
@@ -179,9 +372,8 @@ impl TspiceWorkbenchApp {
         )
         .map_err(|e| e.to_string())?;
         self.metrics = field.metrics.into_iter().collect();
-        // Срез по середине канала: профиль по z при фиксированных (x,y)
         let (nx, ny, nz) = (field.shape[0], field.shape[1], field.shape[2]);
-        let (midx, midy) = ((nx / 2).max(0), (ny / 2).max(0));
+        let (midx, midy) = (nx / 2, ny / 2);
         let z_profile: Vec<f64> = (0..nz).map(|k| field.values[(midx * ny + midy) * nz + k]).collect();
         self.plots = vec![CurveResult {
             kind: "carrier_density".into(),
@@ -201,7 +393,6 @@ impl TspiceWorkbenchApp {
         if self.plots.is_empty() || !device.is_mos() {
             return Err("Сначала рассчитайте характеристики MOS-прибора (кнопка PDE)".into());
         }
-        // Преобразуем первую кривую idvg в набор свипов экстрактора
         let sweeps: Vec<tspice_solver::extraction::IvSweep> = self
             .plots
             .iter()
@@ -261,6 +452,283 @@ impl TspiceWorkbenchApp {
         self.output_text = report;
         self.status = "JSON-отчёт кривых сформирован".into();
     }
+
+    // ------------------------------------------------------------------
+    // Технологический контур: БД и CRUD
+    // ------------------------------------------------------------------
+
+    fn db_path_buf(&self) -> PathBuf {
+        PathBuf::from(self.db_path.trim())
+    }
+
+    fn open_store(&mut self) {
+        match TechStore::open(self.db_path_buf()) {
+            Ok(store) => {
+                self.store = Some(store);
+                self.error = None;
+                self.status = format!("БД подключена: {}", self.db_path);
+                self.refresh_all();
+            }
+            Err(e) => {
+                self.store = None;
+                self.error = Some(format!("Не удалось открыть БД: {e}"));
+            }
+        }
+    }
+
+    fn refresh_all(&mut self) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let ops = store.list_operations();
+        let routes = store.list_routes();
+        let batches = store.list_batches();
+        let jobs = store.list_jobs();
+        match (ops, routes, batches, jobs) {
+            (Ok(ops), Ok(routes), Ok(batches), Ok(jobs)) => {
+                self.operations = ops;
+                self.routes = routes;
+                self.batches = batches;
+                self.jobs = jobs;
+            }
+            _ => {}
+        }
+        if self.batch_form.route_id == 0 {
+            if let Some(first) = self.routes.first() {
+                self.batch_form.route_id = first.id;
+                self.batch_form.wafer_count = first.wafer_count;
+            }
+        }
+        if self.route_step_op == 0 {
+            if let Some(first) = self.operations.first() {
+                self.route_step_op = first.id;
+            }
+        }
+        self.refresh_job_details();
+    }
+
+    fn refresh_job_details(&mut self) {
+        let Some(job_id) = self.selected_job else {
+            self.job_logs.clear();
+            self.job_artifacts.clear();
+            return;
+        };
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let logs = store.list_logs(job_id);
+        let artifacts = store.list_artifacts(job_id);
+        if let Ok(logs) = logs {
+            self.job_logs = logs;
+        }
+        if let Ok(artifacts) = artifacts {
+            self.job_artifacts = artifacts;
+        }
+    }
+
+    fn select_operation(&mut self, id: i64) {
+        self.selected_op = Some(id);
+        if let Some(op) = self.operations.iter().find(|o| o.id == id) {
+            self.op_form = OperationForm::from_op(op);
+        }
+    }
+
+    fn select_route(&mut self, id: i64) {
+        self.selected_route = Some(id);
+        let steps = self
+            .store
+            .as_ref()
+            .and_then(|s| s.route_steps(id).ok())
+            .unwrap_or_default();
+        if let Some(route) = self.routes.iter().find(|r| r.id == id) {
+            self.route_form = RouteForm::from_route(route, &steps);
+        }
+    }
+
+    fn select_batch(&mut self, id: i64) {
+        self.selected_batch = Some(id);
+        if let Some(batch) = self.batches.iter().find(|b| b.id == id) {
+            self.batch_form = BatchForm {
+                lot: batch.lot.clone(),
+                route_id: batch.route_id,
+                wafer_count: batch.wafer_count,
+                substrate: batch.substrate.clone(),
+            };
+        }
+    }
+
+    fn select_job(&mut self, id: i64) {
+        self.selected_job = Some(id);
+        self.selected_artifact = None;
+        self.refresh_job_details();
+    }
+
+    fn save_operation(&mut self, update: bool) {
+        let Some(store) = self.store.as_ref() else {
+            self.error = Some("БД не открыта".into());
+            return;
+        };
+        let input = self.op_form.to_input();
+        let result = if update {
+            match self.selected_op {
+                Some(id) => store.update_operation(id, &input),
+                None => Err(tech::TechError::Validation("Операция не выбрана".into())),
+            }
+        } else {
+            store.create_operation(&input)
+        };
+        match result {
+            Ok(op) => {
+                self.status = format!("Операция #{} сохранена: {}", op.id, op.name);
+                self.selected_op = Some(op.id);
+                self.error = None;
+                self.refresh_all();
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    fn delete_operation(&mut self) {
+        let (Some(store), Some(id)) = (self.store.as_ref(), self.selected_op) else {
+            return;
+        };
+        match store.delete_operation(id) {
+            Ok(()) => {
+                self.status = format!("Операция #{id} удалена");
+                self.selected_op = None;
+                self.op_form = OperationForm::default();
+                self.error = None;
+                self.refresh_all();
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    fn save_route(&mut self, update: bool) {
+        let Some(store) = self.store.as_ref() else {
+            self.error = Some("БД не открыта".into());
+            return;
+        };
+        let input = RouteInput {
+            name: self.route_form.name.clone(),
+            substrate_size_id: self.route_form.substrate_size_id.clone(),
+            wafer_count: self.route_form.wafer_count,
+            description: self.route_form.description.clone(),
+            operation_ids: self.route_form.operation_ids.clone(),
+        };
+        let result = if update {
+            match self.selected_route {
+                Some(id) => store.update_route(id, &input),
+                None => Err(tech::TechError::Validation("Маршрут не выбран".into())),
+            }
+        } else {
+            store.create_route(&input)
+        };
+        match result {
+            Ok(route) => {
+                self.status = format!("Маршрут #{} сохранён: {}", route.id, route.name);
+                self.selected_route = Some(route.id);
+                self.error = None;
+                self.refresh_all();
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    fn delete_route(&mut self) {
+        let (Some(store), Some(id)) = (self.store.as_ref(), self.selected_route) else {
+            return;
+        };
+        match store.delete_route(id) {
+            Ok(()) => {
+                self.status = format!("Маршрут #{id} удалён");
+                self.selected_route = None;
+                self.route_form = RouteForm::default();
+                self.error = None;
+                self.refresh_all();
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    fn save_batch(&mut self, update: bool) {
+        let Some(store) = self.store.as_ref() else {
+            self.error = Some("БД не открыта".into());
+            return;
+        };
+        let input = BatchInput {
+            lot: self.batch_form.lot.clone(),
+            route_id: self.batch_form.route_id,
+            wafer_count: self.batch_form.wafer_count,
+            substrate: self.batch_form.substrate.clone(),
+        };
+        let result = if update {
+            match self.selected_batch {
+                Some(id) => store.update_batch(id, &input),
+                None => Err(tech::TechError::Validation("Партия не выбрана".into())),
+            }
+        } else {
+            store.create_batch(&input)
+        };
+        match result {
+            Ok(batch) => {
+                self.status = format!("Партия #{} сохранена: {}", batch.id, batch.lot);
+                self.selected_batch = Some(batch.id);
+                self.error = None;
+                self.refresh_all();
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    fn delete_batch(&mut self) {
+        let (Some(store), Some(id)) = (self.store.as_ref(), self.selected_batch) else {
+            return;
+        };
+        match store.delete_batch(id) {
+            Ok(()) => {
+                self.status = format!("Партия #{id} удалена");
+                self.selected_batch = None;
+                self.batch_form = BatchForm::default();
+                self.error = None;
+                self.refresh_all();
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    fn submit_job(&mut self, batch_id: i64) {
+        let Some(store) = self.store.as_ref() else {
+            self.error = Some("БД не открыта".into());
+            return;
+        };
+        let name = format!("job-batch-{batch_id}");
+        match store.create_job(batch_id, &name) {
+            Ok(job) => {
+                tech::spawn_job(self.db_path_buf(), job.id, tech::job_files_dir());
+                self.selected_job = Some(job.id);
+                self.status = format!("Джоба #{} загружена в очередь", job.id);
+                self.error = None;
+                self.tab = Tab::Jobs;
+                self.refresh_all();
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    fn rerun_job(&mut self) {
+        let batch_id = self
+            .selected_job
+            .and_then(|id| self.jobs.iter().find(|j| j.id == id))
+            .map(|j| j.batch_id);
+        if let Some(batch_id) = batch_id {
+            self.submit_job(batch_id);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // UI: лаборатория
+    // ------------------------------------------------------------------
 
     fn device_header_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Параметры прибора");
@@ -323,10 +791,14 @@ impl TspiceWorkbenchApp {
         });
         ui.horizontal_wrapped(|ui| {
             if ui.button("Экстракция модели").clicked() {
-                self.run_extraction().unwrap_or_else(|e| self.error = Some(e));
+                if let Err(e) = self.run_extraction() {
+                    self.error = Some(e);
+                }
             }
             if ui.button("Verilog-A (память)").clicked() {
-                self.run_verilog_a().unwrap_or_else(|e| self.error = Some(e));
+                if let Err(e) = self.run_verilog_a() {
+                    self.error = Some(e);
+                }
             }
             if ui.button("Экспорт JSON кривых").clicked() {
                 self.export_json();
@@ -340,6 +812,832 @@ impl TspiceWorkbenchApp {
             self.import_csv();
         }
     }
+
+    fn lab_tab_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(330.0);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    self.device_header_ui(ui);
+                    ui.separator();
+                    self.run_buttons_ui(ui);
+                });
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                ui.heading("Результаты");
+                if !self.metrics.is_empty() {
+                    egui::CollapsingHeader::new("Метрики")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            egui::Grid::new("metrics").striped(true).show(ui, |ui| {
+                                for (k, v) in &self.metrics {
+                                    ui.label(k);
+                                    ui.label(format!("{v:.4e}"));
+                                    ui.end_row();
+                                }
+                            });
+                        });
+                }
+                if !self.plots.is_empty() {
+                    let plot = Plot::new("results_plot")
+                        .height(320.0_f32)
+                        .legend(Legend::default());
+                    plot.show(ui, |plot_ui| {
+                        for curve in &self.plots {
+                            let points: Vec<[f64; 2]> = curve
+                                .x
+                                .iter()
+                                .zip(curve.y.iter())
+                                .map(|(&x, &y)| [x, y])
+                                .collect();
+                            plot_ui.line(
+                                Line::new(PlotPoints::from(points)).name(curve.label.clone()),
+                            );
+                        }
+                    });
+                }
+                if !self.output_text.is_empty() {
+                    ui.separator();
+                    ui.label("Экспорт / модель");
+                    egui::ScrollArea::vertical()
+                        .max_height(200.0_f32)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.output_text)
+                                    .code_editor()
+                                    .desired_rows(10),
+                            );
+                        });
+                }
+            });
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // UI: операции
+    // ------------------------------------------------------------------
+
+    fn operations_tab_ui(&mut self, ui: &mut egui::Ui) {
+        let mut to_select: Option<i64> = None;
+        let mut create_new = false;
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(280.0);
+                ui.heading("Операции");
+                if ui.button("Новая операция").clicked() {
+                    create_new = true;
+                }
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for op in &self.operations {
+                        let selected = self.selected_op == Some(op.id);
+                        let text = format!(
+                            "#{} {} [{} · {}]",
+                            op.id,
+                            op.name,
+                            op.kind,
+                            tech::operation_category_label(&op.category)
+                        );
+                        if ui.selectable_label(selected, text).clicked() {
+                            to_select = Some(op.id);
+                        }
+                    }
+                });
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                ui.heading(if self.selected_op.is_some() {
+                    "Редактирование операции"
+                } else {
+                    "Новая операция"
+                });
+                egui::Grid::new("op_form_grid")
+                    .num_columns(2)
+                    .spacing(egui::vec2(8.0, 4.0))
+                    .show(ui, |ui| {
+                        ui.label("Название");
+                        ui.add(egui::TextEdit::singleline(&mut self.op_form.name).desired_width(360.0));
+                        ui.end_row();
+                        ui.label("Группа");
+                        egui::ComboBox::from_id_source("op_category_combo")
+                            .selected_text(tech::operation_category_label(&self.op_form.category))
+                            .show_ui(ui, |ui| {
+                                for c in OPERATION_CATEGORIES {
+                                    ui.selectable_value(
+                                        &mut self.op_form.category,
+                                        c.to_string(),
+                                        tech::operation_category_label(c),
+                                    );
+                                }
+                            });
+                        ui.end_row();
+                        ui.label("Тип");
+                        egui::ComboBox::from_id_source("op_kind_combo")
+                            .selected_text(tech::operation_kind_label(&self.op_form.kind))
+                            .show_ui(ui, |ui| {
+                                for k in OPERATION_KINDS {
+                                    ui.selectable_value(
+                                        &mut self.op_form.kind,
+                                        k.to_string(),
+                                        format!("{k} — {}", tech::operation_kind_label(k)),
+                                    );
+                                }
+                            });
+                        ui.end_row();
+                        num_field(ui, "T [°C]", &mut self.op_form.temperature_c);
+                        num_field(ui, "Время [мин]", &mut self.op_form.duration_min);
+                        num_field(ui, "Доза [см⁻²]", &mut self.op_form.dose_cm2);
+                        num_field(ui, "Энергия [кэВ]", &mut self.op_form.energy_kev);
+                        ui.label("Примечания");
+                        ui.add(egui::TextEdit::singleline(&mut self.op_form.notes).desired_width(360.0));
+                        ui.end_row();
+                    });
+                ui.horizontal(|ui| {
+                    if ui.button("Создать").clicked() {
+                        self.save_operation(false);
+                    }
+                    if ui.button("Обновить").clicked() {
+                        self.save_operation(true);
+                    }
+                    if ui.button("Удалить").clicked() {
+                        self.delete_operation();
+                    }
+                });
+            });
+        });
+        if let Some(id) = to_select {
+            self.select_operation(id);
+        }
+        if create_new {
+            self.selected_op = None;
+            self.op_form = OperationForm::default();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // UI: маршруты
+    // ------------------------------------------------------------------
+
+    fn routes_tab_ui(&mut self, ui: &mut egui::Ui) {
+        let mut to_select: Option<i64> = None;
+        let mut create_new = false;
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(300.0);
+                ui.heading("Маршруты (подложки 25–450 мм)");
+                if ui.button("Новый маршрут").clicked() {
+                    create_new = true;
+                }
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for route in &self.routes {
+                        let selected = self.selected_route == Some(route.id);
+                        let text = format!(
+                            "#{} {} · {:.0} мм · {}",
+                            route.id, route.name, route.diameter_mm, route.device_kind
+                        );
+                        if ui.selectable_label(selected, text).clicked() {
+                            to_select = Some(route.id);
+                        }
+                    }
+                });
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                ui.heading(if self.selected_route.is_some() {
+                    "Редактирование маршрута"
+                } else {
+                    "Новый маршрут"
+                });
+                egui::Grid::new("route_form_grid")
+                    .num_columns(2)
+                    .spacing(egui::vec2(8.0, 4.0))
+                    .show(ui, |ui| {
+                        ui.label("Название");
+                        ui.add(egui::TextEdit::singleline(&mut self.route_form.name).desired_width(360.0));
+                        ui.end_row();
+                        ui.label("Подложка");
+                        let current_label = tech::substrate_preset(&self.route_form.substrate_size_id)
+                            .map(|p| p.label)
+                            .unwrap_or("—");
+                        egui::ComboBox::from_id_source("route_substrate_combo")
+                            .selected_text(current_label)
+                            .show_ui(ui, |ui| {
+                                for preset in tech::substrate_presets() {
+                                    ui.selectable_value(
+                                        &mut self.route_form.substrate_size_id,
+                                        preset.id.to_string(),
+                                        format!("{} · {}", preset.label, preset.tech_node),
+                                    );
+                                }
+                            });
+                        ui.end_row();
+                        ui.label("Пластин в партии");
+                        ui.add(egui::DragValue::new(&mut self.route_form.wafer_count).speed(1).clamp_range(1..=1000));
+                        ui.end_row();
+                        ui.label("Описание");
+                        ui.add(egui::TextEdit::singleline(&mut self.route_form.description).desired_width(360.0));
+                        ui.end_row();
+                    });
+
+                ui.separator();
+                ui.label("Шаги маршрута:");
+                let mut remove_at: Option<usize> = None;
+                let mut move_up: Option<usize> = None;
+                let mut move_down: Option<usize> = None;
+                egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                    for (idx, op_id) in self.route_form.operation_ids.iter().enumerate() {
+                        let label = self
+                            .operations
+                            .iter()
+                            .find(|o| o.id == *op_id)
+                            .map(|o| format!("{}. {} [{}]", idx + 1, o.name, o.kind))
+                            .unwrap_or_else(|| format!("{}. удалённая операция #{op_id}", idx + 1));
+                        ui.horizontal(|ui| {
+                            ui.label(label);
+                            if ui.small_button("↑").clicked() && idx > 0 {
+                                move_up = Some(idx);
+                            }
+                            if ui.small_button("↓").clicked() {
+                                move_down = Some(idx);
+                            }
+                            if ui.small_button("✖").clicked() {
+                                remove_at = Some(idx);
+                            }
+                        });
+                    }
+                });
+                if let Some(idx) = remove_at {
+                    self.route_form.operation_ids.remove(idx);
+                }
+                if let Some(idx) = move_up {
+                    self.route_form.operation_ids.swap(idx, idx - 1);
+                }
+                if let Some(idx) = move_down {
+                    if idx + 1 < self.route_form.operation_ids.len() {
+                        self.route_form.operation_ids.swap(idx, idx + 1);
+                    }
+                }
+                ui.horizontal(|ui| {
+                    let selected_label = self
+                        .operations
+                        .iter()
+                        .find(|o| o.id == self.route_step_op)
+                        .map(|o| format!("{} [{}]", o.name, o.kind))
+                        .unwrap_or_else(|| "выберите операцию".into());
+                    egui::ComboBox::from_id_source("route_add_op_combo")
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            for op in &self.operations {
+                                ui.selectable_value(
+                                    &mut self.route_step_op,
+                                    op.id,
+                                    format!("{} [{}]", op.name, op.kind),
+                                );
+                            }
+                        });
+                    if ui.button("Добавить шаг").clicked() && self.route_step_op != 0 {
+                        self.route_form.operation_ids.push(self.route_step_op);
+                    }
+                });
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Создать").clicked() {
+                        self.save_route(false);
+                    }
+                    if ui.button("Обновить").clicked() {
+                        self.save_route(true);
+                    }
+                    if ui.button("Удалить").clicked() {
+                        self.delete_route();
+                    }
+                });
+            });
+        });
+        if let Some(id) = to_select {
+            self.select_route(id);
+        }
+        if create_new {
+            self.selected_route = None;
+            self.route_form = RouteForm::default();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // UI: партии
+    // ------------------------------------------------------------------
+
+    fn batches_tab_ui(&mut self, ui: &mut egui::Ui) {
+        let mut to_select: Option<i64> = None;
+        let mut create_new = false;
+        let mut submit_batch: Option<i64> = None;
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(320.0);
+                ui.heading("Партии на кремниевых подложках");
+                if ui.button("Новая партия").clicked() {
+                    create_new = true;
+                }
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for batch in &self.batches {
+                        let selected = self.selected_batch == Some(batch.id);
+                        let text = format!(
+                            "#{} {} · {:.0} мм · {} шт. · {}",
+                            batch.id, batch.lot, batch.diameter_mm, batch.wafer_count, batch.status
+                        );
+                        if ui.selectable_label(selected, text).clicked() {
+                            to_select = Some(batch.id);
+                        }
+                    }
+                });
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                ui.heading(if self.selected_batch.is_some() {
+                    "Редактирование партии"
+                } else {
+                    "Новая партия"
+                });
+                egui::Grid::new("batch_form_grid")
+                    .num_columns(2)
+                    .spacing(egui::vec2(8.0, 4.0))
+                    .show(ui, |ui| {
+                        ui.label("Lot / номер партии");
+                        ui.add(egui::TextEdit::singleline(&mut self.batch_form.lot).desired_width(300.0));
+                        ui.end_row();
+                        ui.label("Маршрут");
+                        let route_label = self
+                            .routes
+                            .iter()
+                            .find(|r| r.id == self.batch_form.route_id)
+                            .map(|r| format!("#{} {} ({:.0} мм)", r.id, r.name, r.diameter_mm))
+                            .unwrap_or_else(|| "выберите маршрут".into());
+                        egui::ComboBox::from_id_source("batch_route_combo")
+                            .selected_text(route_label)
+                            .show_ui(ui, |ui| {
+                                for route in &self.routes {
+                                    ui.selectable_value(
+                                        &mut self.batch_form.route_id,
+                                        route.id,
+                                        format!(
+                                            "#{} {} · {:.0} мм · {}",
+                                            route.id, route.name, route.diameter_mm, route.device_kind
+                                        ),
+                                    );
+                                }
+                            });
+                        ui.end_row();
+                        ui.label("Пластин");
+                        ui.add(egui::DragValue::new(&mut self.batch_form.wafer_count).speed(1).clamp_range(1..=1000));
+                        ui.end_row();
+                        ui.label("Подложка");
+                        ui.add(egui::TextEdit::singleline(&mut self.batch_form.substrate).desired_width(300.0));
+                        ui.end_row();
+                    });
+                ui.horizontal(|ui| {
+                    if ui.button("Создать").clicked() {
+                        self.save_batch(false);
+                    }
+                    if ui.button("Обновить").clicked() {
+                        self.save_batch(true);
+                    }
+                    if ui.button("Удалить").clicked() {
+                        self.delete_batch();
+                    }
+                    if ui.button("Загрузить джобу в Jenkins").clicked() {
+                        submit_batch = self.selected_batch;
+                    }
+                });
+            });
+        });
+        if let Some(id) = to_select {
+            self.select_batch(id);
+        }
+        if create_new {
+            self.selected_batch = None;
+            self.batch_form = BatchForm::default();
+            if let Some(first) = self.routes.first() {
+                self.batch_form.route_id = first.id;
+                self.batch_form.wafer_count = first.wafer_count;
+            }
+        }
+        if let Some(batch_id) = submit_batch {
+            self.submit_job(batch_id);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // UI: джобы
+    // ------------------------------------------------------------------
+
+    fn status_color(status: &str) -> egui::Color32 {
+        match status {
+            "success" => egui::Color32::from_rgb(60, 170, 90),
+            "failed" => egui::Color32::RED,
+            "running" => egui::Color32::from_rgb(220, 170, 40),
+            "queued" => egui::Color32::from_rgb(120, 160, 220),
+            _ => egui::Color32::GRAY,
+        }
+    }
+
+    fn jobs_tab_ui(&mut self, ui: &mut egui::Ui) {
+        let mut to_select: Option<i64> = None;
+        let mut rerun = false;
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(300.0);
+                ui.heading("Джобы (Jenkins-очередь)");
+                if ui.button("Перезапустить выбранную").clicked() {
+                    rerun = true;
+                }
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for job in &self.jobs {
+                        let selected = self.selected_job == Some(job.id);
+                        let text = format!("#{} {} · {}", job.id, job.name, job.status.to_uppercase());
+                        let label = RichText::new(text).color(Self::status_color(&job.status));
+                        if ui.selectable_label(selected, label).clicked() {
+                            to_select = Some(job.id);
+                        }
+                    }
+                });
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                if let Some(job_id) = self.selected_job {
+                    if let Some(job) = self.jobs.iter().find(|j| j.id == job_id) {
+                        ui.heading(format!("Джоба #{} — {}", job.id, job.name));
+                        ui.label(format!("Партия: #{} · Маршрут: #{}", job.batch_id, job.route_id));
+                        ui.label(
+                            RichText::new(format!("Статус: {}", job.status.to_uppercase()))
+                                .color(Self::status_color(&job.status)),
+                        );
+                        if !job.jenkins_url.is_empty() {
+                            ui.label(format!("Jenkins: {}", job.jenkins_url));
+                        }
+                    }
+                    ui.separator();
+                    ui.label("Лог джобы");
+                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                        let mut log_text = String::new();
+                        for line in &self.job_logs {
+                            log_text.push_str(&format!("[{}] {:<5} {}\n", line.ts, line.level, line.message));
+                        }
+                        let mut view = log_text;
+                        ui.add(
+                            egui::TextEdit::multiline(&mut view)
+                                .code_editor()
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(12),
+                        );
+                    });
+                    ui.separator();
+                    ui.label("Артефакты (Verilog-A / SPICE)");
+                    let mut artifact_click: Option<i64> = None;
+                    for art in &self.job_artifacts {
+                        let selected = self.selected_artifact == Some(art.id);
+                        let text = format!("[{}] {} → {}", art.kind, art.filename, art.path);
+                        if ui.selectable_label(selected, text).clicked() {
+                            artifact_click = Some(art.id);
+                        }
+                    }
+                    if let Some(id) = artifact_click {
+                        self.selected_artifact = Some(id);
+                    }
+                    let content = self
+                        .selected_artifact
+                        .and_then(|id| self.job_artifacts.iter().find(|a| a.id == id))
+                        .or_else(|| self.job_artifacts.first())
+                        .map(|a| a.content.clone())
+                        .unwrap_or_default();
+                    if !content.is_empty() {
+                        let mut view = content;
+                        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut view)
+                                    .code_editor()
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(16),
+                            );
+                        });
+                    }
+                } else {
+                    ui.label("Выберите джобу слева.");
+                }
+            });
+        });
+        if let Some(id) = to_select {
+            self.select_job(id);
+        }
+        if rerun {
+            self.rerun_job();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // UI: расчёт пластины / уединённого элемента
+    // ------------------------------------------------------------------
+
+    fn run_calc(&mut self) {
+        let Some(store) = self.store.as_ref() else {
+            self.error = Some("БД не открыта".into());
+            return;
+        };
+        let Some(route_id) = self.calc_route_id else {
+            self.error = Some("Выберите маршрут".into());
+            return;
+        };
+        let route = match store.get_route(route_id) {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                self.error = Some(format!("Маршрут #{route_id} не найден"));
+                return;
+            }
+            Err(e) => {
+                self.error = Some(e.to_string());
+                return;
+            }
+        };
+        let steps = match store.route_steps(route_id) {
+            Ok(s) => s,
+            Err(e) => {
+                self.error = Some(e.to_string());
+                return;
+            }
+        };
+        let batch = match self
+            .calc_batch_id
+            .and_then(|id| store.get_batch(id).ok().flatten())
+            .or_else(|| {
+                self.batches
+                    .iter()
+                    .find(|b| b.route_id == route_id)
+                    .cloned()
+            }) {
+            Some(b) => b,
+            None => {
+                let preset = tech::substrate_preset(&route.substrate_size_id);
+                let diameter = preset.map(|p| p.diameter_mm).unwrap_or(100.0);
+                Batch {
+                    id: 0,
+                    lot: format!("CALC-{}", route_id),
+                    route_id: route_id,
+                    wafer_count: route.wafer_count.max(1),
+                    substrate: "Si (100)".into(),
+                    route_name: route.name.clone(),
+                    diameter_mm: diameter,
+                    status: "calc".into(),
+                    created_at: 0,
+                    updated_at: 0,
+                }
+            }
+        };
+        let die_w = self.calc_die_w.max(0.01);
+        let die_h = self.calc_die_h.max(0.01);
+        let params = tech::WaferParams {
+            die_width_mm: die_w,
+            die_height_mm: die_h,
+            edge_exclusion_mm: self.calc_edge.max(0.0),
+            defect_density_cm2: self.calc_defects.max(0.0),
+            ..tech::WaferParams::default()
+        };
+        match tech::simulate_wafer(&route, &batch, &steps, &params) {
+            Ok(wafer) => {
+                let element = wafer.element.clone();
+                self.status = format!(
+                    "Пластина {} мм: {} кристаллов, годных {} ({:.2}%), партия {:.1} ч; элемент: Tox={:.2} нм, xj={:.1} нм",
+                    wafer.diameter_mm,
+                    wafer.dies_per_wafer,
+                    wafer.good_dies_per_wafer,
+                    wafer.yield_pct,
+                    wafer.lot_time_hours,
+                    element.final_tox_nm,
+                    element.junction_depth_nm
+                );
+                self.error = None;
+                self.calc_wafer = Some(wafer);
+                self.calc_element = Some(element);
+            }
+            Err(e) => {
+                self.error = Some(e.to_string());
+                self.status = format!("Ошибка расчёта: {e}");
+            }
+        }
+    }
+
+    fn calc_tab_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Расчёт всей пластины и уединённого элемента");
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Маршрут:");
+            let selected_route = self
+                .calc_route_id
+                .and_then(|id| self.routes.iter().find(|r| r.id == id))
+                .map(|r| format!("#{} {}", r.id, r.name))
+                .unwrap_or_else(|| "—".into());
+            egui::ComboBox::from_id_source("calc_route")
+                .selected_text(selected_route)
+                .show_ui(ui, |ui| {
+                    for r in &self.routes {
+                        ui.selectable_value(
+                            &mut self.calc_route_id,
+                            Some(r.id),
+                            format!("#{} {} ({} мм)", r.id, r.name, r.device_kind),
+                        );
+                    }
+                });
+            ui.label("Партия:");
+            let selected_batch = self
+                .calc_batch_id
+                .and_then(|id| self.batches.iter().find(|b| b.id == id))
+                .map(|b| format!("#{} {} ({} мм × {})", b.id, b.lot, b.diameter_mm, b.wafer_count))
+                .unwrap_or_else(|| "авто".into());
+            egui::ComboBox::from_id_source("calc_batch")
+                .selected_text(selected_batch)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.calc_batch_id, None, "авто (по маршруту)");
+                    for b in &self.batches {
+                        ui.selectable_value(
+                            &mut self.calc_batch_id,
+                            Some(b.id),
+                            format!("#{} {} ({} мм × {})", b.id, b.lot, b.diameter_mm, b.wafer_count),
+                        );
+                    }
+                });
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Кристалл, мм:");
+            ui.add(egui::DragValue::new(&mut self.calc_die_w).speed(0.05).clamp_range(0.05..=100.0));
+            ui.label("×");
+            ui.add(egui::DragValue::new(&mut self.calc_die_h).speed(0.05).clamp_range(0.05..=100.0));
+            ui.label("Edge exclusion, мм:");
+            ui.add(egui::DragValue::new(&mut self.calc_edge).speed(0.1).clamp_range(0.0..=50.0));
+            ui.label("Дефектность, см⁻²:");
+            ui.add(egui::DragValue::new(&mut self.calc_defects).speed(0.005).clamp_range(0.0..=10.0).max_decimals(4));
+            if ui.button("Рассчитать").clicked() {
+                self.run_calc();
+            }
+        });
+        ui.separator();
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if let Some(wafer) = &self.calc_wafer {
+                ui.heading(format!(
+                    "Пластина Ø{:.0} мм (рабочая область Ø{:.1} мм) · {} × {}",
+                    wafer.diameter_mm, wafer.usable_diameter_mm, wafer.wafer_count, "кристаллов"
+                ));
+                egui::Grid::new("calc_wafer_grid")
+                    .num_columns(2)
+                    .spacing(egui::vec2(12.0, 4.0))
+                    .show(ui, |ui| {
+                        ui.label("Кристалл");
+                        ui.label(format!(
+                            "{:.2} × {:.2} мм ({:.3} мм²)",
+                            wafer.die_width_mm, wafer.die_height_mm, wafer.die_area_mm2
+                        ));
+                        ui.end_row();
+                        ui.label("Кристаллов на пластине");
+                        ui.label(format!(
+                            "{} (использование площади {:.1}%)",
+                            wafer.dies_per_wafer, wafer.area_utilization_pct
+                        ));
+                        ui.end_row();
+                        ui.label("Дефектов на пластину");
+                        ui.label(format!("{}", wafer.defect_count));
+                        ui.end_row();
+                        ui.label("Проверка годных (CP)");
+                        ui.label(format!(
+                            "годных {} / негодных {} → выход {:.2}% (Пуассон: {:.2}%)",
+                            wafer.map_good, wafer.map_failed, wafer.yield_pct, wafer.poisson_yield_pct
+                        ));
+                        ui.end_row();
+                        ui.label("Партия: годных / всего");
+                        ui.label(format!(
+                            "{} / {} (брак {})",
+                            wafer.good_dies_lot, wafer.gross_dies_lot, wafer.failed_dies_lot
+                        ));
+                        ui.end_row();
+                        ui.label("Толщина оксида");
+                        ui.label(format!(
+                            "средняя {:.3} нм, мин {:.3}, макс {:.3}, неоднородность {:.2}%",
+                            wafer.mean_tox_nm, wafer.min_tox_nm, wafer.max_tox_nm, wafer.uniformity_pct
+                        ));
+                        ui.end_row();
+                        for z in &wafer.zones {
+                            ui.label(format!("Зона {} ({:.1}–{:.1} мм)", z.label, z.radius_from_mm, z.radius_to_mm));
+                            ui.label(format!("Tox средняя {:.3} нм", z.mean_tox_nm));
+                            ui.end_row();
+                        }
+                        ui.label("Слоёв литографии");
+                        ui.label(format!("{}", wafer.mask_layers));
+                        ui.end_row();
+                        ui.label("Время обработки");
+                        ui.label(format!(
+                            "{:.1} мин/пластина, партия {:.1} ч",
+                            wafer.per_wafer_time_min, wafer.lot_time_hours
+                        ));
+                        ui.end_row();
+                        ui.label("Thermal budget");
+                        ui.label(format!("{:.3} мин при 1000 °C", wafer.thermal_budget_min_1000c));
+                        ui.end_row();
+                    });
+
+                ui.label("Карта годных кристаллов (G — годный, X — брак, . — вне зоны):");
+                egui::ScrollArea::both().max_height(240.0).show(ui, |ui| {
+                    let mut map_text = wafer.map_lines.join("\n");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut map_text)
+                            .code_editor()
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+            } else {
+                ui.label("Выберите маршрут и нажмите «Рассчитать».");
+            }
+
+            if let Some(element) = &self.calc_element {
+                ui.separator();
+                ui.heading(format!(
+                    "Уединённый элемент: {} ({}) · маршрут '{}'",
+                    element.device_name, element.device_kind, element.route_name
+                ));
+                egui::Grid::new("calc_element_grid")
+                    .num_columns(2)
+                    .spacing(egui::vec2(12.0, 4.0))
+                    .show(ui, |ui| {
+                        ui.label("Финальная геометрия");
+                        ui.label(format!(
+                            "L={:.4} мкм, W={:.3} мкм, Tox={:.3} нм, N={:.2e} см⁻³",
+                            element.final_length_um,
+                            element.final_width_um,
+                            element.final_tox_nm,
+                            element.final_doping_cm3
+                        ));
+                        ui.end_row();
+                        ui.label("Глубина p-n перехода");
+                        ui.label(format!("{:.1} нм", element.junction_depth_nm));
+                        ui.end_row();
+                        ui.label("Thermal budget");
+                        ui.label(format!("{:.3} мин при 1000 °C", element.total_thermal_budget_min_1000c));
+                        ui.end_row();
+                        ui.label("Подложка после backgrinding");
+                        ui.label(format!("{:.1} мкм", element.final_substrate_thickness_um));
+                        ui.end_row();
+                        if let Some(imp) = &element.implant {
+                            ui.label("Имплантация (LSS)");
+                            ui.label(format!(
+                                "E={:.0} кэВ, dose={:.2e} см⁻², Rp={:.1} нм, ΔRp={:.1} нм",
+                                imp.energy_kev, imp.dose_cm2, imp.rp_nm, imp.straggle_nm
+                            ));
+                            ui.end_row();
+                        }
+                    });
+                ui.label("Пошаговая физическая модель:");
+                egui::ScrollArea::vertical()
+                    .id_source("calc_steps_scroll")
+                    .max_height(300.0)
+                    .show(ui, |ui| {
+                        for step in &element.steps {
+                            ui.label(format!(
+                                "{}. {} [{}] — {}",
+                                step.position + 1,
+                                step.name,
+                                step.kind,
+                                step.effect_note
+                            ));
+                        }
+                    });
+            }
+        });
+    }
+
+    fn tech_toolbar_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("БД:");
+            ui.add(egui::TextEdit::singleline(&mut self.db_path).desired_width(260.0));
+            if ui.button("Открыть / обновить").clicked() {
+                self.open_store();
+            }
+            if self.store.is_some() {
+                ui.label(RichText::new("● SQLite подключена").color(egui::Color32::from_rgb(60, 170, 90)));
+            } else {
+                ui.label(RichText::new("○ БД не открыта").color(egui::Color32::GRAY));
+            }
+        });
+    }
+
+    fn tab_bar_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            for (tab, label) in [
+                (Tab::Lab, "Лаборатория"),
+                (Tab::Operations, "Операции"),
+                (Tab::Routes, "Маршруты"),
+                (Tab::Batches, "Партии"),
+                (Tab::Jobs, "Джобы"),
+                (Tab::Calc, "Расчёт пластины / элемента"),
+            ] {
+                ui.selectable_value(&mut self.tab, tab, label);
+            }
+        });
+    }
 }
 
 fn num_field(ui: &mut egui::Ui, label: &str, value: &mut f64) {
@@ -350,6 +1648,28 @@ fn num_field(ui: &mut egui::Ui, label: &str, value: &mut f64) {
 
 impl eframe::App for TspiceWorkbenchApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let running = self
+            .jobs
+            .iter()
+            .any(|j| j.status == "queued" || j.status == "running");
+        let now = Instant::now();
+        if self.store.is_some()
+            && (running || now.duration_since(self.last_refresh) > Duration::from_millis(1000))
+        {
+            self.refresh_all();
+            self.last_refresh = now;
+        }
+        if running {
+            ctx.request_repaint_after(Duration::from_millis(300));
+        }
+
+        egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
+            self.tab_bar_ui(ui);
+            if self.tab != Tab::Lab {
+                self.tech_toolbar_ui(ui);
+            }
+        });
+
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&self.status).monospace());
@@ -359,63 +1679,13 @@ impl eframe::App for TspiceWorkbenchApp {
             });
         });
 
-        egui::SidePanel::left("device_panel").resizable(true).default_width(330.0_f32).show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                self.device_header_ui(ui);
-                ui.separator();
-                self.run_buttons_ui(ui);
-            });
-        });
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("Результаты");
-
-            if !self.metrics.is_empty() {
-                egui::CollapsingHeader::new("Метрики")
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        egui::Grid::new("metrics").striped(true).show(ui, |ui| {
-                            for (k, v) in &self.metrics {
-                                ui.label(k);
-                                ui.label(format!("{v:.4e}"));
-                                ui.end_row();
-                            }
-                        });
-                    });
-            }
-
-            if !self.plots.is_empty() {
-                let plot = Plot::new("results_plot")
-                    .height(360.0_f32)
-                    .legend(Legend::default());
-                plot.show(ui, |plot_ui| {
-                    for curve in &self.plots {
-                        let points: Vec<[f64; 2]> = curve
-                            .x
-                            .iter()
-                            .zip(curve.y.iter())
-                            .map(|(&x, &y)| [x, y])
-                            .collect();
-                        plot_ui.line(
-                            Line::new(PlotPoints::from(points)).name(curve.label.clone()),
-                        );
-                    }
-                });
-            }
-
-            if !self.output_text.is_empty() {
-                ui.separator();
-                ui.label("Экспорт / модель");
-                egui::ScrollArea::vertical()
-                    .max_height(240.0_f32)
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut self.output_text)
-                                .code_editor()
-                                .desired_rows(12),
-                        );
-                    });
-            }
+        egui::CentralPanel::default().show(ctx, |ui| match self.tab {
+            Tab::Lab => self.lab_tab_ui(ui),
+            Tab::Operations => self.operations_tab_ui(ui),
+            Tab::Routes => self.routes_tab_ui(ui),
+            Tab::Batches => self.batches_tab_ui(ui),
+            Tab::Jobs => self.jobs_tab_ui(ui),
+            Tab::Calc => self.calc_tab_ui(ui),
         });
     }
 }

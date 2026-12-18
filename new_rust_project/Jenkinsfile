@@ -112,6 +112,27 @@ pipeline {
                 }
             }
         }
+        stage('Qodana') {
+            environment {
+                QODANA_TOKEN = credentials('qodana-token')
+            }
+            agent {
+                docker {
+                    args '''
+                        -v "${WORKSPACE}":/data/project
+                        --entrypoint=""
+                        '''
+                    image 'jetbrains/qodana-<linter>'
+                }
+            }
+            when {
+                branch 'master'
+                branch 'technology-gpu'
+            }
+            steps {
+                sh '''qodana'''
+            }
+        }
     }
 
     post {
@@ -125,52 +146,3 @@ pipeline {
         }
     }
 }
-
-/**
- * Обертка для безопасного выполнения стейджа.
- * Принимает имя стейджа и блок кода. Если код падает, статус FAILURE мгновенно летит в Nexus.
- */
-def runStage(String stageName, Closure body) {
-    echo "=== Starting Stage: ${stageName} ==="
-    sendStageStatus(stageName, 'RUNNING', 'Stage is currently executing...')
-
-    try {
-        body()
-        sendStageStatus(stageName, 'SUCCESS', 'Stage completed successfully.')
-        echo "=== Completed Stage: ${stageName} ==="
-    } catch (Exception e) {
-        def errorMessage = e.getMessage() ?: e.toString()
-        sendStageStatus(stageName, 'FAILURE', "Error details:\n${errorMessage}")
-        echo "=== FAILED Stage: ${stageName} ==="
-        throw e
-    }
-}
-
-/**
- * Функция отправки статусов и логов в Nexus Raw-репозиторий
- */
-def sendStageStatus(String stageName, String status, String message) {
-    withCredentials([usernamePassword(credentialsId: "${NEXUS_CREDENTIALS_ID}", usernameVariable: 'NEXUS_USER', passwordVariable: 'NEXUS_PASSWORD')]) {
-        def timestamp = sh(script: "date '+%Y-%m-%d %H:%M:%S'", returnStdout: true).trim()
-
-        def logContent = """=========================================
-PROJECT:    ${APP_NAME}
-BUILD:      #${BUILD_NUMBER}
-STAGE:      ${stageName}
-STATUS:     ${status}
-TIMESTAMP:  ${timestamp}
-=========================================
-${message}
-"""
-
-        def fileName = "status-${stageName}.txt"
-        writeFile file: fileName, text: logContent
-
-        sh """
-            curl -s -S -u "${NEXUS_USER}:${NEXUS_PASSWORD}" \
-            --upload-file ./${fileName} \
-            "${NEXUS_URL}/repository/${RAW_REPOSITORY}/${APP_NAME}/${BUILD_NUMBER}/${fileName}"
-        """
-    }
-}
-
