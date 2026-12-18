@@ -17,8 +17,9 @@ use tspice_solver::domain::{CurveResult, Device, DeviceKind, SweepConfig};
 use tspice_solver::engine;
 use tspice_solver::tech::{
     self, Artifact, Batch, BatchInput, Job, JobLog, Material, MaterialInput, Operation,
-    OperationInput, PdkBundle, PdkTarget, Route, RouteInput, TechStore, MATERIAL_KINDS,
-    OPERATION_CATEGORIES, OPERATION_KINDS,
+    OperationInput, PdkBundle, PdkLayer, PdkLayerInput, PdkTarget, Route, RouteInput,
+    SubstratePreset, SubstratePresetInput, TechStore, MATERIAL_KINDS, OPERATION_CATEGORIES,
+    OPERATION_KINDS,
 };
 
 const DEFAULT_DB_PATH: &str = "data/tspice_lab.sqlite";
@@ -44,6 +45,8 @@ enum Tab {
     Calc,
     Materials,
     Pdk,
+    PdkLayers,
+    Presets,
 }
 
 #[derive(Clone)]
@@ -101,6 +104,120 @@ impl OperationForm {
             energy_kev: self.energy_kev,
             notes: self.notes.clone(),
             material_id: self.material_id,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PresetForm {
+    id: String,
+    label: String,
+    diameter_mm: f64,
+    wafer_count: i64,
+    device_kind: String,
+    tech_node: String,
+    material_slug: String,
+    is_silicon: bool,
+}
+
+impl Default for PresetForm {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            label: String::new(),
+            diameter_mm: 100.0,
+            wafer_count: 25,
+            device_kind: "planar_mosfet".into(),
+            tech_node: String::new(),
+            material_slug: "si".into(),
+            is_silicon: true,
+        }
+    }
+}
+
+impl PresetForm {
+    fn from_preset(p: &SubstratePreset) -> Self {
+        Self {
+            id: p.id.clone(),
+            label: p.label.clone(),
+            diameter_mm: p.diameter_mm,
+            wafer_count: p.wafer_count,
+            device_kind: p.device_kind.clone(),
+            tech_node: p.tech_node.clone(),
+            material_slug: p.material_slug.clone(),
+            is_silicon: p.is_silicon,
+        }
+    }
+
+    fn to_input(&self) -> SubstratePresetInput {
+        SubstratePresetInput {
+            id: self.id.clone(),
+            label: self.label.clone(),
+            diameter_mm: self.diameter_mm,
+            wafer_count: self.wafer_count,
+            device_kind: self.device_kind.clone(),
+            tech_node: self.tech_node.clone(),
+            material_slug: self.material_slug.clone(),
+            is_silicon: self.is_silicon,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PdkLayerForm {
+    name: String,
+    purpose: String,
+    gds: i64,
+    datatype: i64,
+    color: String,
+    thickness_nm: f64,
+    eps: f64,
+    sheet_ohm: f64,
+    cap_ff_um: f64,
+}
+
+impl Default for PdkLayerForm {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            purpose: "drawing".into(),
+            gds: 0,
+            datatype: 0,
+            color: "white".into(),
+            thickness_nm: 0.0,
+            eps: 1.0,
+            sheet_ohm: 0.0,
+            cap_ff_um: 0.0,
+        }
+    }
+}
+
+impl PdkLayerForm {
+    fn from_layer(l: &PdkLayer) -> Self {
+        Self {
+            name: l.name.clone(),
+            purpose: l.purpose.clone(),
+            gds: l.gds,
+            datatype: l.datatype,
+            color: l.color.clone(),
+            thickness_nm: l.thickness_nm,
+            eps: l.eps,
+            sheet_ohm: l.sheet_ohm,
+            cap_ff_um: l.cap_ff_um,
+        }
+    }
+
+    fn to_input(&self) -> PdkLayerInput {
+        PdkLayerInput {
+            name: self.name.clone(),
+            purpose: self.purpose.clone(),
+            gds: self.gds,
+            datatype: self.datatype,
+            color: self.color.clone(),
+            thickness_nm: self.thickness_nm,
+            eps: self.eps,
+            sheet_ohm: self.sheet_ohm,
+            cap_ff_um: self.cap_ff_um,
         }
     }
 }
@@ -281,6 +398,13 @@ pub struct TspiceWorkbenchApp {
     pdk_bundle: Option<PdkBundle>,
     pdk_selected_file: Option<usize>,
     pdk_dir: String,
+    graph_summary: String,
+    layers: Vec<PdkLayer>,
+    selected_layer: Option<i64>,
+    layer_form: PdkLayerForm,
+    presets: Vec<SubstratePreset>,
+    selected_preset: Option<String>,
+    preset_form: PresetForm,
 }
 
 impl Default for TspiceWorkbenchApp {
@@ -334,6 +458,13 @@ impl Default for TspiceWorkbenchApp {
             pdk_bundle: None,
             pdk_selected_file: None,
             pdk_dir: String::new(),
+            graph_summary: String::new(),
+            layers: Vec::new(),
+            selected_layer: None,
+            layer_form: PdkLayerForm::default(),
+            presets: Vec::new(),
+            selected_preset: None,
+            preset_form: PresetForm::default(),
         }
     }
 }
@@ -579,6 +710,12 @@ impl TspiceWorkbenchApp {
         if let Ok(m) = materials {
             self.materials = m;
         }
+        if let Ok(layers) = store.list_pdk_layers() {
+            self.layers = layers;
+        }
+        if let Ok(presets) = store.list_substrate_presets() {
+            self.presets = presets;
+        }
         match (ops, routes, batches, jobs) {
             (Ok(ops), Ok(routes), Ok(batches), Ok(jobs)) => {
                 self.operations = ops;
@@ -588,6 +725,10 @@ impl TspiceWorkbenchApp {
             }
             _ => {}
         }
+        self.graph_summary = store
+            .graph()
+            .map(|g| g.summary())
+            .unwrap_or_default();
         if self.batch_form.route_id == 0 {
             if let Some(first) = self.routes.first() {
                 self.batch_form.route_id = first.id;
@@ -1137,16 +1278,19 @@ impl TspiceWorkbenchApp {
                         ui.add(egui::TextEdit::singleline(&mut self.route_form.name).desired_width(360.0));
                         ui.end_row();
                         ui.label("Подложка");
-                        let current_label = tech::substrate_preset(&self.route_form.substrate_size_id)
-                            .map(|p| p.label)
-                            .unwrap_or("—");
+                        let current_label = self
+                            .presets
+                            .iter()
+                            .find(|p| p.id == self.route_form.substrate_size_id)
+                            .map(|p| p.label.clone())
+                            .unwrap_or_else(|| "—".into());
                         egui::ComboBox::from_id_source("route_substrate_combo")
                             .selected_text(current_label)
                             .show_ui(ui, |ui| {
-                                for preset in tech::substrate_presets() {
+                                for preset in &self.presets {
                                     ui.selectable_value(
                                         &mut self.route_form.substrate_size_id,
-                                        preset.id.to_string(),
+                                        preset.id.clone(),
                                         format!("{} · {}", preset.label, preset.tech_node),
                                     );
                                 }
@@ -1156,8 +1300,10 @@ impl TspiceWorkbenchApp {
                         let selected_kind = if self.route_form.device_kind.trim().is_empty() {
                             format!(
                                 "по подложке ({})",
-                                tech::substrate_preset(&self.route_form.substrate_size_id)
-                                    .map(|p| p.device_kind)
+                                self.presets
+                                    .iter()
+                                    .find(|p| p.id == self.route_form.substrate_size_id)
+                                    .map(|p| p.device_kind.as_str())
                                     .unwrap_or("planar_mosfet")
                             )
                         } else {
@@ -1524,8 +1670,12 @@ impl TspiceWorkbenchApp {
             }) {
             Some(b) => b,
             None => {
-                let preset = tech::substrate_preset(&route.substrate_size_id);
-                let diameter = preset.map(|p| p.diameter_mm).unwrap_or(100.0);
+                let diameter = self
+                    .presets
+                    .iter()
+                    .find(|p| p.id == route.substrate_size_id)
+                    .map(|p| p.diameter_mm)
+                    .unwrap_or(100.0);
                 Batch {
                     id: 0,
                     lot: format!("CALC-{}", route_id),
@@ -1550,7 +1700,8 @@ impl TspiceWorkbenchApp {
             ..tech::WaferParams::default()
         };
         let materials = store.list_materials().unwrap_or_default();
-        match tech::simulate_wafer_with_materials(&route, &batch, &steps, &params, &materials) {
+        let presets = store.list_substrate_presets().unwrap_or_default();
+        match tech::simulate_wafer_with_presets(&route, &batch, &steps, &params, &materials, &presets) {
             Ok(wafer) => {
                 let element = wafer.element.clone();
                 self.status = format!(
@@ -1925,13 +2076,18 @@ impl TspiceWorkbenchApp {
             .find(|b| b.route_id == route_id)
             .cloned()
             .or_else(|| {
-                let preset = tech::substrate_preset(&route.substrate_size_id);
+                let diameter = self
+                    .presets
+                    .iter()
+                    .find(|p| p.id == route.substrate_size_id)
+                    .map(|p| p.diameter_mm)
+                    .unwrap_or(100.0);
                 Some(Batch {
                     id: 0,
                     lot: format!("PDK-{route_id}"),
                     route_id,
                     route_name: route.name.clone(),
-                    diameter_mm: preset.map(|p| p.diameter_mm).unwrap_or(100.0),
+                    diameter_mm: diameter,
                     wafer_count: route.wafer_count.max(1),
                     substrate: "material".into(),
                     status: "pdk".into(),
@@ -1944,14 +2100,16 @@ impl TspiceWorkbenchApp {
             return;
         };
         let materials = store.list_materials().unwrap_or_default();
-        let element = match tech::simulate_element_with_materials(&route, &batch, &steps, &materials) {
+        let presets = store.list_substrate_presets().unwrap_or_default();
+        let element = match tech::simulate_element_with_presets(&route, &batch, &steps, &materials, &presets) {
             Ok(e) => e,
             Err(e) => {
                 self.error = Some(e.to_string());
                 return;
             }
         };
-        match tech::generate_pdk(self.pdk_target, &element.device, &route) {
+        let layers = store.list_pdk_layers().unwrap_or_default();
+        match tech::generate_pdk_with_layers(self.pdk_target, &element.device, &route, &layers) {
             Ok(bundle) => {
                 let dir = match bundle.write_to(format!("data/pdk/route{route_id}")) {
                     Ok(d) => d.display().to_string(),
@@ -1974,6 +2132,272 @@ impl TspiceWorkbenchApp {
                 self.error = Some(e.to_string());
                 self.status = format!("Ошибка PDK: {e}");
             }
+        }
+    }
+
+    fn save_layer(&mut self, update: bool) {
+        let Some(store) = self.store.as_ref() else {
+            self.error = Some("БД не открыта".into());
+            return;
+        };
+        let input = self.layer_form.to_input();
+        let result = if update {
+            match self.selected_layer {
+                Some(id) => store.update_pdk_layer(id, &input),
+                None => Err(tech::TechError::Validation("Слой PDK не выбран".into())),
+            }
+        } else {
+            store.create_pdk_layer(&input)
+        };
+        match result {
+            Ok(l) => {
+                self.status = format!("Слой PDK #{} сохранён: {}/{}", l.id, l.name, l.purpose);
+                self.selected_layer = Some(l.id);
+                self.error = None;
+                self.refresh_all();
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    fn delete_layer(&mut self) {
+        let (Some(store), Some(id)) = (self.store.as_ref(), self.selected_layer) else {
+            return;
+        };
+        match store.delete_pdk_layer(id) {
+            Ok(()) => {
+                self.status = format!("Слой PDK #{id} удалён");
+                self.selected_layer = None;
+                self.layer_form = PdkLayerForm::default();
+                self.error = None;
+                self.refresh_all();
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    fn save_preset(&mut self, update: bool) {
+        let Some(store) = self.store.as_ref() else {
+            self.error = Some("БД не открыта".into());
+            return;
+        };
+        let input = self.preset_form.to_input();
+        let result = if update {
+            match self.selected_preset.clone() {
+                Some(id) => store.update_substrate_preset(&id, &input),
+                None => Err(tech::TechError::Validation("Пресет подложки не выбран".into())),
+            }
+        } else {
+            store.create_substrate_preset(&input)
+        };
+        match result {
+            Ok(p) => {
+                self.status = format!("Пресет подложки '{}' сохранён: {}", p.id, p.label);
+                self.selected_preset = Some(p.id.clone());
+                self.error = None;
+                self.refresh_all();
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    fn delete_preset(&mut self) {
+        let (Some(store), Some(id)) = (self.store.as_ref(), self.selected_preset.clone()) else {
+            return;
+        };
+        match store.delete_substrate_preset(&id) {
+            Ok(()) => {
+                self.status = format!("Пресет подложки '{id}' удалён");
+                self.selected_preset = None;
+                self.preset_form = PresetForm::default();
+                self.error = None;
+                self.refresh_all();
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    fn presets_tab_ui(&mut self, ui: &mut egui::Ui) {
+        let mut to_select: Option<String> = None;
+        let mut create_new = false;
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(360.0);
+                ui.heading("Пресеты подложек (SQLite)");
+                if ui.button("Новый пресет").clicked() {
+                    create_new = true;
+                }
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for p in &self.presets {
+                        let selected = self.selected_preset.as_deref() == Some(p.id.as_str());
+                        let text = format!(
+                            "{} · {} мм · {} шт · {} · {} · {}",
+                            p.id, p.diameter_mm, p.wafer_count, p.device_kind, p.material_slug,
+                            if p.is_silicon { "Si" } else { "non-Si" }
+                        );
+                        if ui.selectable_label(selected, text).clicked() {
+                            to_select = Some(p.id.clone());
+                        }
+                    }
+                });
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                ui.heading(if self.selected_preset.is_some() {
+                    "Редактирование пресета"
+                } else {
+                    "Новый пресет подложки"
+                });
+                egui::Grid::new("preset_form_grid")
+                    .num_columns(2)
+                    .spacing(egui::vec2(8.0, 4.0))
+                    .show(ui, |ui| {
+                        ui.label("ID");
+                        ui.add(egui::TextEdit::singleline(&mut self.preset_form.id).desired_width(320.0));
+                        ui.end_row();
+                        ui.label("Название");
+                        ui.add(egui::TextEdit::singleline(&mut self.preset_form.label).desired_width(320.0));
+                        ui.end_row();
+                        num_field(ui, "Диаметр [мм]", &mut self.preset_form.diameter_mm);
+                        ui.label("Пластин в партии");
+                        ui.add(egui::DragValue::new(&mut self.preset_form.wafer_count).clamp_range(1..=1000));
+                        ui.end_row();
+                        ui.label("Семейство прибора");
+                        egui::ComboBox::from_id_source("preset_device_kind_combo")
+                            .selected_text(self.preset_form.device_kind.clone())
+                            .show_ui(ui, |ui| {
+                                for k in tspice_solver::domain::DeviceKind::ALL {
+                                    let id = k.as_str();
+                                    ui.selectable_value(
+                                        &mut self.preset_form.device_kind,
+                                        id.to_string(),
+                                        id,
+                                    );
+                                }
+                            });
+                        ui.end_row();
+                        ui.label("Технологический узел");
+                        ui.add(egui::TextEdit::singleline(&mut self.preset_form.tech_node).desired_width(320.0));
+                        ui.end_row();
+                        ui.label("Материал (slug)");
+                        egui::ComboBox::from_id_source("preset_material_combo")
+                            .selected_text(self.preset_form.material_slug.clone())
+                            .show_ui(ui, |ui| {
+                                for m in &self.materials {
+                                    ui.selectable_value(
+                                        &mut self.preset_form.material_slug,
+                                        m.slug.clone(),
+                                        format!("{} ({})", m.name, m.slug),
+                                    );
+                                }
+                            });
+                        ui.end_row();
+                        ui.label("Кремниевая лестница");
+                        ui.checkbox(&mut self.preset_form.is_silicon, "Si (25–450 мм)");
+                        ui.end_row();
+                    });
+                ui.horizontal(|ui| {
+                    if ui.button("Создать").clicked() {
+                        self.save_preset(false);
+                    }
+                    if ui.button("Обновить").clicked() {
+                        self.save_preset(true);
+                    }
+                    if ui.button("Удалить").clicked() {
+                        self.delete_preset();
+                    }
+                });
+            });
+        });
+        if let Some(id) = to_select {
+            self.selected_preset = Some(id.clone());
+            if let Some(p) = self.presets.iter().find(|p| p.id == id) {
+                self.preset_form = PresetForm::from_preset(p);
+            }
+        }
+        if create_new {
+            self.selected_preset = None;
+            self.preset_form = PresetForm::default();
+        }
+    }
+
+    fn pdk_layers_tab_ui(&mut self, ui: &mut egui::Ui) {
+        let mut to_select: Option<i64> = None;
+        let mut create_new = false;
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(340.0);
+                ui.heading("Слои PDK (SQLite)");
+                if ui.button("Новый слой").clicked() {
+                    create_new = true;
+                }
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for l in &self.layers {
+                        let selected = self.selected_layer == Some(l.id);
+                        let text = format!(
+                            "#{} {} {} GDS {}/{} · {} · t={:.0} нм, ε={:.1}, Rs={:.3}",
+                            l.id, l.name, l.purpose, l.gds, l.datatype, l.color,
+                            l.thickness_nm, l.eps, l.sheet_ohm
+                        );
+                        if ui.selectable_label(selected, text).clicked() {
+                            to_select = Some(l.id);
+                        }
+                    }
+                });
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                ui.heading(if self.selected_layer.is_some() {
+                    "Редактирование слоя PDK"
+                } else {
+                    "Новый слой PDK"
+                });
+                egui::Grid::new("pdk_layer_form_grid")
+                    .num_columns(2)
+                    .spacing(egui::vec2(8.0, 4.0))
+                    .show(ui, |ui| {
+                        ui.label("Имя (GDS layer)");
+                        ui.add(egui::TextEdit::singleline(&mut self.layer_form.name).desired_width(320.0));
+                        ui.end_row();
+                        ui.label("Purpose");
+                        ui.add(egui::TextEdit::singleline(&mut self.layer_form.purpose).desired_width(320.0));
+                        ui.end_row();
+                        ui.label("GDS number");
+                        ui.add(egui::DragValue::new(&mut self.layer_form.gds));
+                        ui.end_row();
+                        ui.label("Datatype");
+                        ui.add(egui::DragValue::new(&mut self.layer_form.datatype));
+                        ui.end_row();
+                        ui.label("Цвет (display.drf)");
+                        ui.add(egui::TextEdit::singleline(&mut self.layer_form.color).desired_width(320.0));
+                        ui.end_row();
+                        num_field(ui, "Толщина [нм]", &mut self.layer_form.thickness_nm);
+                        num_field(ui, "εr", &mut self.layer_form.eps);
+                        num_field(ui, "Rsheet [Ом/кв]", &mut self.layer_form.sheet_ohm);
+                        num_field(ui, "C [фФ/мкм]", &mut self.layer_form.cap_ff_um);
+                    });
+                ui.horizontal(|ui| {
+                    if ui.button("Создать").clicked() {
+                        self.save_layer(false);
+                    }
+                    if ui.button("Обновить").clicked() {
+                        self.save_layer(true);
+                    }
+                    if ui.button("Удалить").clicked() {
+                        self.delete_layer();
+                    }
+                });
+            });
+        });
+        if let Some(id) = to_select {
+            self.selected_layer = Some(id);
+            if let Some(l) = self.layers.iter().find(|l| l.id == id) {
+                self.layer_form = PdkLayerForm::from_layer(l);
+            }
+        }
+        if create_new {
+            self.selected_layer = None;
+            self.layer_form = PdkLayerForm::default();
         }
     }
 
@@ -2078,6 +2502,8 @@ impl TspiceWorkbenchApp {
                 (Tab::Calc, "Расчёт пластины / элемента"),
                 (Tab::Materials, "Материалы"),
                 (Tab::Pdk, "PDK"),
+                (Tab::PdkLayers, "Слои PDK"),
+                (Tab::Presets, "Пресеты подложек"),
             ] {
                 ui.selectable_value(&mut self.tab, tab, label);
             }
@@ -2118,6 +2544,14 @@ impl eframe::App for TspiceWorkbenchApp {
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&self.status).monospace());
+                if !self.graph_summary.is_empty() {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(&self.graph_summary)
+                            .small()
+                            .color(egui::Color32::GRAY),
+                    );
+                }
                 if let Some(err) = &self.error {
                     ui.label(RichText::new(format!("⚠ {err}")).color(egui::Color32::RED));
                 }
@@ -2133,6 +2567,8 @@ impl eframe::App for TspiceWorkbenchApp {
             Tab::Calc => self.calc_tab_ui(ui),
             Tab::Materials => self.materials_tab_ui(ui),
             Tab::Pdk => self.pdk_tab_ui(ui),
+            Tab::PdkLayers => self.pdk_layers_tab_ui(ui),
+            Tab::Presets => self.presets_tab_ui(ui),
         });
     }
 }

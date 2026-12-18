@@ -874,3 +874,449 @@ fn tech_non_silicon_recipes_are_producible_and_pdk_generated() {
     assert!(non_si_slugs.iter().any(|s| s == "sapphire"));
     assert!(non_si_slugs.iter().any(|s| s == "diamond"));
 }
+
+#[test]
+fn tech_in_memory_graph_model_sync() {
+    use tspice_solver::tech::{
+        BatchInput, EdgeKind, ModelNode, NodeKind, OperationInput, RouteInput, TechGraph, TechStore,
+    };
+
+    let store = TechStore::in_memory().expect("store");
+    let material = store
+        .create_material(&tspice_solver::tech::MaterialInput {
+            slug: "graph_test_mat".into(),
+            name: "Граф-материал".into(),
+            kind: "semiconductor".into(),
+            bandgap_ev: 1.5,
+            epsilon_r: 10.0,
+            electron_mobility_cm2_vs: 500.0,
+            hole_mobility_cm2_vs: 100.0,
+            thermal_conductivity_w_mk: 20.0,
+            cte_ppm_k: 3.0,
+            notes: "graph-test".into(),
+        })
+        .expect("material");
+    let op_a = store
+        .create_operation(&OperationInput {
+            name: "Граф-операция A".into(),
+            category: "thermal_deposition".into(),
+            kind: "oxidation".into(),
+            temperature_c: 1000.0,
+            duration_min: 20.0,
+            dose_cm2: 0.0,
+            energy_kev: 0.0,
+            notes: String::new(),
+            material_id: Some(material.id),
+        })
+        .expect("op a");
+    let op_b = store
+        .create_operation(&OperationInput {
+            name: "Граф-операция B".into(),
+            category: "metallization".into(),
+            kind: "pvd".into(),
+            temperature_c: 250.0,
+            duration_min: 10.0,
+            dose_cm2: 0.0,
+            energy_kev: 0.0,
+            notes: String::new(),
+            material_id: None,
+        })
+        .expect("op b");
+    let route = store
+        .create_route(&RouteInput {
+            name: "Граф-маршрут".into(),
+            substrate_size_id: "si100".into(),
+            device_kind: String::new(),
+            wafer_count: 5,
+            description: "graph-test".into(),
+            operation_ids: vec![op_b.id, op_a.id],
+        })
+        .expect("route");
+    let batch = store
+        .create_batch(&BatchInput {
+            lot: "GRAPH-LOT-1".into(),
+            route_id: route.id,
+            wafer_count: 5,
+            substrate: "Si".into(),
+        })
+        .expect("batch");
+    let job = store.create_job(batch.id, "graph-job").expect("job");
+    store.append_log(job.id, "INFO", "graph log line").expect("log");
+    store
+        .add_artifact(job.id, "test", "graph.txt", "mem://graph.txt", "hello")
+        .expect("artifact");
+
+    let graph = store.graph().expect("graph");
+    let stats = graph.stats();
+    assert_eq!(stats.materials, store.list_materials().expect("m").len());
+    assert_eq!(stats.operations, store.list_operations().expect("o").len());
+    assert_eq!(stats.routes, store.list_routes().expect("r").len());
+    assert_eq!(stats.batches, store.list_batches().expect("b").len());
+    assert_eq!(stats.jobs, store.list_jobs().expect("j").len());
+    assert_eq!(stats.logs, 1);
+    assert_eq!(stats.artifacts, 1);
+    assert_eq!(stats.nodes, stats.materials + stats.operations + stats.routes + stats.batches + stats.jobs + 2);
+    assert!(stats.uses_material >= 1);
+    let expected_steps: usize = store
+        .list_routes()
+        .expect("routes")
+        .iter()
+        .map(|r| store.route_steps(r.id).expect("steps").len())
+        .sum();
+    assert_eq!(stats.route_steps, expected_steps);
+
+    // Узлы и рёбра шагов маршрута в правильном порядке.
+    let route_node = graph.find(NodeKind::Route, route.id).expect("route node");
+    let steps = graph.route_operations(route.id).expect("steps");
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0].id, op_b.id);
+    assert_eq!(steps[1].id, op_a.id);
+    let step_edges = graph.out_edges(route_node, Some(EdgeKind::RouteStep));
+    assert_eq!(step_edges.len(), 2);
+    let positions: Vec<i64> = step_edges.iter().filter_map(|e| e.position).collect();
+    assert_eq!(positions, vec![0, 1]);
+
+    // Связь операции с материалом.
+    let mat = graph.operation_material(op_a.id).expect("material edge");
+    assert_eq!(mat.slug, "graph_test_mat");
+    assert!(graph.operation_material(op_b.id).is_none());
+
+    // Партия → маршрут, джоба → партия/логи/артефакты.
+    assert_eq!(graph.batch_route(batch.id).expect("batch route").id, route.id);
+    assert_eq!(graph.job_batch(job.id).expect("job batch").id, batch.id);
+    assert_eq!(graph.job_logs(job.id).len(), 1);
+    assert_eq!(graph.job_logs(job.id)[0].message, "graph log line");
+    assert_eq!(graph.job_artifacts(job.id).len(), 1);
+    assert_eq!(graph.job_artifacts(job.id)[0].filename, "graph.txt");
+
+    // Обход графа: от партии достижимы маршрут и операции.
+    let batch_node = graph.find(NodeKind::Batch, batch.id).expect("batch node");
+    let reachable = graph.bfs(batch_node, None);
+    assert!(reachable.contains(&route_node));
+    for op in &steps {
+        let op_node = graph.find(NodeKind::Operation, op.id).expect("op node");
+        assert!(reachable.contains(&op_node));
+    }
+    assert!(graph.summary().contains("граф:"));
+
+    // Синхронизация: новые сущности и изменения материалов/привязок видны после sync_from_store.
+    let mut graph2 = TechGraph::new();
+    graph2.sync_from_store(&store).expect("sync");
+    assert_eq!(graph2.stats(), stats);
+    let op_c = store
+        .create_operation(&OperationInput {
+            name: "Граф-операция C".into(),
+            category: "wafer_prep".into(),
+            kind: "cleaning".into(),
+            temperature_c: 25.0,
+            duration_min: 5.0,
+            dose_cm2: 0.0,
+            energy_kev: 0.0,
+            notes: String::new(),
+            material_id: Some(material.id),
+        })
+        .expect("op c");
+    let old_route = store.get_route(route.id).expect("get").expect("route");
+    store
+        .update_route(
+            route.id,
+            &RouteInput {
+                name: old_route.name.clone(),
+                substrate_size_id: old_route.substrate_size_id.clone(),
+                device_kind: old_route.device_kind.clone(),
+                wafer_count: old_route.wafer_count,
+                description: old_route.description.clone(),
+                operation_ids: vec![op_b.id, op_c.id, op_a.id],
+            },
+        )
+        .expect("update route");
+    graph2.sync_from_store(&store).expect("resync");
+    let resynced = graph2.route_operations(route.id).expect("steps2");
+    assert_eq!(resynced.len(), 3);
+    assert_eq!(resynced[1].id, op_c.id);
+    assert!(graph2.find(NodeKind::Operation, op_c.id).is_some());
+    assert!(matches!(
+        graph2.node_by_key(NodeKind::Operation, op_c.id).map(|n| &n.node),
+        Some(ModelNode::Operation(_))
+    ));
+}
+
+#[test]
+fn tech_pdk_layers_stored_in_sqlite_and_editable() {
+    use tspice_solver::tech::{
+        generate_pdk_with_layers, simulate_element_with_materials, Batch, PdkLayerInput, PdkTarget,
+        TechStore,
+    };
+
+    let store = TechStore::in_memory().expect("store");
+    let layers = store.list_pdk_layers().expect("layers");
+    assert!(layers.len() >= 13, "слоёв PDK: {}", layers.len());
+    let m1 = layers
+        .iter()
+        .find(|l| l.name == "METAL1" && l.purpose == "drawing")
+        .expect("METAL1 drawing");
+    assert_eq!(m1.gds, 7);
+    assert!(m1.thickness_nm > 0.0);
+
+    // Редактирование существующего слоя в SQLite.
+    let edited = PdkLayerInput {
+        name: m1.name.clone(),
+        purpose: m1.purpose.clone(),
+        gds: 42,
+        datatype: 3,
+        color: "gold".into(),
+        thickness_nm: 555.0,
+        eps: 5.5,
+        sheet_ohm: 0.012,
+        cap_ff_um: 0.222,
+    };
+    let updated = store.update_pdk_layer(m1.id, &edited).expect("update layer");
+    assert_eq!(updated.gds, 42);
+    assert_eq!(updated.color, "gold");
+
+    // Валидация.
+    let bad = PdkLayerInput {
+        name: "BAD NAME".into(),
+        ..edited.clone()
+    };
+    assert!(store.create_pdk_layer(&bad).is_err());
+    let bad_eps = PdkLayerInput {
+        name: "GOOD_NAME".into(),
+        eps: 0.0,
+        ..edited.clone()
+    };
+    assert!(store.create_pdk_layer(&bad_eps).is_err());
+
+    // Создание и удаление слоя.
+    let custom = store
+        .create_pdk_layer(&PdkLayerInput {
+            name: "MIM".into(),
+            purpose: "drawing".into(),
+            gds: 60,
+            datatype: 0,
+            color: "olive".into(),
+            thickness_nm: 35.0,
+            eps: 7.5,
+            sheet_ohm: 12.0,
+            cap_ff_um: 1.2,
+        })
+        .expect("create layer");
+    assert_eq!(store.list_pdk_layers().expect("layers").len(), layers.len() + 1);
+
+    // PDK использует актуальные слои из БД.
+    let route = store
+        .list_routes()
+        .expect("routes")
+        .into_iter()
+        .find(|r| r.name.starts_with("Маршрут ") && r.device_kind == "planar_mosfet")
+        .expect("route");
+    let steps = store.route_steps(route.id).expect("steps");
+    let mats = store.list_materials().expect("materials");
+    let batch = Batch {
+        id: 0,
+        lot: "LAYER-TEST".into(),
+        route_id: route.id,
+        route_name: route.name.clone(),
+        diameter_mm: route.diameter_mm,
+        wafer_count: route.wafer_count,
+        substrate: "Si".into(),
+        status: "calc".into(),
+        created_at: 0,
+        updated_at: 0,
+    };
+    let element = simulate_element_with_materials(&route, &batch, &steps, &mats).expect("element");
+    let db_layers = store.list_pdk_layers().expect("layers2");
+    for target in PdkTarget::ALL {
+        let bundle = generate_pdk_with_layers(target, &element.device, &route, &db_layers)
+            .expect("pdk");
+        bundle.validate().expect("valid PDK");
+        let json = bundle.file("tech_layers.json").expect("tech_layers.json");
+        assert!(json.content.contains("\"name\": \"METAL1\""));
+        assert!(json.content.contains("\"gds\": 42"));
+        assert!(json.content.contains("\"thickness_nm\": 555.0"));
+        assert!(json.content.contains("\"name\": \"MIM\""));
+        assert!(json.content.contains("\"gds\": 60"));
+        if target == PdkTarget::Virtuoso {
+            let tf = bundle.file("techfile.tf").expect("techfile.tf");
+            assert!(tf.content.contains("METAL1_drawing"));
+            assert!(tf.content.contains("(gdsNumber 42 3)"));
+            let drf = bundle.file("display.drf").expect("display.drf");
+            assert!(drf.content.contains("#gold::METAL1 draw"));
+            assert!(drf.content.contains("#olive::MIM draw"));
+        }
+        if target == PdkTarget::Tanner {
+            let tcl = bundle.file("setup_layers.tcl").expect("setup_layers.tcl");
+            assert!(tcl.content.contains("-name METAL1 -gds 42 -datatype 3 -color gold"));
+            assert!(tcl.content.contains("-name MIM -gds 60 -datatype 0 -color olive"));
+        }
+    }
+
+    // Удаление слоя и пересборка PDK.
+    store.delete_pdk_layer(custom.id).expect("delete layer");
+    let after_delete = store.list_pdk_layers().expect("layers3");
+    let bundle = generate_pdk_with_layers(
+        PdkTarget::Qucs,
+        &element.device,
+        &route,
+        &after_delete,
+    )
+    .expect("pdk2");
+    assert!(!bundle.file("tech_layers.json").expect("json").content.contains("\"MIM\""));
+}
+
+#[test]
+fn tech_substrate_presets_stored_in_sqlite_and_editable() {
+    use tspice_solver::tech::{
+        simulate_element_with_presets, Batch, RouteInput, SubstratePresetInput, TechStore,
+    };
+
+    let store = TechStore::in_memory().expect("store");
+    let presets = store.list_substrate_presets().expect("presets");
+    let silicon: Vec<_> = presets.iter().filter(|p| p.is_silicon).collect();
+    let non_silicon: Vec<_> = presets.iter().filter(|p| !p.is_silicon).collect();
+    assert_eq!(silicon.len(), 7);
+    assert_eq!(non_silicon.len(), 9);
+    let diameters: Vec<f64> = silicon.iter().map(|p| p.diameter_mm).collect();
+    assert_eq!(diameters, vec![25.0, 50.0, 100.0, 150.0, 200.0, 300.0, 450.0]);
+    assert!(store
+        .get_substrate_preset("sapphire50")
+        .expect("get")
+        .expect("sapphire")
+        .material_slug
+        == "sapphire");
+
+    // Валидация пресета.
+    let base = SubstratePresetInput {
+        id: "test100".into(),
+        label: "Тестовая подложка 4″".into(),
+        diameter_mm: 100.0,
+        wafer_count: 7,
+        device_kind: "planar_mosfet".into(),
+        tech_node: "test node".into(),
+        material_slug: "si".into(),
+        is_silicon: true,
+    };
+    let mut bad = base.clone();
+    bad.id = "BAD ID".into();
+    assert!(store.create_substrate_preset(&bad).is_err());
+    let mut bad = base.clone();
+    bad.material_slug = "no_such_material".into();
+    assert!(store.create_substrate_preset(&bad).is_err());
+    let mut bad = base.clone();
+    bad.device_kind = "not_a_family".into();
+    assert!(store.create_substrate_preset(&bad).is_err());
+    let mut bad = base.clone();
+    bad.diameter_mm = 0.0;
+    assert!(store.create_substrate_preset(&bad).is_err());
+
+    // CRUD пресета.
+    let created = store.create_substrate_preset(&base).expect("create preset");
+    assert_eq!(created.id, "test100");
+    let mut changed = base.clone();
+    changed.label = "Тестовая подложка 8″".into();
+    changed.diameter_mm = 200.0;
+    changed.wafer_count = 13;
+    let updated = store
+        .update_substrate_preset("test100", &changed)
+        .expect("update preset");
+    assert_eq!(updated.diameter_mm, 200.0);
+    assert_eq!(updated.wafer_count, 13);
+
+    // Маршрут на новом пресете берёт его диаметр/семейство из БД.
+    let ops = store.list_operations().expect("ops");
+    let op_ids: Vec<i64> = ops.iter().take(3).map(|o| o.id).collect();
+    let route = store
+        .create_route(&RouteInput {
+            name: "Маршрут на тестовом пресете".into(),
+            substrate_size_id: "test100".into(),
+            device_kind: String::new(),
+            wafer_count: 13,
+            description: "preset test".into(),
+            operation_ids: op_ids.clone(),
+        })
+        .expect("route with custom preset");
+    assert_eq!(route.diameter_mm, 200.0);
+    assert_eq!(route.device_kind, "planar_mosfet");
+
+    // Неизвестный пресет отклоняется.
+    assert!(store
+        .create_route(&RouteInput {
+            name: "Маршрут с битым пресетом".into(),
+            substrate_size_id: "ghost".into(),
+            device_kind: String::new(),
+            wafer_count: 1,
+            description: String::new(),
+            operation_ids: op_ids.clone(),
+        })
+        .is_err());
+
+    // Изменение материала пресета влияет на расчёт при передаче пресетов из БД.
+    let si_route = store
+        .list_routes()
+        .expect("routes")
+        .into_iter()
+        .find(|r| r.substrate_size_id == "si100")
+        .expect("si100 route");
+    let si_steps = store.route_steps(si_route.id).expect("steps");
+    let mats = store.list_materials().expect("materials");
+    let batch = Batch {
+        id: 0,
+        lot: "PRESET-TEST".into(),
+        route_id: si_route.id,
+        route_name: si_route.name.clone(),
+        diameter_mm: si_route.diameter_mm,
+        wafer_count: si_route.wafer_count,
+        substrate: "Si".into(),
+        status: "calc".into(),
+        created_at: 0,
+        updated_at: 0,
+    };
+    let presets_before = store.list_substrate_presets().expect("presets");
+    let before = simulate_element_with_presets(
+        &si_route,
+        &batch,
+        &si_steps,
+        &mats,
+        &presets_before,
+    )
+    .expect("element before");
+    assert!((before.device.bandgap_ev - 1.12).abs() < 0.01);
+    let si100 = store
+        .get_substrate_preset("si100")
+        .expect("get")
+        .expect("si100");
+    let mut diamond_preset = si100.to_input();
+    diamond_preset.material_slug = "diamond".into();
+    store
+        .update_substrate_preset("si100", &diamond_preset)
+        .expect("update si100 material");
+    let presets_after = store.list_substrate_presets().expect("presets after");
+    let after = simulate_element_with_presets(
+        &si_route,
+        &batch,
+        &si_steps,
+        &mats,
+        &presets_after,
+    )
+    .expect("element after");
+    assert!((after.device.bandgap_ev - 5.47).abs() < 0.01);
+    // Возвращаем материал для остальных проверок.
+    store
+        .update_substrate_preset("si100", &si100.to_input())
+        .expect("restore si100");
+
+    // Удаление пресета.
+    store.delete_substrate_preset("test100").expect("delete preset");
+    assert!(store.get_substrate_preset("test100").expect("get").is_none());
+    assert!(store.delete_substrate_preset("test100").is_err());
+
+    // Статические функции-умолчания читают тот же SQLite-сид.
+    assert_eq!(tspice_solver::tech::substrate_presets().len(), 7);
+    assert_eq!(tspice_solver::tech::non_silicon_substrates().len(), 9);
+    assert_eq!(
+        tspice_solver::tech::substrate_preset("sic150")
+            .expect("sic")
+            .material_slug,
+        "sic_4h"
+    );
+}

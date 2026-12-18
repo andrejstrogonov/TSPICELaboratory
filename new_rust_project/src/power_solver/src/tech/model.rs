@@ -244,19 +244,89 @@ impl OperationInput {
     }
 }
 
-/// Предустановка кремниевой подложки: от лабораторных 1″ до 18″ proto.
-#[derive(Debug, Clone, Copy)]
+/// Пресет подложки: типоразмер, материал и технологический узел.
+#[derive(Debug, Clone, PartialEq)]
 pub struct SubstratePreset {
-    pub id: &'static str,
-    pub label: &'static str,
+    pub id: String,
+    pub label: String,
     pub diameter_mm: f64,
     pub wafer_count: i64,
-    pub device_kind: &'static str,
-    pub tech_node: &'static str,
+    pub device_kind: String,
+    pub tech_node: String,
     /// Slug материала подложки из каталога материалов.
-    pub material_slug: &'static str,
+    pub material_slug: String,
     /// `true` — кремниевая подложка из основной лестницы 25–450 мм.
     pub is_silicon: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubstratePresetInput {
+    pub id: String,
+    pub label: String,
+    pub diameter_mm: f64,
+    pub wafer_count: i64,
+    pub device_kind: String,
+    pub tech_node: String,
+    pub material_slug: String,
+    pub is_silicon: bool,
+}
+
+impl SubstratePresetInput {
+    pub fn validate(&self) -> Result<(), TechError> {
+        let id = self.id.trim();
+        if id.is_empty() {
+            return Err(TechError::Validation("ID пресета подложки не должен быть пустым".into()));
+        }
+        if !id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        {
+            return Err(TechError::Validation(format!(
+                "ID пресета '{id}' допускает только a-z, 0-9 и _"
+            )));
+        }
+        if self.label.trim().is_empty() {
+            return Err(TechError::Validation("Название пресета не должно быть пустым".into()));
+        }
+        if !self.diameter_mm.is_finite() || self.diameter_mm <= 0.0 {
+            return Err(TechError::Validation(
+                "Диаметр подложки должен быть положительным конечным числом".into(),
+            ));
+        }
+        if self.wafer_count <= 0 {
+            return Err(TechError::Validation("Число пластин в партии должно быть > 0".into()));
+        }
+        if crate::domain::DeviceKind::from_str_id(self.device_kind.trim()).is_none() {
+            return Err(TechError::Validation(format!(
+                "Неизвестное семейство прибора: {}",
+                self.device_kind
+            )));
+        }
+        if self.tech_node.trim().is_empty() {
+            return Err(TechError::Validation("Технологический узел не должен быть пустым".into()));
+        }
+        if self.material_slug.trim().is_empty() {
+            return Err(TechError::Validation("Материал подложки не должен быть пустым".into()));
+        }
+        Ok(())
+    }
+}
+
+impl SubstratePreset {
+    pub fn to_input(&self) -> SubstratePresetInput {
+        SubstratePresetInput {
+            id: self.id.clone(),
+            label: self.label.clone(),
+            diameter_mm: self.diameter_mm,
+            wafer_count: self.wafer_count,
+            device_kind: self.device_kind.clone(),
+            tech_node: self.tech_node.clone(),
+            material_slug: self.material_slug.clone(),
+            is_silicon: self.is_silicon,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

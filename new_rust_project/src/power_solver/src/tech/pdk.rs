@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use crate::domain::Device;
 
 use super::export::{build_model_artifacts, validate_spice, validate_verilog_a};
+use super::layers::{default_pdk_layers, PdkLayer};
 use super::model::{Route, TechError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,38 +298,7 @@ fn params_for(device: &Device, route: &Route) -> TechParams {
     }
 }
 
-struct LayerDef {
-    name: &'static str,
-    purpose: &'static str,
-    gds: i64,
-    datatype: i64,
-    color: &'static str,
-    thickness_nm: f64,
-    eps: f64,
-    sheet_ohm: f64,
-    cap_ff_um: f64,
-}
-
-fn layers_for(device: &Device) -> Vec<LayerDef> {
-    let _ = device;
-    vec![
-        LayerDef { name: "NWEL", purpose: "drawing", gds: 1, datatype: 0, color: "blue", thickness_nm: 0.0, eps: 11.7, sheet_ohm: 1000.0, cap_ff_um: 0.02 },
-        LayerDef { name: "ACTIVE", purpose: "drawing", gds: 2, datatype: 0, color: "green", thickness_nm: 0.0, eps: 11.7, sheet_ohm: 50.0, cap_ff_um: 0.03 },
-        LayerDef { name: "PIMP", purpose: "drawing", gds: 3, datatype: 0, color: "orange", thickness_nm: 0.0, eps: 11.7, sheet_ohm: 120.0, cap_ff_um: 0.02 },
-        LayerDef { name: "NIMP", purpose: "drawing", gds: 4, datatype: 0, color: "yellow", thickness_nm: 0.0, eps: 11.7, sheet_ohm: 80.0, cap_ff_um: 0.02 },
-        LayerDef { name: "POLY", purpose: "drawing", gds: 5, datatype: 0, color: "red", thickness_nm: 80.0, eps: 7.0, sheet_ohm: 8.0, cap_ff_um: 0.05 },
-        LayerDef { name: "CONTACT", purpose: "drawing", gds: 6, datatype: 0, color: "black", thickness_nm: 0.0, eps: 1.0, sheet_ohm: 10.0, cap_ff_um: 0.01 },
-        LayerDef { name: "METAL1", purpose: "drawing", gds: 7, datatype: 0, color: "cyan", thickness_nm: 100.0, eps: 4.1, sheet_ohm: 0.17, cap_ff_um: 0.15 },
-        LayerDef { name: "METAL1", purpose: "pin", gds: 7, datatype: 1, color: "cyan", thickness_nm: 100.0, eps: 4.1, sheet_ohm: 0.17, cap_ff_um: 0.15 },
-        LayerDef { name: "VIA1", purpose: "drawing", gds: 8, datatype: 0, color: "magenta", thickness_nm: 0.0, eps: 4.1, sheet_ohm: 0.2, cap_ff_um: 0.02 },
-        LayerDef { name: "METAL2", purpose: "drawing", gds: 9, datatype: 0, color: "blue", thickness_nm: 200.0, eps: 4.1, sheet_ohm: 0.12, cap_ff_um: 0.14 },
-        LayerDef { name: "METAL3", purpose: "drawing", gds: 10, datatype: 0, color: "purple", thickness_nm: 400.0, eps: 4.1, sheet_ohm: 0.08, cap_ff_um: 0.12 },
-        LayerDef { name: "PASSIV", purpose: "drawing", gds: 11, datatype: 0, color: "gray", thickness_nm: 300.0, eps: 7.5, sheet_ohm: 1e9, cap_ff_um: 0.03 },
-        LayerDef { name: "TEXT", purpose: "net", gds: 12, datatype: 0, color: "white", thickness_nm: 0.0, eps: 1.0, sheet_ohm: 1e9, cap_ff_um: 0.0 },
-    ]
-}
-
-fn techfile_tf(p: &TechParams, layers: &[LayerDef]) -> String {
+fn techfile_tf(p: &TechParams, layers: &[PdkLayer]) -> String {
     let mut s = String::new();
     s.push_str(";; TSPICE Laboratory generated techfile (Cadence Virtuoso ASCII)\n");
     s.push_str(";; target: virtuoso; do not edit manually — regenerate from PDK bundle\n");
@@ -356,7 +326,7 @@ fn techfile_tf(p: &TechParams, layers: &[LayerDef]) -> String {
     s
 }
 
-fn display_drf(layers: &[LayerDef]) -> String {
+fn display_drf(layers: &[PdkLayer]) -> String {
     let mut s = String::new();
     s.push_str("# display.drf for TSPICE Laboratory PDK\n");
     s.push_str("drDefinePacket(tsAllLayers\n");
@@ -458,7 +428,7 @@ fn testbench_sp(p: &TechParams, vdd: f64) -> String {
     )
 }
 
-fn layers_json(layers: &[LayerDef], p: &TechParams) -> String {
+fn layers_json(layers: &[PdkLayer], p: &TechParams) -> String {
     let mut s = String::new();
     s.push_str("{\n");
     s.push_str(&format!("  \"cell\": \"{}\",\n", p.cell));
@@ -483,7 +453,7 @@ fn layers_json(layers: &[LayerDef], p: &TechParams) -> String {
     s
 }
 
-fn parasitics_sp(layers: &[LayerDef]) -> String {
+fn parasitics_sp(layers: &[PdkLayer]) -> String {
     let mut s = String::new();
     s.push_str("* TSPICE Laboratory: удельные паразиты слоёв (параметры для SPICE)\n");
     for l in layers {
@@ -510,7 +480,7 @@ fn drc_rules_tf(p: &TechParams) -> String {
     )
 }
 
-fn qrc_techfile(p: &TechParams, layers: &[LayerDef]) -> String {
+fn qrc_techfile(p: &TechParams, layers: &[PdkLayer]) -> String {
     let mut s = String::new();
     s.push_str(";; qrcTechFile (ASCII сводка для Cadence Quantus RC-экстракции)\n");
     s.push_str(&format!("process {}\n", p.lib));
@@ -527,7 +497,7 @@ fn qrc_techfile(p: &TechParams, layers: &[LayerDef]) -> String {
     s
 }
 
-fn setup_layers_tcl(p: &TechParams, layers: &[LayerDef]) -> String {
+fn setup_layers_tcl(p: &TechParams, layers: &[PdkLayer]) -> String {
     let mut s = String::new();
     s.push_str("# setup_layers.tcl — L-Edit layer setup (Tanner EDA)\n");
     s.push_str(&format!("# cell: {}\n", p.cell));
@@ -590,12 +560,24 @@ pub fn generate_pdk(
     device: &Device,
     route: &Route,
 ) -> Result<PdkBundle, TechError> {
+    generate_pdk_with_layers(target, device, route, &default_pdk_layers())
+}
+
+/// Генерация PDK с явным набором слоёв (например, из SQLite-хранилища).
+pub fn generate_pdk_with_layers(
+    target: PdkTarget,
+    device: &Device,
+    route: &Route,
+    layers: &[PdkLayer],
+) -> Result<PdkBundle, TechError> {
+    if layers.is_empty() {
+        return Err(TechError::Validation("Набор слоёв PDK пуст".into()));
+    }
     device
         .validate()
         .map_err(|e| TechError::Validation(format!("Прибор невалиден для PDK: {e}")))?;
     let artifacts = build_model_artifacts(device)?;
     let p = params_for(device, route);
-    let layers = layers_for(device);
 
     let mut files: Vec<PdkFile> = Vec::new();
     let mut push = |path: &str, content: String| {
@@ -608,8 +590,8 @@ pub fn generate_pdk(
     match target {
         PdkTarget::Virtuoso => {
             push("device.va", artifacts.verilog_a.clone());
-            push("techfile.tf", techfile_tf(&p, &layers));
-            push("display.drf", display_drf(&layers));
+            push("techfile.tf", techfile_tf(&p, layers));
+            push("display.drf", display_drf(layers));
             push("build_oa_pdk.il", skill_oa(&p));
             push("corners.scs", corners_scs(&p));
             push("cds.lib", format!("DEFINE {} ./pdk_lib\n", p.lib));
@@ -617,10 +599,10 @@ pub fn generate_pdk(
                 ".cdsinit",
                 format!("load(\"build_oa_pdk.il\" \"rb\")\nload(\"pdk_lib/{}/symbol\")\n", p.cell),
             );
-            push("tech_layers.json", layers_json(&layers, &p));
-            push("parasitics.sp", parasitics_sp(&layers));
+            push("tech_layers.json", layers_json(layers, &p));
+            push("parasitics.sp", parasitics_sp(layers));
             push("drc_rules.tf", drc_rules_tf(&p));
-            push("qrcTechFile", qrc_techfile(&p, &layers));
+            push("qrcTechFile", qrc_techfile(&p, layers));
             push("testbench.sp", testbench_sp(&p, p.vdd));
             files.push(PdkFile {
                 path: "model.sp".into(),
@@ -638,7 +620,7 @@ pub fn generate_pdk(
             push("model.va", artifacts.verilog_a.clone());
             push("model.sp", artifacts.spice.clone());
             push("corners.lib", corners_lib(&p));
-            push("setup_layers.tcl", setup_layers_tcl(&p, &layers));
+            push("setup_layers.tcl", setup_layers_tcl(&p, layers));
             push("testbench.sp", testbench_sp(&p, p.vdd));
             push("device.sym", tanner_sym(&p));
             push("drc_rules.tcl", tanner_drc_tcl(&p));
@@ -655,7 +637,7 @@ pub fn generate_pdk(
                     .collect::<Vec<_>>()
                     .join(""),
             );
-            push("tech_layers.json", layers_json(&layers, &p));
+            push("tech_layers.json", layers_json(layers, &p));
             push(
                 "README.txt",
                 format!(
@@ -669,14 +651,14 @@ pub fn generate_pdk(
             push("model.sp", artifacts.spice.clone());
             push("corners.lib", corners_lib(&p));
             push("testbench.sp", testbench_sp(&p, p.vdd));
-            push("tech_layers.json", layers_json(&layers, &p));
-            push("parasitics.sp", parasitics_sp(&layers));
+            push("tech_layers.json", layers_json(layers, &p));
+            push("parasitics.sp", parasitics_sp(layers));
         }
         PdkTarget::Qucs => {
             push("device.va", artifacts.verilog_a.clone());
             push("model.sp", artifacts.spice.clone());
             push("device.sch", qucs_sch(&p));
-            push("tech_layers.json", layers_json(&layers, &p));
+            push("tech_layers.json", layers_json(layers, &p));
         }
     }
 

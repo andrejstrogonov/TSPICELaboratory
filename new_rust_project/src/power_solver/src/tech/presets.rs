@@ -1,184 +1,45 @@
-//! Предустановленные кремниевые подложки (25–450 мм), операции и маршруты.
+//! Пресеты подложек (хранятся в SQLite), операции и маршруты по умолчанию.
 
 use super::model::SubstratePreset;
 
-/// Лестница кремниевых подложек от лабораторных 1″ до 18″ proto.
-pub fn substrate_presets() -> &'static [SubstratePreset] {
-    &[
-        SubstratePreset {
-            id: "si25",
-            label: "1″ (25 мм) · лабораторный proto",
-            diameter_mm: 25.0,
-            wafer_count: 10,
-            device_kind: "planar_mosfet",
-            tech_node: "≥1 мкм planar",
-            material_slug: "si",
-            is_silicon: true,
-        },
-        SubstratePreset {
-            id: "si50",
-            label: "2″ (50 мм) · pilot line",
-            diameter_mm: 50.0,
-            wafer_count: 25,
-            device_kind: "planar_mosfet",
-            tech_node: "0.5 мкм planar",
-            material_slug: "si",
-            is_silicon: true,
-        },
-        SubstratePreset {
-            id: "si100",
-            label: "4″ (100 мм) · mature CMOS",
-            diameter_mm: 100.0,
-            wafer_count: 25,
-            device_kind: "planar_mosfet",
-            tech_node: "0.35 мкм planar",
-            material_slug: "si",
-            is_silicon: true,
-        },
-        SubstratePreset {
-            id: "si150",
-            label: "6″ (150 мм) · FinFET",
-            diameter_mm: 150.0,
-            wafer_count: 25,
-            device_kind: "finfet",
-            tech_node: "90 нм FinFET",
-            material_slug: "si",
-            is_silicon: true,
-        },
-        SubstratePreset {
-            id: "si200",
-            label: "8″ (200 мм) · FinFET",
-            diameter_mm: 200.0,
-            wafer_count: 25,
-            device_kind: "finfet",
-            tech_node: "45 нм FinFET",
-            material_slug: "si",
-            is_silicon: true,
-        },
-        SubstratePreset {
-            id: "si300",
-            label: "12″ (300 мм) · GAA nanosheet",
-            diameter_mm: 300.0,
-            wafer_count: 25,
-            device_kind: "gaa_nanosheet",
-            tech_node: "3 нм GAA nanosheet",
-            material_slug: "si",
-            is_silicon: true,
-        },
-        SubstratePreset {
-            id: "si450",
-            label: "18″ (450 мм) · proto GAA nanowire",
-            diameter_mm: 450.0,
-            wafer_count: 13,
-            device_kind: "gaa_nanowire",
-            tech_node: "18″ proto GAA nanowire",
-            material_slug: "si",
-            is_silicon: true,
-        },
-    ]
+use std::sync::OnceLock;
+
+use super::store::TechStore;
+
+fn default_catalog() -> &'static [SubstratePreset] {
+    static CATALOG: OnceLock<Vec<SubstratePreset>> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        TechStore::in_memory()
+            .and_then(|store| store.list_substrate_presets())
+            .unwrap_or_default()
+    })
 }
 
-pub fn substrate_preset(id: &str) -> Option<&'static SubstratePreset> {
-    substrate_presets()
+/// Полный справочник пресетов подложек по умолчанию (из SQLite-сида).
+pub fn default_substrate_presets() -> Vec<SubstratePreset> {
+    default_catalog().to_vec()
+}
+
+/// Лестница кремниевых подложек 25–450 мм.
+pub fn substrate_presets() -> Vec<SubstratePreset> {
+    default_catalog()
         .iter()
-        .chain(non_silicon_substrates().iter())
-        .find(|p| p.id == id)
+        .filter(|p| p.is_silicon)
+        .cloned()
+        .collect()
 }
 
-/// Известные не кремниевые подложки (SiC, GaAs, InP, сапфир, кварц, алмаз).
-pub fn non_silicon_substrates() -> &'static [SubstratePreset] {
-    &[
-        SubstratePreset {
-            id: "sic150",
-            label: "6″ (150 мм) · 4H-SiC power",
-            diameter_mm: 150.0,
-            wafer_count: 25,
-            device_kind: "planar_mosfet",
-            tech_node: "SiC 4H-SiC power MOSFET",
-            material_slug: "sic_4h",
-            is_silicon: false,
-        },
-        SubstratePreset {
-            id: "gansic100",
-            label: "4″ (100 мм) · SiC для GaN-on-SiC HEMT",
-            diameter_mm: 100.0,
-            wafer_count: 25,
-            device_kind: "hemt",
-            tech_node: "GaN-on-SiC RF HEMT",
-            material_slug: "sic_4h",
-            is_silicon: false,
-        },
-        SubstratePreset {
-            id: "gansi200",
-            label: "8″ (200 мм) · Si (111) GaN-on-Si",
-            diameter_mm: 200.0,
-            wafer_count: 25,
-            device_kind: "hemt",
-            tech_node: "GaN-on-Si power HEMT",
-            material_slug: "si",
-            is_silicon: false,
-        },
-        SubstratePreset {
-            id: "gaas100",
-            label: "4″ (100 мм) · GaAs RF",
-            diameter_mm: 100.0,
-            wafer_count: 25,
-            device_kind: "hemt",
-            tech_node: "GaAs pHEMT / MESFET",
-            material_slug: "gaas",
-            is_silicon: false,
-        },
-        SubstratePreset {
-            id: "inp100",
-            label: "4″ (100 мм) · InP телеком",
-            diameter_mm: 100.0,
-            wafer_count: 25,
-            device_kind: "hemt",
-            tech_node: "InP HBT / фотоника",
-            material_slug: "inp",
-            is_silicon: false,
-        },
-        SubstratePreset {
-            id: "gainsi200",
-            label: "8″ (200 мм) · Si (100) Ge-on-Si",
-            diameter_mm: 200.0,
-            wafer_count: 25,
-            device_kind: "cad_custom",
-            tech_node: "Ge-on-Si 90 нм",
-            material_slug: "si",
-            is_silicon: false,
-        },
-        SubstratePreset {
-            id: "sapphire50",
-            label: "2″ (50 мм) · сапфир GaN LED",
-            diameter_mm: 50.0,
-            wafer_count: 25,
-            device_kind: "cad_custom",
-            tech_node: "GaN LED на сапфире",
-            material_slug: "sapphire",
-            is_silicon: false,
-        },
-        SubstratePreset {
-            id: "glass100",
-            label: "4″ (100 мм) · плавленый кварц MEMS",
-            diameter_mm: 100.0,
-            wafer_count: 25,
-            device_kind: "cad_custom",
-            tech_node: "Стекло/кварц интерпозер",
-            material_slug: "fused_silica",
-            is_silicon: false,
-        },
-        SubstratePreset {
-            id: "diamond25",
-            label: "1″ (25 мм) · алмаз proto",
-            diameter_mm: 25.0,
-            wafer_count: 10,
-            device_kind: "cad_custom",
-            tech_node: "CVD-алмаз прото",
-            material_slug: "diamond",
-            is_silicon: false,
-        },
-    ]
+/// Не кремниевые подложки (SiC, GaAs, InP, сапфир, кварц, алмаз).
+pub fn non_silicon_substrates() -> Vec<SubstratePreset> {
+    default_catalog()
+        .iter()
+        .filter(|p| !p.is_silicon)
+        .cloned()
+        .collect()
+}
+
+pub fn substrate_preset(id: &str) -> Option<SubstratePreset> {
+    default_catalog().iter().find(|p| p.id == id).cloned()
 }
 
 /// Шаблон технологической операции для первичного заполнения БД.

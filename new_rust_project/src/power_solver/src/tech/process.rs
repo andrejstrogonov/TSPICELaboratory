@@ -7,67 +7,51 @@
 //!   равномерность оксида по зонам, длительность и thermal budget партии.
 
 use serde_json::{json, Value};
+use std::sync::OnceLock;
 
 use crate::domain::{Device, DeviceKind};
 
-use super::materials::{default_materials, Material};
+use super::materials::Material;
+use super::store::TechStore;
 use super::model::{Batch, Route, RouteStep, TechError};
-use super::presets::substrate_preset;
+use super::model::SubstratePreset;
+use super::presets::default_substrate_presets;
 
 fn find_material<'a>(materials: &'a [Material], slug: &str) -> Option<&'a Material> {
     materials.iter().find(|m| m.slug == slug)
 }
 
-fn substrate_material(route: &Route, materials: &[Material]) -> Material {
-    let slug = substrate_preset(&route.substrate_size_id)
-        .map(|p| p.material_slug)
+fn substrate_material(route: &Route, materials: &[Material], presets: &[SubstratePreset]) -> Material {
+    let slug = presets
+        .iter()
+        .find(|p| p.id == route.substrate_size_id)
+        .map(|p| p.material_slug.as_str())
         .unwrap_or("si");
     if let Some(m) = find_material(materials, slug) {
         return m.clone();
     }
-    let defaults = default_materials();
-    if let Some(d) = defaults.iter().find(|m| m.slug == slug) {
-        return Material {
-            id: 0,
-            slug: d.slug.clone(),
-            name: d.name.clone(),
-            kind: d.kind.clone(),
-            bandgap_ev: d.bandgap_ev,
-            epsilon_r: d.epsilon_r,
-            electron_mobility_cm2_vs: d.electron_mobility_cm2_vs,
-            hole_mobility_cm2_vs: d.hole_mobility_cm2_vs,
-            thermal_conductivity_w_mk: d.thermal_conductivity_w_mk,
-            cte_ppm_k: d.cte_ppm_k,
-            notes: d.notes.clone(),
-            created_at: 0,
-            updated_at: 0,
-        };
-    }
-    Material {
-        id: 0,
-        slug: "si".into(),
-        name: "Кремний Si".into(),
-        kind: "substrate".into(),
-        bandgap_ev: 1.12,
-        epsilon_r: 11.7,
-        electron_mobility_cm2_vs: 1400.0,
-        hole_mobility_cm2_vs: 450.0,
-        thermal_conductivity_w_mk: 148.0,
-        cte_ppm_k: 2.6,
-        notes: String::new(),
-        created_at: 0,
-        updated_at: 0,
-    }
+    let catalog = default_material_catalog();
+    catalog
+        .iter()
+        .find(|m| m.slug == slug)
+        .or_else(|| catalog.first())
+        .cloned()
+        .expect("каталог материалов пуст")
 }
 
 const KB_EV: f64 = 8.617_333e-5; // эВ/К
 
 /// Базовый прибор по семейству маршрута и диаметру подложки.
-pub(crate) fn base_device(route: &Route, batch: &Batch, materials: &[Material]) -> Device {
+pub(crate) fn base_device(
+    route: &Route,
+    batch: &Batch,
+    materials: &[Material],
+    presets: &[SubstratePreset],
+) -> Device {
     let kind = DeviceKind::from_str_id(&route.device_kind).unwrap_or(DeviceKind::PlanarMosfet);
     let name = format!("{}_{}", sanitize_stem(&batch.lot), kind.as_str());
     let mut device = Device::new(name, kind);
-    let substrate = substrate_material(route, materials);
+    let substrate = substrate_material(route, materials, presets);
     if substrate.bandgap_ev > 0.0 {
         device.bandgap_ev = substrate.bandgap_ev;
     }
@@ -577,27 +561,16 @@ fn apply_physical_step(
     note
 }
 
-/// Пошаговая физическая модель производства уединённого элемента.
+/// Справочный каталог материалов по умолчанию (из SQLite-сида).
 pub fn default_material_catalog() -> Vec<Material> {
-    default_materials()
-        .into_iter()
-        .enumerate()
-        .map(|(i, m)| Material {
-            id: (i + 1) as i64,
-            slug: m.slug,
-            name: m.name,
-            kind: m.kind,
-            bandgap_ev: m.bandgap_ev,
-            epsilon_r: m.epsilon_r,
-            electron_mobility_cm2_vs: m.electron_mobility_cm2_vs,
-            hole_mobility_cm2_vs: m.hole_mobility_cm2_vs,
-            thermal_conductivity_w_mk: m.thermal_conductivity_w_mk,
-            cte_ppm_k: m.cte_ppm_k,
-            notes: m.notes,
-            created_at: 0,
-            updated_at: 0,
+    static CATALOG: OnceLock<Vec<Material>> = OnceLock::new();
+    CATALOG
+        .get_or_init(|| {
+            TechStore::in_memory()
+                .and_then(|store| store.list_materials())
+                .unwrap_or_default()
         })
-        .collect()
+        .clone()
 }
 
 pub fn simulate_element(
@@ -616,12 +589,29 @@ pub fn simulate_element_with_materials(
     steps: &[RouteStep],
     materials: &[Material],
 ) -> Result<ElementProcessReport, TechError> {
+    simulate_element_with_presets(
+        route,
+        batch,
+        steps,
+        materials,
+        &default_substrate_presets(),
+    )
+}
+
+/// Пошаговая физическая модель с явными каталогами материалов и пресетов подложек.
+pub fn simulate_element_with_presets(
+    route: &Route,
+    batch: &Batch,
+    steps: &[RouteStep],
+    materials: &[Material],
+    presets: &[SubstratePreset],
+) -> Result<ElementProcessReport, TechError> {
     if steps.is_empty() {
         return Err(TechError::Validation(
             "Маршрут не содержит технологических операций".into(),
         ));
     }
-    let mut device = base_device(route, batch, materials);
+    let mut device = base_device(route, batch, materials, presets);
     device
         .validate()
         .map_err(|e| TechError::Artifact(format!("Базовый прибор невалиден: {e}")))?;
@@ -834,6 +824,25 @@ pub fn simulate_wafer_with_materials(
     params: &WaferParams,
     materials: &[Material],
 ) -> Result<WaferReport, TechError> {
+    simulate_wafer_with_presets(
+        route,
+        batch,
+        steps,
+        params,
+        materials,
+        &default_substrate_presets(),
+    )
+}
+
+/// Расчёт по всей пластине с явными каталогами материалов и пресетов подложек.
+pub fn simulate_wafer_with_presets(
+    route: &Route,
+    batch: &Batch,
+    steps: &[RouteStep],
+    params: &WaferParams,
+    materials: &[Material],
+    presets: &[SubstratePreset],
+) -> Result<WaferReport, TechError> {
     if !(params.die_width_mm > 0.0 && params.die_height_mm > 0.0) {
         return Err(TechError::Validation(
             "Размер кристалла должен быть положительным".into(),
@@ -850,7 +859,7 @@ pub fn simulate_wafer_with_materials(
         ));
     }
 
-    let element = simulate_element_with_materials(route, batch, steps, materials)?;
+    let element = simulate_element_with_presets(route, batch, steps, materials, presets)?;
 
     let diameter_mm = batch.diameter_mm;
     let usable_diameter_mm = diameter_mm - 2.0 * params.edge_exclusion_mm;

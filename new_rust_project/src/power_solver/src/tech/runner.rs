@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::export::build_model_artifacts;
-use super::pdk::{generate_pdk, pdk_summary, PdkTarget};
+use super::pdk::{generate_pdk_with_layers, pdk_summary, PdkTarget};
 use super::process::{
-    sanitize_stem, simulate_element_with_materials, simulate_wafer_with_materials, WaferParams,
+    sanitize_stem, simulate_element_with_presets, simulate_wafer_with_presets, WaferParams,
 };
 use super::model::TechError;
 use super::store::TechStore;
@@ -193,6 +193,20 @@ pub fn execute_job(
                 "Маршрут не содержит технологических операций".into(),
             ));
         }
+        let graph = store.graph()?;
+        let graph_steps = graph.route_operations(route.id)?;
+        if graph_steps.len() != steps.len() {
+            return Err(TechError::Validation(format!(
+                "Граф тех-модели рассинхронизирован с БД: шагов в графе {}, в БД {}",
+                graph_steps.len(),
+                steps.len()
+            )));
+        }
+        store.append_log(
+            job_id,
+            "INFO",
+            &format!("Граф тех-модели в памяти: {}", graph.summary()),
+        )?;
 
         store.append_log(
             job_id,
@@ -242,7 +256,9 @@ pub fn execute_job(
             "Расчёт производства уединённого элемента (Deal–Grove, LSS, диффузия, thermal budget)…",
         )?;
         let materials = store.list_materials()?;
-        let element = simulate_element_with_materials(&route, &batch, &steps, &materials)?;
+        let presets = store.list_substrate_presets()?;
+        let element =
+            simulate_element_with_presets(&route, &batch, &steps, &materials, &presets)?;
 
         let total = element.steps.len();
         for step in &element.steps {
@@ -286,7 +302,14 @@ pub fn execute_job(
 
         store.append_log(job_id, "INFO", "Расчёт по всей пластине (раскрой, CP-карта, выход)…")?;
         let wafer_params = WaferParams::for_device(&element.device, batch.diameter_mm);
-        let wafer = simulate_wafer_with_materials(&route, &batch, &steps, &wafer_params, &materials)?;
+        let wafer = simulate_wafer_with_presets(
+            &route,
+            &batch,
+            &steps,
+            &wafer_params,
+            &materials,
+            &presets,
+        )?;
         store.append_log(
             job_id,
             "INFO",
@@ -355,8 +378,9 @@ pub fn execute_job(
         )?;
 
         // PDK для топологических САПР: Cadence Virtuoso и Tanner EDA.
+        let layers = store.list_pdk_layers()?;
         for target in [PdkTarget::Virtuoso, PdkTarget::Tanner] {
-            let bundle = generate_pdk(target, device, &route)?;
+            let bundle = generate_pdk_with_layers(target, device, &route, &layers)?;
             let bundle_dir = artifacts_dir.join(format!("{stem}_{}", bundle.directory));
             bundle.write_to(&bundle_dir)?;
             let manifest = bundle
