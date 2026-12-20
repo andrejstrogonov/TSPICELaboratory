@@ -6,6 +6,7 @@ pub mod fem;
 pub mod gpu;
 pub mod gradient_comparison;
 pub mod hybrid_runtime;
+pub mod implantation;
 pub mod lattice;
 pub mod memory_state;
 pub mod memory_transport;
