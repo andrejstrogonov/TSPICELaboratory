@@ -55,6 +55,127 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+const WG_PROCESS_LEVEL_SET_WENO5: &str = r#"
+@group(0) @binding(0) var<storage, read> phi: array<f32>;
+@group(0) @binding(1) var<storage, read> velocity: array<f32>;
+@group(0) @binding(2) var<storage, read> dimensions: array<u32>;
+@group(0) @binding(3) var<storage, read> spacing_dt: array<f32>;
+@group(0) @binding(4) var<storage, read_write> next_phi: array<f32>;
+
+fn axis_size(axis: u32) -> u32 {
+    return dimensions[axis];
+}
+
+fn axis_stride(axis: u32) -> u32 {
+    if (axis == 0u) { return dimensions[1] * dimensions[2]; }
+    if (axis == 1u) { return dimensions[2]; }
+    return 1u;
+}
+
+fn axis_coordinate(index: u32, axis: u32) -> u32 {
+    if (axis == 0u) { return index / (dimensions[1] * dimensions[2]); }
+    if (axis == 1u) { return (index / dimensions[2]) % dimensions[1]; }
+    return index % dimensions[2];
+}
+
+fn weno_left(fm2: f32, fm1: f32, f0: f32, fp1: f32, fp2: f32) -> f32 {
+    let scale = spacing_dt[4];
+    let a = fm2 / scale;
+    let b = fm1 / scale;
+    let c = f0 / scale;
+    let d = fp1 / scale;
+    let e = fp2 / scale;
+    let beta0 = (13.0 / 12.0) * (a - 2.0 * b + c) * (a - 2.0 * b + c)
+        + 0.25 * (a - 4.0 * b + 3.0 * c) * (a - 4.0 * b + 3.0 * c);
+    let beta1 = (13.0 / 12.0) * (b - 2.0 * c + d) * (b - 2.0 * c + d)
+        + 0.25 * (b - d) * (b - d);
+    let beta2 = (13.0 / 12.0) * (c - 2.0 * d + e) * (c - 2.0 * d + e)
+        + 0.25 * (3.0 * c - 4.0 * d + e) * (3.0 * c - 4.0 * d + e);
+    let alpha0 = 0.1 / ((1e-12 + beta0) * (1e-12 + beta0));
+    let alpha1 = 0.6 / ((1e-12 + beta1) * (1e-12 + beta1));
+    let alpha2 = 0.3 / ((1e-12 + beta2) * (1e-12 + beta2));
+    let alpha_sum = alpha0 + alpha1 + alpha2;
+    let p0 = (1.0 / 3.0) * a - (7.0 / 6.0) * b + (11.0 / 6.0) * c;
+    let p1 = -(1.0 / 6.0) * b + (5.0 / 6.0) * c + (1.0 / 3.0) * d;
+    let p2 = (1.0 / 3.0) * c + (5.0 / 6.0) * d - (1.0 / 6.0) * e;
+    return (alpha0 * p0 + alpha1 * p1 + alpha2 * p2) / alpha_sum * scale;
+}
+
+fn derivative_minus(index: u32, axis: u32) -> f32 {
+    let coordinate = axis_coordinate(index, axis);
+    let size = axis_size(axis);
+    let stride = axis_stride(axis);
+    let h = spacing_dt[axis];
+    if (coordinate == 0u) { return 0.0; }
+    if (coordinate < 3u || coordinate + 2u >= size) {
+        return (phi[index] - phi[index - stride]) / h;
+    }
+    let face_right = weno_left(
+        phi[index - 2u * stride],
+        phi[index - stride],
+        phi[index],
+        phi[index + stride],
+        phi[index + 2u * stride]
+    );
+    let face_left = weno_left(
+        phi[index - 3u * stride],
+        phi[index - 2u * stride],
+        phi[index - stride],
+        phi[index],
+        phi[index + stride]
+    );
+    return (face_right - face_left) / h;
+}
+
+fn derivative_plus(index: u32, axis: u32) -> f32 {
+    let coordinate = axis_coordinate(index, axis);
+    let size = axis_size(axis);
+    let stride = axis_stride(axis);
+    let h = spacing_dt[axis];
+    if (coordinate + 1u >= size) { return 0.0; }
+    if (coordinate < 2u || coordinate + 3u >= size) {
+        return (phi[index + stride] - phi[index]) / h;
+    }
+    let face_right = weno_left(
+        phi[index + 3u * stride],
+        phi[index + 2u * stride],
+        phi[index + stride],
+        phi[index],
+        phi[index - stride]
+    );
+    let face_left = weno_left(
+        phi[index + 2u * stride],
+        phi[index + stride],
+        phi[index],
+        phi[index - stride],
+        phi[index - 2u * stride]
+    );
+    return (face_right - face_left) / h;
+}
+
+fn godunov_component(index: u32, axis: u32, speed: f32) -> f32 {
+    let dm = derivative_minus(index, axis);
+    let dp = derivative_plus(index, axis);
+    if (speed >= 0.0) {
+        return max(max(dm, 0.0) * max(dm, 0.0), min(dp, 0.0) * min(dp, 0.0));
+    }
+    return max(min(dm, 0.0) * min(dm, 0.0), max(dp, 0.0) * max(dp, 0.0));
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let index = gid.x;
+    if (index >= arrayLength(&phi)) { return; }
+    let speed = velocity[index];
+    let gradient = sqrt(
+        godunov_component(index, 0u, speed)
+        + godunov_component(index, 1u, speed)
+        + godunov_component(index, 2u, speed)
+    );
+    next_phi[index] = phi[index] - spacing_dt[3] * speed * gradient;
+}
+"#;
+
 const WG_DENSITY: &str = r#"
 @group(0) @binding(0) var<storage, read> defects: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read> params_f: array<f32>;
@@ -2143,6 +2264,113 @@ impl GpuRuntime {
         }
         Some((density, charge))
     }
+
+    pub fn level_set_weno5_f32(
+        &self,
+        dimensions: [usize; 3],
+        spacing_m: [f64; 3],
+        time_step_s: f64,
+        signed_distance_m: &[f64],
+        normal_velocity_m_s: &[f64],
+    ) -> Result<Vec<f64>, String> {
+        let total = dimensions
+            .iter()
+            .try_fold(1usize, |count, size| count.checked_mul(*size))
+            .ok_or_else(|| "Размер level set превышает предел GPU".to_string())?;
+        if dimensions.iter().any(|size| *size < 2)
+            || dimensions.iter().any(|size| *size > u32::MAX as usize)
+            || total > u32::MAX as usize
+            || total != signed_distance_m.len()
+            || total != normal_velocity_m_s.len()
+            || spacing_m
+                .iter()
+                .any(|value| !value.is_finite() || *value <= 0.0)
+            || !time_step_s.is_finite()
+            || time_step_s <= 0.0
+            || signed_distance_m
+                .iter()
+                .chain(normal_velocity_m_s)
+                .any(|value| !value.is_finite() || value.abs() > f32::MAX as f64)
+        {
+            return Err("Некорректные данные GPU WENO5 level set".into());
+        }
+        let min_spacing = spacing_m.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_velocity = normal_velocity_m_s
+            .iter()
+            .fold(0.0f64, |maximum, value| maximum.max(value.abs()));
+        if max_velocity * time_step_s > 0.45 * min_spacing {
+            return Err("Нарушено CFL-ограничение GPU WENO5".into());
+        }
+        let max_buffer_bytes = self.device.limits().max_storage_buffer_binding_size as usize;
+        if total
+            .checked_mul(std::mem::size_of::<f32>())
+            .is_none_or(|bytes| bytes > max_buffer_bytes)
+        {
+            return Err("Сетка level set превышает лимит GPU storage buffer".into());
+        }
+
+        let phi: Vec<f32> = signed_distance_m
+            .iter()
+            .map(|value| *value as f32)
+            .collect();
+        let velocity: Vec<f32> = normal_velocity_m_s
+            .iter()
+            .map(|value| *value as f32)
+            .collect();
+        let dimensions_u32 = dimensions.map(|size| size as u32);
+        let phi_scale = signed_distance_m
+            .iter()
+            .fold(0.0f64, |scale, value| scale.max(value.abs()))
+            .max(f32::MIN_POSITIVE as f64) as f32;
+        let spacing_dt = [
+            spacing_m[0] as f32,
+            spacing_m[1] as f32,
+            spacing_m[2] as f32,
+            time_step_s as f32,
+            phi_scale,
+        ];
+        if spacing_dt
+            .iter()
+            .any(|value| !value.is_finite() || *value <= 0.0)
+        {
+            return Err("Шаг сетки или времени не представим в f32 GPU".into());
+        }
+        let mut output = vec![0.0f32; total];
+        let _guard = self.lock.lock().unwrap_or_else(|error| error.into_inner());
+        let phi_buffer = self.storage_buffer("process-level-set-phi", bytemuck_slice(&phi));
+        let velocity_buffer =
+            self.storage_buffer("process-level-set-velocity", bytemuck_slice(&velocity));
+        let dimensions_buffer = self.storage_buffer(
+            "process-level-set-dimensions",
+            bytemuck_slice(&dimensions_u32),
+        );
+        let spacing_buffer =
+            self.storage_buffer("process-level-set-spacing-dt", bytemuck_slice(&spacing_dt));
+        let output_buffer =
+            self.storage_buffer("process-level-set-output", bytemuck_slice(&output));
+        self.run_kernel(
+            "process-level-set-weno5-f32",
+            WG_PROCESS_LEVEL_SET_WENO5,
+            &[
+                (0, &phi_buffer),
+                (1, &velocity_buffer),
+                (2, &dimensions_buffer),
+                (3, &spacing_buffer),
+                (4, &output_buffer),
+            ],
+            4,
+            ((total + 63) / 64) as u32,
+        );
+        let bytes = self.read_buffer_bytes(&output_buffer, total * 4);
+        output = bytes
+            .chunks_exact(4)
+            .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            .collect();
+        if output.iter().any(|value| !value.is_finite()) {
+            return Err("GPU WENO5 вернул не конечное поле level set".into());
+        }
+        Ok(output.into_iter().map(f64::from).collect())
+    }
 }
 
 fn estimate_vram_bytes(info: &wgpu::AdapterInfo, adapter: &wgpu::Adapter) -> u64 {
@@ -2293,6 +2521,34 @@ mod tests {
     fn gpu_status_never_panics() {
         let status = GpuRuntime::status_json();
         assert!(status.get("available").is_some());
+    }
+
+    #[test]
+    fn gpu_weno5_advects_a_linear_level_set() {
+        let Some(gpu) = GpuRuntime::global() else {
+            return;
+        };
+        let dimensions = [5, 5, 5];
+        let spacing = [1e-9, 1.5e-9, 2e-9];
+        let phi = (0..dimensions[0])
+            .flat_map(|x| {
+                (0..dimensions[1]).flat_map(move |y| {
+                    (0..dimensions[2]).map(move |z| {
+                        x as f64 * spacing[0] + 2.0 * y as f64 * spacing[1]
+                            - 3.0 * z as f64 * spacing[2]
+                    })
+                })
+            })
+            .collect::<Vec<_>>();
+        let speed = 0.1;
+        let dt = 1e-10;
+        let velocity = vec![speed; phi.len()];
+        let output = gpu
+            .level_set_weno5_f32(dimensions, spacing, dt, &phi, &velocity)
+            .unwrap();
+        let center = (2 * dimensions[1] + 2) * dimensions[2] + 2;
+        let expected_delta = -speed * dt * 14.0f64.sqrt();
+        assert!(((output[center] - phi[center]) - expected_delta).abs() < 1e-15);
     }
 
     #[test]

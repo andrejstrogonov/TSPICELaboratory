@@ -250,6 +250,23 @@ impl SparseFieldLevelSet {
         self.reinitialize_fast_marching()
     }
 
+    pub fn advance_sparse_field_gpu(
+        &mut self,
+        normal_velocity_m_s: &[f64],
+        time_step_s: f64,
+    ) -> Result<(), String> {
+        let gpu = crate::gpu::GpuRuntime::global()
+            .ok_or_else(|| "GPU недоступен для WENO5 level set".to_string())?;
+        self.signed_distance_m = gpu.level_set_weno5_f32(
+            self.grid.shape,
+            self.grid.spacing_m,
+            time_step_s,
+            &self.signed_distance_m,
+            normal_velocity_m_s,
+        )?;
+        self.reinitialize_fast_marching()
+    }
+
     pub fn volume_m3(&self) -> f64 {
         self.signed_distance_m
             .iter()
@@ -515,5 +532,25 @@ mod tests {
             .unwrap();
         assert!(next.iter().sum::<f64>() > 0.2);
         assert!(next.iter().sum::<f64>() <= 1.0);
+    }
+
+    #[test]
+    fn gpu_weno5_level_set_path_advances_and_reinitializes_the_front() {
+        if crate::gpu::GpuRuntime::global().is_none() {
+            return;
+        }
+        let grid = Grid3D::new([7, 5, 5], [-3e-9, -2e-9, -2e-9], [1e-9; 3]).unwrap();
+        let phi = (0..grid.len())
+            .map(|index| {
+                let [x, _, _] = grid.coordinates(index);
+                (x as f64 - 3.0) * grid.spacing_m[0]
+            })
+            .collect::<Vec<_>>();
+        let mut level_set = SparseFieldLevelSet::new(grid, phi, 3).unwrap();
+        level_set
+            .advance_sparse_field_gpu(&vec![-1e-9; grid.len()], 0.4)
+            .unwrap();
+        let front = grid.index(3, 2, 2);
+        assert!(level_set.signed_distance_m()[front] > 0.0);
     }
 }
