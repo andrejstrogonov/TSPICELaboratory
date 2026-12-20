@@ -13,6 +13,7 @@
 //! (NFR-PORT-01). PyO3-мост включается фичей `python`.
 
 pub mod engine;
+pub mod tcad_ml;
 pub use tspice_domain::{domain, geometry, io, parquet};
 pub use tspice_neural_gpu::{neural, neural_gnn};
 pub use tspice_physics::{
@@ -20,6 +21,7 @@ pub use tspice_physics::{
     memory_state, memory_transport, quantum_poisson, reduced_pde, system_scan, tcad, verification,
 };
 pub use tspice_tech::tech;
+pub use tcad_ml::{graph_from_tcad, predict_tcad_warm_start};
 
 #[cfg(feature = "python")]
 pub mod python_bridge;

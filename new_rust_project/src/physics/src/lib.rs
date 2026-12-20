@@ -1,4 +1,5 @@
 pub mod compute_control;
+pub mod defect_stochastic;
 pub mod defects;
 pub mod extraction;
 pub mod fem;
@@ -12,4 +13,5 @@ pub mod quantum_poisson;
 pub mod reduced_pde;
 pub mod system_scan;
 pub mod tcad;
+pub mod tcad_trajectory;
 pub mod verification;

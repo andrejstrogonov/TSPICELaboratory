@@ -261,7 +261,7 @@ impl Default for CoupledNewtonConfig {
         Self {
             max_iterations: 40,
             residual_tolerance: 1e-5,
-            linear_tolerance: 1e-1,
+            linear_tolerance: 1e-3,
             krylov_restart: 24,
             krylov_max_iterations: 120,
             damping: 0.7,
@@ -543,7 +543,7 @@ where
             let diagonal = hessenberg[row * cycle_size + row];
             if diagonal.abs() <= f32::MIN_POSITIVE {
                 return Err(TcadError::Gpu(format!(
-                    "FGMRES Hessenberg-матрица вырождена: row={row}, rhs={value}, norm={rhs_norm}"
+                    "FGMRES Hessenberg-матрица вырождена: row={row}, rhs={value}, h={hessenberg:?}"
                 )));
             }
             coefficients[row] = value / diagonal;
@@ -1476,7 +1476,7 @@ impl TcadProblem {
         let scales = state.newton_scales(self);
         let mut state_vector = state.flatten_newton(self);
         let initial_residual = self.evaluate_residual_gpu(&state, step)?;
-        let residual_scales = initial_residual.newton_scales(self)?;
+        let residual_scales = initial_residual.newton_scales(self, &state, step)?;
         let mut residual = initial_residual.flatten_newton(self)?;
         for (value, scale) in residual.iter_mut().zip(&residual_scales) {
             *value /= scale;
@@ -1722,11 +1722,6 @@ impl TcadProblem {
             TcadError::InvalidState("Размер Mixed-Mode системы переполнен".into())
         })?;
         let unknowns = field_unknowns + 1;
-        if unknowns > 256 {
-            return Err(TcadError::Gpu(format!(
-                "GPU dense Mixed-Mode Newton ограничен 256 неизвестными; получено {unknowns}"
-            )));
-        }
         let mut state = initial_state.clone();
         let mut terminal_voltage = circuit.previous_terminal_voltage_v;
         let mut state_vector = state.flatten_newton(self);
@@ -1738,7 +1733,7 @@ impl TcadProblem {
         let field_residual_scales = self
             .with_terminal_voltage(circuit.boundary_id, terminal_voltage)?
             .evaluate_residual_gpu(&state, step)?
-            .newton_scales(self)?;
+            .newton_scales(self, &state, step)?;
         let circuit_scale = initial_raw[field_unknowns]
             .abs()
             .max((source_voltage / circuit.series_resistance_ohm).abs())
@@ -1772,51 +1767,96 @@ impl TcadProblem {
                     },
                 ));
             }
-            let mut perturbed_columns = Vec::with_capacity(unknowns * unknowns);
-            let mut epsilons = Vec::with_capacity(unknowns);
-            for variable in 0..unknowns {
-                let epsilon = 1e-3;
-                let (perturbed_state, perturbed_voltage) = if variable < field_unknowns {
-                    let equation = variable % field_stride;
-                    let signed_epsilon = if equation >= species_count + 4
-                        && state_vector[variable] + epsilon > 1.0
-                    {
-                        -epsilon
-                    } else {
-                        epsilon
-                    };
-                    (
-                        state.perturb_newton_value(
-                            self,
-                            variable,
-                            signed_epsilon * scales[variable],
-                        )?,
-                        terminal_voltage,
-                    )
-                } else {
-                    (state.clone(), terminal_voltage + epsilon * scales[variable])
-                };
-                let (mut column, _, _) = self.mixed_mode_residual(
-                    &perturbed_state,
-                    step,
-                    circuit,
-                    source_voltage,
-                    perturbed_voltage,
-                )?;
-                for (value, scale) in column.iter_mut().zip(&residual_scales) {
-                    *value /= scale;
-                }
-                perturbed_columns.extend(column);
-                epsilons.push(epsilon);
-            }
-            let jacobian = runtime.tcad_jacobian_fd_gpu_f32(
-                unknowns,
-                &residual,
-                &perturbed_columns,
-                &epsilons,
-            )?;
             let rhs: Vec<f32> = residual.iter().map(|value| -*value).collect();
-            let update = runtime.tcad_dense_solve_gpu_f32(unknowns, &jacobian, &rhs)?;
+            let update = if unknowns <= 256 {
+                let mut perturbed_columns = Vec::with_capacity(unknowns * unknowns);
+                let mut epsilons = Vec::with_capacity(unknowns);
+                for variable in 0..unknowns {
+                    let epsilon = 1e-3;
+                    let (perturbed_state, perturbed_voltage) = if variable < field_unknowns {
+                        let equation = variable % field_stride;
+                        let signed_epsilon = if equation >= species_count + 4
+                            && state_vector[variable] + epsilon > 1.0
+                        {
+                            -epsilon
+                        } else {
+                            epsilon
+                        };
+                        (
+                            state.perturb_newton_value(
+                                self,
+                                variable,
+                                signed_epsilon * scales[variable],
+                            )?,
+                            terminal_voltage,
+                        )
+                    } else {
+                        (state.clone(), terminal_voltage + epsilon * scales[variable])
+                    };
+                    let (mut column, _, _) = self.mixed_mode_residual(
+                        &perturbed_state,
+                        step,
+                        circuit,
+                        source_voltage,
+                        perturbed_voltage,
+                    )?;
+                    for (value, scale) in column.iter_mut().zip(&residual_scales) {
+                        *value /= scale;
+                    }
+                    perturbed_columns.extend(column);
+                    epsilons.push(epsilon);
+                }
+                let jacobian = runtime.tcad_jacobian_fd_gpu_f32(
+                    unknowns,
+                    &residual,
+                    &perturbed_columns,
+                    &epsilons,
+                )?;
+                runtime.tcad_dense_solve_gpu_f32(unknowns, &jacobian, &rhs)?
+            } else {
+                let mut apply_jacobian = |direction: &[f32]| {
+                    let direction_norm = vector_norm(direction);
+                    if direction_norm <= f32::MIN_POSITIVE {
+                        return Ok(vec![0.0; unknowns]);
+                    }
+                    let epsilon = (1e-3 / direction_norm).clamp(1e-6, 1e-2);
+                    let perturbed_vector = runtime.tcad_apply_newton_update_gpu_f32(
+                        &state_vector,
+                        &scales,
+                        direction,
+                        field_stride,
+                        species_count,
+                        field_unknowns,
+                        epsilon,
+                        newton.temperature_floor_k,
+                    )?;
+                    let perturbed_state =
+                        TcadState::from_newton_vector(self, &perturbed_vector[..field_unknowns])?;
+                    let (mut perturbed_residual, _, _) = self.mixed_mode_residual(
+                        &perturbed_state,
+                        step,
+                        circuit,
+                        source_voltage,
+                        perturbed_vector[field_unknowns],
+                    )?;
+                    for ((value, base), scale) in perturbed_residual
+                        .iter_mut()
+                        .zip(&residual)
+                        .zip(&residual_scales)
+                    {
+                        *value = (*value / scale - base) / epsilon;
+                    }
+                    Ok(perturbed_residual)
+                };
+                fgmres(
+                    &rhs,
+                    newton.krylov_restart,
+                    newton.krylov_max_iterations,
+                    newton.linear_tolerance,
+                    &IdentityTcadPreconditioner,
+                    &mut apply_jacobian,
+                )?
+            };
             let mut damping = newton.damping;
             let mut accepted = None;
             for _ in 0..10 {
@@ -2298,18 +2338,26 @@ impl TcadStep {
 }
 
 impl TcadResidual {
-    fn newton_scales(&self, problem: &TcadProblem) -> Result<Vec<f32>, TcadError> {
+    fn newton_scales(
+        &self,
+        problem: &TcadProblem,
+        state: &TcadState,
+        step: &TcadStep,
+    ) -> Result<Vec<f32>, TcadError> {
         let cells = problem.mesh.cell_volumes_m3.len();
         let mut group_scales = Vec::with_capacity(problem.species.len() + problem.traps.len() + 4);
-        let mut add_scale = |field: &[f32]| {
-            let maximum = field
+        let mut add_scale = |field: &[f32], characteristic: f64| {
+            let observed = field
                 .iter()
-                .fold(0.0f32, |scale, value| scale.max(value.abs()));
-            group_scales.push(if maximum > f32::MIN_POSITIVE {
-                maximum
-            } else {
-                1.0
-            });
+                .fold(0.0f64, |scale, value| scale.max(value.abs() as f64));
+            let maximum = observed.max(characteristic);
+            group_scales.push(
+                if maximum.is_finite() && maximum > f32::MIN_POSITIVE as f64 {
+                    maximum.min(f32::MAX as f64) as f32
+                } else {
+                    1.0
+                },
+            );
         };
         if self.poisson_c.len() != cells
             || self.lattice_heat_w.len() != cells
@@ -2322,25 +2370,106 @@ impl TcadResidual {
                 "GPU Newton residual имеет неверную форму".into(),
             ));
         }
-        add_scale(&self.poisson_c);
-        for field in &self.continuity_particles_s {
-            if field.len() != cells {
-                return Err(TcadError::InvalidState(
-                    "GPU Newton residual имеет неверную форму".into(),
-                ));
+        let transient_factor = if step.duration_s > 0.0 {
+            1.0 / step.duration_s as f64
+        } else {
+            1.0
+        };
+        let mut poisson_characteristic = 0.0f64;
+        let mut heat_characteristic = 0.0f64;
+        for cell in 0..cells {
+            let volume = problem.mesh.cell_volumes_m3[cell] as f64;
+            let mut charge = problem.cell_materials[cell].fixed_charge_c_m3.abs() as f64;
+            for (species, field) in problem.species.iter().zip(&state.species_density_m3) {
+                charge +=
+                    (species.charge_number as f64 * 1.602_176_634e-19 * field[cell] as f64).abs();
             }
-            add_scale(field);
+            for (trap, occupancy) in problem.traps.iter().zip(&state.trap_occupancy) {
+                let charge_number = trap.empty_charge_number as f64
+                    + occupancy[cell] as f64
+                        * (trap.occupied_charge_number - trap.empty_charge_number) as f64;
+                charge += 1.602_176_634e-19 * trap.density_m3[cell] as f64 * charge_number.abs();
+            }
+            poisson_characteristic = poisson_characteristic.max(charge * volume);
+            let material = &problem.cell_materials[cell];
+            heat_characteristic = heat_characteristic.max(
+                material.volumetric_heat_capacity_j_m3k as f64
+                    * volume
+                    * state.lattice_temperature_k[cell] as f64
+                    * transient_factor,
+            );
         }
-        add_scale(&self.lattice_heat_w);
-        add_scale(&self.electron_energy_w);
-        add_scale(&self.hole_energy_w);
-        for field in &self.trap_occupancy_particles_s {
+        add_scale(&self.poisson_c, poisson_characteristic);
+        for (species_index, field) in self.continuity_particles_s.iter().enumerate() {
             if field.len() != cells {
                 return Err(TcadError::InvalidState(
                     "GPU Newton residual имеет неверную форму".into(),
                 ));
             }
-            add_scale(field);
+            let characteristic = (0..cells)
+                .map(|cell| {
+                    (problem.species[species_index].initial_density_m3[cell] as f64)
+                        .max(state.species_density_m3[species_index][cell] as f64)
+                        * problem.mesh.cell_volumes_m3[cell] as f64
+                        * transient_factor
+                })
+                .fold(0.0f64, f64::max);
+            add_scale(field, characteristic);
+        }
+        add_scale(&self.lattice_heat_w, heat_characteristic);
+        let carrier_energy_scale = |kind: SpeciesKind, temperature: &[f32]| {
+            let mut characteristic = 0.0f64;
+            let mut enabled = false;
+            for (species, density) in problem.species.iter().zip(&state.species_density_m3) {
+                if species.kind != kind {
+                    continue;
+                }
+                if let Some(relaxation_time) = species.carrier_energy_relaxation_time_s {
+                    enabled = true;
+                    for cell in 0..cells {
+                        let temporal =
+                            transient_factor + 1.0 / relaxation_time.max(f32::MIN_POSITIVE) as f64;
+                        characteristic = characteristic.max(
+                            1.5 * 1.380_649e-23
+                                * density[cell] as f64
+                                * problem.mesh.cell_volumes_m3[cell] as f64
+                                * temperature[cell] as f64
+                                * temporal,
+                        );
+                    }
+                }
+            }
+            if enabled {
+                characteristic
+            } else {
+                temperature
+                    .iter()
+                    .fold(1.0f64, |scale, value| scale.max(value.abs() as f64))
+            }
+        };
+        add_scale(
+            &self.electron_energy_w,
+            carrier_energy_scale(SpeciesKind::Electron, &state.electron_temperature_k),
+        );
+        add_scale(
+            &self.hole_energy_w,
+            carrier_energy_scale(SpeciesKind::Hole, &state.hole_temperature_k),
+        );
+        for (trap_index, field) in self.trap_occupancy_particles_s.iter().enumerate() {
+            if field.len() != cells {
+                return Err(TcadError::InvalidState(
+                    "GPU Newton residual имеет неверную форму".into(),
+                ));
+            }
+            let trap = &problem.traps[trap_index];
+            let characteristic = (0..cells)
+                .map(|cell| {
+                    trap.density_m3[cell] as f64
+                        * problem.mesh.cell_volumes_m3[cell] as f64
+                        * transient_factor
+                })
+                .fold(0.0f64, f64::max);
+            add_scale(field, characteristic);
         }
 
         let mut scales = Vec::with_capacity(cells * group_scales.len());
