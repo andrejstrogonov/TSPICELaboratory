@@ -1,4 +1,5 @@
 pub mod compute_control;
+pub mod diffusion_anneal;
 pub mod defect_stochastic;
 pub mod defects;
 pub mod extraction;
@@ -8,9 +9,11 @@ pub mod gradient_comparison;
 pub mod hybrid_runtime;
 pub mod implantation;
 pub mod lattice;
+pub mod mechanics_stress;
 pub mod memory_state;
 pub mod memory_transport;
 pub mod negf;
+pub mod process_to_device;
 pub mod quantum_poisson;
 pub mod reduced_pde;
 pub mod system_scan;
