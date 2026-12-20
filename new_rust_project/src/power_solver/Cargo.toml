@@ -20,7 +20,9 @@ pyo3 = { version = "0.22", features = ["extension-module", "abi3-py38"], optiona
 ndarray = { version = "0.15", optional = true }
 numpy = { version = "0.22", optional = true }
 ort = { version = "2.0.0-rc.4", features = ["ndarray"], optional = true }
+serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+wgpu = "0.19.4"
 rusqlite = { version = "0.32", features = ["bundled"] }
 
 [dev-dependencies]

@@ -1,0 +1,28 @@
+{
+  "kind": "tfet",
+  "title": "Tunnel FET (TFET) с гетеропереходом",
+  "lattice": {
+    "structure": "diamond_cubic",
+    "material": "Si0.7Ge0.3",
+    "a_angstrom": 5.50,
+    "basis": [[0, 0, 0], [0.25, 0.25, 0.25], [0.5, 0.5, 0], [0.75, 0.75, 0.25]]
+  },
+  "bounding_box_nm": [50.0, 1000.0, 2050.0],
+  "parameters": {
+    "channel_length_nm": 50.0,
+    "channel_width_nm": 1000.0,
+    "tox_nm": 1.5,
+    "pocket_thickness_nm": 16.0,
+    "gate_work_function_ev": 4.2
+  },
+  "layers": [
+    {"name": "substrate", "material": "Si (p)", "role": "substrate", "z_from_nm": 0.0, "z_to_nm": 2000.0, "thickness_nm": 2000.0, "doping_cm3": 1e15},
+    {"name": "p_source", "material": "Si0.7Ge0.3 (p+)", "role": "source", "z_from_nm": 0.0, "z_to_nm": 30.0, "thickness_nm": 30.0, "doping_cm3": 1e20},
+    {"name": "pocket", "material": "Si (n)", "role": "pocket", "z_from_nm": 30.0, "z_to_nm": 46.0, "thickness_nm": 16.0, "doping_cm3": 1e18},
+    {"name": "channel", "material": "Si (i)", "role": "channel", "z_from_nm": 0.0, "z_to_nm": 50.0, "thickness_nm": 50.0, "doping_cm3": 1e15},
+    {"name": "n_drain", "material": "Si (n+)", "role": "drain", "z_from_nm": 0.0, "z_to_nm": 50.0, "thickness_nm": 50.0, "doping_cm3": 1e19},
+    {"name": "gate_oxide", "material": "HfO2", "role": "gate_dielectric", "z_from_nm": -1.5, "z_to_nm": 0.0, "thickness_nm": 1.5, "doping_cm3": 0.0},
+    {"name": "gate", "material": "TiN", "role": "gate", "z_from_nm": -51.5, "z_to_nm": -1.5, "thickness_nm": 50.0, "doping_cm3": 0.0}
+  ],
+  "notes": ["Ток определяется межзонным туннелированием (BTBT).", "Гетеропереход SiGe/Si увеличивает вероятность туннелирования."]
+}

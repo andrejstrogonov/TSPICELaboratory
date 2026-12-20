@@ -13,8 +13,16 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use tspice_solver::defects::{self, DefectMap, DefectParams, DefectReport};
 use tspice_solver::domain::{CurveResult, Device, DeviceKind, SweepConfig};
 use tspice_solver::engine;
+use tspice_solver::geometry::{geometry_for_kind, DeviceGeometry};
+use tspice_solver::gpu::GpuRuntime;
+use tspice_solver::lattice::{
+    generate_lattice_for_kind, load_lattice_parquet, save_lattice_parquet, LatticeParams,
+    LatticeSnapshot,
+};
+use tspice_solver::parquet::{parquet_file_info, ParquetFileInfo};
 use tspice_solver::tech::{
     self, Artifact, Batch, BatchInput, Job, JobLog, Material, MaterialInput, Operation,
     OperationInput, PdkBundle, PdkLayer, PdkLayerInput, PdkTarget, Route, RouteInput,
@@ -47,6 +55,8 @@ enum Tab {
     Pdk,
     PdkLayers,
     Presets,
+    Lattice,
+    Defects,
 }
 
 #[derive(Clone)]
@@ -405,6 +415,27 @@ pub struct TspiceWorkbenchApp {
     presets: Vec<SubstratePreset>,
     selected_preset: Option<String>,
     preset_form: PresetForm,
+
+    // GPU / кристаллическая решётка / Parquet / дефекты
+    gpu_enabled: bool,
+    lattice_kind: DeviceKind,
+    lattice_params: LatticeParams,
+    lattice_snapshot: Option<LatticeSnapshot>,
+    lattice_column: String,
+    lattice_rotation_deg: f32,
+    parquet_path: String,
+    parquet_info: Option<ParquetFileInfo>,
+    parquet_log: Vec<String>,
+    defect_kind: DeviceKind,
+    defect_params: DefectParams,
+    defect_report: Option<DefectReport>,
+    defect_map: Option<DefectMap>,
+    defect_map_count: usize,
+    defect_cluster_count: usize,
+    defect_clustering: f32,
+    defect_sigma: f32,
+    defect_grid_n: usize,
+    defect_seed: u64,
 }
 
 impl Default for TspiceWorkbenchApp {
@@ -465,6 +496,25 @@ impl Default for TspiceWorkbenchApp {
             presets: Vec::new(),
             selected_preset: None,
             preset_form: PresetForm::default(),
+            gpu_enabled: true,
+            lattice_kind: DeviceKind::Finfet,
+            lattice_params: LatticeParams::default(),
+            lattice_snapshot: None,
+            lattice_column: "strain_y".into(),
+            lattice_rotation_deg: 32.0,
+            parquet_path: "data/lattice_finfet.parquet".into(),
+            parquet_info: None,
+            parquet_log: Vec::new(),
+            defect_kind: DeviceKind::PlanarMosfet,
+            defect_params: DefectParams::for_device_kind(DeviceKind::PlanarMosfet),
+            defect_report: None,
+            defect_map: None,
+            defect_map_count: 240,
+            defect_cluster_count: 6,
+            defect_clustering: 0.75,
+            defect_sigma: 0.12,
+            defect_grid_n: 32,
+            defect_seed: 0x5EED_2026,
         }
     }
 }
@@ -503,7 +553,7 @@ impl TspiceWorkbenchApp {
             return Err("Reduced-order PDE доступен только для MOS-семейств (FR-CORE-03)".into());
         }
         let mut cfg = SweepConfig::default();
-        cfg.use_gpu = false;
+        cfg.use_gpu = self.gpu_enabled;
         let (curves, backend, diag) =
             engine::solve_pde_characteristics(&device, &cfg).map_err(|e| e.to_string())?;
         self.metrics = diag.into_iter().collect();
@@ -590,7 +640,7 @@ impl TspiceWorkbenchApp {
             "3d",
             self.grid,
             0.26,
-            false,
+            self.gpu_enabled,
         )
         .map_err(|e| e.to_string())?;
         self.metrics = field.metrics.into_iter().collect();
@@ -1058,6 +1108,18 @@ impl TspiceWorkbenchApp {
                     self.device_header_ui(ui);
                     ui.separator();
                     self.run_buttons_ui(ui);
+                    ui.separator();
+                    let geometry = geometry_for_kind(self.device.kind);
+                    geometry_preview_ui(ui, &geometry);
+                    if ui.small_button("Применить геометрию к прибору").clicked() {
+                        self.device = geometry.apply_to_device(&self.device);
+                        self.status = format!(
+                            "Геометрия {} применена: тело {:.1} нм, слоёв {}",
+                            geometry.kind,
+                            self.device.body_thickness_nm,
+                            geometry.layers.len()
+                        );
+                    }
                 });
             });
             ui.separator();
@@ -2491,6 +2553,499 @@ impl TspiceWorkbenchApp {
         });
     }
 
+    // ------------------------------------------------------------------
+    // UI: кристаллическая решётка, Apache Parquet и дефекты
+    // ------------------------------------------------------------------
+
+    fn generate_lattice_action(&mut self) {
+        match generate_lattice_for_kind(self.lattice_kind, &self.lattice_params) {
+            Ok(snap) => {
+                let msg = format!(
+                    "Решётка {}: {} узлов, {} дефектов, backend: {}",
+                    snap.device_kind,
+                    snap.metrics.total_sites,
+                    snap.metrics.defect_count,
+                    snap.backend
+                );
+                self.lattice_snapshot = Some(snap);
+                self.parquet_log.push(msg.clone());
+                self.status = msg;
+                self.error = None;
+            }
+            Err(err) => {
+                self.error = Some(err.to_string());
+                self.status = "Ошибка генерации решётки".into();
+            }
+        }
+    }
+
+    fn save_lattice_parquet_action(&mut self) {
+        let Some(snapshot) = &self.lattice_snapshot else {
+            self.error = Some("Сначала сгенерируйте решётку".into());
+            return;
+        };
+        let path = self.parquet_path.clone();
+        match save_lattice_parquet(&path, snapshot) {
+            Ok(bytes) => {
+                let info = parquet_file_info(&path).ok();
+                let msg = format!(
+                    "Parquet записан: {} ({} байт, {} строк, {} колонок)",
+                    path,
+                    bytes,
+                    snapshot.len(),
+                    8
+                );
+                self.parquet_log.push(msg.clone());
+                self.parquet_info = info;
+                self.status = msg;
+                self.error = None;
+            }
+            Err(err) => {
+                self.error = Some(err.to_string());
+                self.status = "Ошибка записи Parquet".into();
+            }
+        }
+    }
+
+    fn load_lattice_parquet_action(&mut self) {
+        let path = self.parquet_path.clone();
+        match load_lattice_parquet(&path) {
+            Ok(snap) => {
+                let info = parquet_file_info(&path).ok();
+                let msg = format!(
+                    "Parquet прочитан: {} · {} строк, backend: {}",
+                    path,
+                    snap.len(),
+                    snap.backend
+                );
+                self.parquet_log.push(msg.clone());
+                self.lattice_kind = DeviceKind::from_str_id(&snap.device_kind).unwrap_or(self.lattice_kind);
+                self.lattice_snapshot = Some(snap);
+                self.parquet_info = info;
+                self.status = msg;
+                self.error = None;
+            }
+            Err(err) => {
+                self.error = Some(err.to_string());
+                self.status = "Ошибка чтения Parquet".into();
+            }
+        }
+    }
+
+    fn calculate_defects_action(&mut self) {
+        match defects::calculate_defects(&self.defect_params) {
+            Ok(report) => {
+                let msg = format!(
+                    "Дефекты {}: вакансий {:.2e} см⁻³, дислокаций {:.2e} см⁻², Y_poisson {:.3}",
+                    report.material,
+                    report.vacancy_conc_process_cm3,
+                    report.dislocation_density_cm2,
+                    report.yield_poisson
+                );
+                self.defect_report = Some(report);
+                self.status = msg;
+                self.error = None;
+            }
+            Err(err) => {
+                self.error = Some(err.to_string());
+                self.status = "Ошибка расчёта дефектов".into();
+            }
+        }
+    }
+
+    fn compute_defect_map_action(&mut self) {
+        let map = defects::compute_defect_map(
+            self.defect_map_count,
+            self.defect_cluster_count,
+            self.defect_clustering,
+            self.defect_grid_n,
+            self.defect_grid_n,
+            self.defect_sigma,
+            self.defect_seed,
+        );
+        self.status = format!(
+            "Карта дефектов: {} точек, {} горячих зон, backend: {}",
+            map.defect_count,
+            map.hot_spots,
+            map.backend
+        );
+        self.defect_map = Some(map);
+        self.error = None;
+    }
+
+    fn defect_map_from_lattice_action(&mut self) {
+        let Some(snapshot) = &self.lattice_snapshot else {
+            self.error = Some("Сначала сгенерируйте решётку на вкладке «Решётка / Parquet»".into());
+            return;
+        };
+        let map = defects::defect_map_from_lattice(
+            snapshot,
+            self.defect_grid_n,
+            self.defect_grid_n,
+            self.defect_sigma,
+        );
+        self.status = format!(
+            "Карта дефектов по решётке: {} дефектов, backend: {}",
+            map.defect_count,
+            map.backend
+        );
+        self.defect_map = Some(map);
+        self.error = None;
+    }
+
+    fn lattice_tab_ui(&mut self, ui: &mut egui::Ui) {
+        let mut do_generate = false;
+        let mut do_save = false;
+        let mut do_load = false;
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(370.0);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.heading("Кристаллическая решётка + Apache Parquet");
+                    ui.label(RichText::new(GpuRuntime::status_summary()).small());
+                    ui.checkbox(
+                        &mut self.gpu_enabled,
+                        "Использовать GPU (wgpu · DirectX 12/Vulkan · RTX 40)",
+                    );
+                    ui.separator();
+                    ui.label("Семейство прибора / геометрия");
+                    let prev_kind = self.lattice_kind;
+                    egui::ComboBox::from_id_source("lattice_kind_combo")
+                        .selected_text(self.lattice_kind.as_str())
+                        .show_ui(ui, |ui| {
+                            for kind in DeviceKind::ALL {
+                                ui.selectable_value(&mut self.lattice_kind, kind, kind.as_str());
+                            }
+                        });
+                    if prev_kind != self.lattice_kind {
+                        self.parquet_path = format!("data/lattice_{}.parquet", self.lattice_kind.as_str());
+                    }
+                    let geometry = geometry_for_kind(self.lattice_kind);
+                    geometry_preview_ui(ui, &geometry);
+                    ui.separator();
+                    ui.label("Параметры решётки");
+                    egui::Grid::new("lattice_params_grid")
+                        .num_columns(2)
+                        .spacing(egui::vec2(8.0, 4.0))
+                        .show(ui, |ui| {
+                            ui.label("Повторы nx × ny × nz");
+                            ui.horizontal(|ui| {
+                                ui.add(egui::DragValue::new(&mut self.lattice_params.repeats[0]).clamp_range(1..=48));
+                                ui.add(egui::DragValue::new(&mut self.lattice_params.repeats[1]).clamp_range(1..=24));
+                                ui.add(egui::DragValue::new(&mut self.lattice_params.repeats[2]).clamp_range(1..=24));
+                            });
+                            ui.end_row();
+                            ui.label("Плотность дефектов (доля узлов)");
+                            ui.add(egui::DragValue::new(&mut self.lattice_params.defect_density).speed(0.002).clamp_range(0.0..=0.35));
+                            ui.end_row();
+                            ui.label("Амплитуда деформации");
+                            ui.add(egui::DragValue::new(&mut self.lattice_params.amplitude).speed(0.01));
+                            ui.end_row();
+                            ui.label("Частота поля");
+                            ui.add(egui::DragValue::new(&mut self.lattice_params.frequency).speed(0.05));
+                            ui.end_row();
+                            ui.label("Радиус влияния дефекта σ");
+                            ui.add(egui::DragValue::new(&mut self.lattice_params.defect_sigma).speed(0.02));
+                            ui.end_row();
+                            ui.label("Температура [K]");
+                            ui.add(egui::DragValue::new(&mut self.lattice_params.temperature_k).speed(5.0).clamp_range(4.0..=2000.0));
+                            ui.end_row();
+                        });
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Сгенерировать решётку (GPU)").clicked() {
+                            do_generate = true;
+                        }
+                        if ui.button("Записать Parquet").clicked() {
+                            do_save = true;
+                        }
+                        if ui.button("Прочитать Parquet").clicked() {
+                            do_load = true;
+                        }
+                    });
+                    ui.label("Путь к файлу Parquet");
+                    ui.add(egui::TextEdit::singleline(&mut self.parquet_path).desired_width(350.0));
+                    ui.separator();
+                    ui.label("Колонка Parquet для визуализации решётки");
+                    egui::ComboBox::from_id_source("lattice_column_combo")
+                        .selected_text(self.lattice_column.clone())
+                        .show_ui(ui, |ui| {
+                            for col in [
+                                "strain_x",
+                                "strain_y",
+                                "defect_energy",
+                                "nearest_defect_nm",
+                                "site_type",
+                            ] {
+                                ui.selectable_value(&mut self.lattice_column, col.to_string(), col);
+                            }
+                        });
+                    ui.label("Поворот проекции [°]");
+                    ui.add(egui::Slider::new(&mut self.lattice_rotation_deg, 0.0..=90.0));
+                    ui.separator();
+                    ui.label("Журнал операций (GPU / Parquet)");
+                    egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                        for entry in self.parquet_log.iter().rev() {
+                            ui.label(RichText::new(entry).small());
+                        }
+                    });
+                    ui.small("Колонки Parquet: site_x, site_y, site_z, strain_x, strain_y, defect_energy, nearest_defect_nm, site_type; PLAIN, UNCOMPRESSED, Data Page v1, один row group.");
+                });
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    self.lattice_results_ui(ui);
+                });
+            });
+        });
+        if do_generate {
+            self.generate_lattice_action();
+        }
+        if do_save {
+            self.save_lattice_parquet_action();
+        }
+        if do_load {
+            self.load_lattice_parquet_action();
+        }
+    }
+
+    fn lattice_results_ui(&self, ui: &mut egui::Ui) {
+        ui.heading("Визуализация решётки и операций Parquet");
+        if let Some(snap) = &self.lattice_snapshot {
+            ui.label(format!(
+                "{} · {} · {} узлов · backend: {}",
+                snap.device_kind, snap.material, snap.metrics.total_sites, snap.backend
+            ));
+            egui::Grid::new("lattice_metrics_grid")
+                .striped(true)
+                .show(ui, |ui| {
+                    for (label, value) in [
+                        ("Средняя деформация", format!("{:.4e}", snap.metrics.mean_strain)),
+                        ("Макс. |деформация|", format!("{:.4e}", snap.metrics.max_abs_strain)),
+                        ("Средняя энергия [эВ]", format!("{:.4e}", snap.metrics.mean_energy)),
+                        ("Макс. энергия [эВ]", format!("{:.4e}", snap.metrics.max_energy)),
+                        ("Вакансии", snap.metrics.vacancy_count.to_string()),
+                        ("Междоузельные", snap.metrics.interstitial_count.to_string()),
+                        ("Среднее расстояние до дефекта [нм]", format!("{:.3}", snap.metrics.mean_nearest_defect_nm)),
+                    ] {
+                        ui.label(label);
+                        ui.monospace(value);
+                        ui.end_row();
+                    }
+                });
+            lattice_canvas_ui(ui, snap, &self.lattice_column, self.lattice_rotation_deg);
+            lattice_histogram_ui(ui, snap, &self.lattice_column);
+        } else {
+            ui.label("Решётка ещё не сгенерирована. Нажмите «Сгенерировать решётку (GPU)».");
+        }
+        if let Some(info) = &self.parquet_info {
+            ui.separator();
+            ui.heading("Apache Parquet: структура файла");
+            egui::Grid::new("parquet_info_grid")
+                .striped(true)
+                .show(ui, |ui| {
+                    ui.label("Файл");
+                    ui.monospace(&info.path);
+                    ui.end_row();
+                    ui.label("Размер / footer");
+                    ui.monospace(format!("{} Б / {} Б", info.file_bytes, info.footer_bytes));
+                    ui.end_row();
+                    ui.label("Строк / колонок / row groups");
+                    ui.monospace(format!(
+                        "{} / {} / {}",
+                        info.num_rows,
+                        info.columns.len(),
+                        info.row_groups
+                    ));
+                    ui.end_row();
+                    ui.label("Создано");
+                    ui.monospace(&info.created_by);
+                    ui.end_row();
+                });
+            ui.label("Страницы данных (по одной на колонку):");
+            egui::Grid::new("parquet_pages_grid")
+                .striped(true)
+                .show(ui, |ui| {
+                    ui.strong("колонка");
+                    ui.strong("значений");
+                    ui.strong("сжато / без сжатия");
+                    ui.strong("offset");
+                    ui.end_row();
+                    for page in &info.pages {
+                        let label = if page.column == self.lattice_column {
+                            RichText::new(&page.column).color(egui::Color32::YELLOW).strong()
+                        } else {
+                            RichText::new(&page.column)
+                        };
+                        ui.label(label);
+                        ui.monospace(page.num_values.to_string());
+                        ui.monospace(format!(
+                            "{} / {} Б",
+                            page.compressed_bytes, page.uncompressed_bytes
+                        ));
+                        ui.monospace(page.data_offset.to_string());
+                        ui.end_row();
+                    }
+                });
+            egui::CollapsingHeader::new("Метаданные Parquet (KeyValue)").show(ui, |ui| {
+                for (k, v) in &info.metadata {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(k);
+                        let short = if v.len() > 160 { format!("{}…", &v[..160]) } else { v.clone() };
+                        ui.monospace(short);
+                    });
+                }
+            });
+        }
+    }
+
+    fn defects_tab_ui(&mut self, ui: &mut egui::Ui) {
+        let mut do_calc = false;
+        let mut do_map = false;
+        let mut do_map_from_lattice = false;
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(380.0);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.heading("Расчёт дефектов кристалла");
+                    ui.label(RichText::new(GpuRuntime::status_summary()).small());
+                    ui.separator();
+                    ui.label("Семейство прибора");
+                    let prev = self.defect_kind;
+                    egui::ComboBox::from_id_source("defect_kind_combo")
+                        .selected_text(self.defect_kind.as_str())
+                        .show_ui(ui, |ui| {
+                            for kind in DeviceKind::ALL {
+                                ui.selectable_value(&mut self.defect_kind, kind, kind.as_str());
+                            }
+                        });
+                    if prev != self.defect_kind {
+                        self.defect_params = DefectParams::for_device_kind(self.defect_kind);
+                        self.defect_report = None;
+                    }
+                    let geometry = geometry_for_kind(self.defect_kind);
+                    geometry_preview_ui(ui, &geometry);
+                    ui.separator();
+                    egui::Grid::new("defect_params_grid")
+                        .num_columns(2)
+                        .spacing(egui::vec2(8.0, 4.0))
+                        .show(ui, |ui| {
+                            num_field(ui, "T процесса [K]", &mut self.defect_params.process_temperature_k);
+                            num_field(ui, "T эксплуатации [K]", &mut self.defect_params.operating_temperature_k);
+                            num_field(ui, "E_f вакансии [эВ]", &mut self.defect_params.vacancy_formation_ev);
+                            num_field(ui, "E_f междоузельной [эВ]", &mut self.defect_params.interstitial_formation_ev);
+                            num_field(ui, "Термобюджет [мин @1000°C]", &mut self.defect_params.thermal_budget_min);
+                            num_field(ui, "Рассогласование решётки [%]", &mut self.defect_params.lattice_mismatch_pct);
+                            num_field(ui, "Механический стресс [МПа]", &mut self.defect_params.stress_mpa);
+                            num_field(ui, "Плотность дефектов [см⁻²]", &mut self.defect_params.process_defect_density_cm2);
+                            num_field(ui, "Доля killer-дефектов", &mut self.defect_params.killer_fraction);
+                            num_field(ui, "Площадь кристалла [см²]", &mut self.defect_params.die_area_cm2);
+                            num_field(ui, "Кластеризация α", &mut self.defect_params.clustering_alpha);
+                            num_field(ui, "Мин. размер [нм]", &mut self.defect_params.min_feature_nm);
+                        });
+                    if ui.button("Рассчитать дефекты").clicked() {
+                        do_calc = true;
+                    }
+                    ui.separator();
+                    ui.label("Пространственная карта дефектов");
+                    egui::Grid::new("defect_map_grid")
+                        .num_columns(2)
+                        .spacing(egui::vec2(8.0, 4.0))
+                        .show(ui, |ui| {
+                            ui.label("Количество дефектов");
+                            ui.add(egui::DragValue::new(&mut self.defect_map_count).clamp_range(1..=5000));
+                            ui.end_row();
+                            ui.label("Кластеров");
+                            ui.add(egui::DragValue::new(&mut self.defect_cluster_count).clamp_range(1..=64));
+                            ui.end_row();
+                            ui.label("Доля кластеризованных");
+                            ui.add(egui::Slider::new(&mut self.defect_clustering, 0.0..=1.0));
+                            ui.end_row();
+                            ui.label("Ширина ядра σ");
+                            ui.add(egui::DragValue::new(&mut self.defect_sigma).speed(0.01).clamp_range(0.02..=0.5));
+                            ui.end_row();
+                            ui.label("Сетка карты");
+                            ui.add(egui::DragValue::new(&mut self.defect_grid_n).clamp_range(8..=128));
+                            ui.end_row();
+                            ui.label("Seed");
+                            ui.add(egui::DragValue::new(&mut self.defect_seed));
+                            ui.end_row();
+                        });
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Карта дефектов (GPU)").clicked() {
+                            do_map = true;
+                        }
+                        if ui.button("Карта по решётке").clicked() {
+                            do_map_from_lattice = true;
+                        }
+                    });
+                });
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    self.defect_results_ui(ui);
+                });
+            });
+        });
+        if do_calc {
+            self.calculate_defects_action();
+        }
+        if do_map {
+            self.compute_defect_map_action();
+        }
+        if do_map_from_lattice {
+            self.defect_map_from_lattice_action();
+        }
+    }
+
+    fn defect_results_ui(&self, ui: &mut egui::Ui) {
+        ui.heading("Дефекты и выход годных");
+        if let Some(report) = &self.defect_report {
+            ui.label(format!(
+                "{} · механизм: {} · backend: {}",
+                report.material, report.dominant_mechanism, report.backend
+            ));
+            egui::Grid::new("defect_report_grid")
+                .striped(true)
+                .show(ui, |ui| {
+                    for (label, value) in [
+                        ("Узлов решётки [см⁻³]", format!("{:.3e}", report.lattice_sites_cm3)),
+                        ("Вакансии (процесс) [см⁻³]", format!("{:.3e}", report.vacancy_conc_process_cm3)),
+                        ("Междоузельные (процесс) [см⁻³]", format!("{:.3e}", report.interstitial_conc_process_cm3)),
+                        ("Пары Френкеля [см⁻³]", format!("{:.3e}", report.frenkel_pairs_process_cm3)),
+                        ("Вакансии (эксплуатация) [см⁻³]", format!("{:.3e}", report.vacancy_conc_operating_cm3)),
+                        ("Диффузионная длина [нм]", format!("{:.3}", report.diffusion_length_nm)),
+                        ("Плотность дислокаций [см⁻²]", format!("{:.3e}", report.dislocation_density_cm2)),
+                        ("Вероятность дефектов упаковки", format!("{:.3e}", report.stacking_fault_probability)),
+                        ("Критический размер дефекта [нм]", format!("{:.2}", report.critical_defect_size_nm)),
+                        ("Killer-дефекты [см⁻²]", format!("{:.3e}", report.killer_defect_density_cm2)),
+                        ("Yield Poisson", format!("{:.4}", report.yield_poisson)),
+                        ("Yield Murphy", format!("{:.4}", report.yield_murphy)),
+                        ("Yield Seeds", format!("{:.4}", report.yield_seeds)),
+                        ("Yield Negative Binomial", format!("{:.4}", report.yield_negative_binomial)),
+                        ("Yield Defect-Limited", format!("{:.4}", report.yield_defect_limited)),
+                    ] {
+                        ui.label(label);
+                        ui.monospace(value);
+                        ui.end_row();
+                    }
+                });
+            yield_bars_ui(ui, report);
+        } else {
+            ui.label("Нажмите «Рассчитать дефекты» для получения отчёта.");
+        }
+        if let Some(map) = &self.defect_map {
+            ui.separator();
+            ui.label(format!(
+                "Карта дефектов: {}×{} · точек {} · горячих зон {} · max {:.3} · mean {:.3} · backend: {}",
+                map.width, map.height, map.defect_count, map.hot_spots,
+                map.max_density, map.mean_density, map.backend
+            ));
+            defect_map_canvas_ui(ui, map);
+        }
+    }
+
     fn tab_bar_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             for (tab, label) in [
@@ -2504,11 +3059,350 @@ impl TspiceWorkbenchApp {
                 (Tab::Pdk, "PDK"),
                 (Tab::PdkLayers, "Слои PDK"),
                 (Tab::Presets, "Пресеты подложек"),
+                (Tab::Lattice, "Решётка / Parquet"),
+                (Tab::Defects, "Дефекты"),
             ] {
                 ui.selectable_value(&mut self.tab, tab, label);
             }
         });
     }
+}
+
+fn geometry_preview_ui(ui: &mut egui::Ui, geometry: &DeviceGeometry) {
+    egui::CollapsingHeader::new(format!("Геометрия: {}", geometry.title))
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.label(format!(
+                "Материал {} · структура {} · a = {:.4} Å{}",
+                geometry.lattice.material,
+                geometry.lattice.structure,
+                geometry.lattice.a_angstrom,
+                geometry
+                    .lattice
+                    .c_angstrom
+                    .map(|c| format!(" · c = {:.4} Å", c))
+                    .unwrap_or_default()
+            ));
+            ui.label(format!(
+                "Габариты: {:.1} × {:.1} × {:.1} нм · слоёв: {} · толщина: {:.1} нм",
+                geometry.bounding_box_nm[0],
+                geometry.bounding_box_nm[1],
+                geometry.bounding_box_nm[2],
+                geometry.layers.len(),
+                geometry.total_thickness_nm()
+            ));
+            egui::Grid::new(format!("geometry_layers_{}", geometry.kind))
+                .striped(true)
+                .show(ui, |ui| {
+                    ui.strong("слой");
+                    ui.strong("материал");
+                    ui.strong("роль");
+                    ui.strong("толщина, нм");
+                    ui.end_row();
+                    for layer in &geometry.layers {
+                        ui.label(&layer.name);
+                        ui.label(&layer.material);
+                        ui.label(&layer.role);
+                        ui.monospace(format!("{:.1}", layer.thickness_nm));
+                        ui.end_row();
+                    }
+                });
+            if !geometry.parameters.is_empty() {
+                let params: Vec<String> = geometry
+                    .parameters
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v:.2}"))
+                    .collect();
+                ui.small(format!("Параметры: {}", params.join(", ")));
+            }
+            for note in &geometry.notes {
+                ui.small(format!("• {note}"));
+            }
+        });
+}
+
+fn heat_color(t: f32) -> egui::Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let lerp = |a: f32, b: f32, k: f32| (a + (b - a) * k).round() as u8;
+    if t < 0.25 {
+        let k = t / 0.25;
+        egui::Color32::from_rgb(lerp(24.0, 0.0, k), lerp(40.0, 180.0, k), lerp(140.0, 255.0, k))
+    } else if t < 0.5 {
+        let k = (t - 0.25) / 0.25;
+        egui::Color32::from_rgb(lerp(0.0, 40.0, k), lerp(180.0, 230.0, k), lerp(255.0, 100.0, k))
+    } else if t < 0.75 {
+        let k = (t - 0.5) / 0.25;
+        egui::Color32::from_rgb(lerp(40.0, 255.0, k), lerp(230.0, 200.0, k), lerp(100.0, 20.0, k))
+    } else {
+        let k = (t - 0.75) / 0.25;
+        egui::Color32::from_rgb(lerp(255.0, 255.0, k), lerp(200.0, 40.0, k), lerp(20.0, 40.0, k))
+    }
+}
+
+fn lattice_canvas_ui(
+    ui: &mut egui::Ui,
+    snap: &LatticeSnapshot,
+    column: &str,
+    rotation_deg: f32,
+) {
+    let Some(values) = snap.selected_column(column) else {
+        return;
+    };
+    if values.is_empty() || snap.coords_nm.is_empty() {
+        return;
+    }
+    let (mut min_v, mut max_v) = (f32::INFINITY, f32::NEG_INFINITY);
+    for &v in &values {
+        min_v = min_v.min(v);
+        max_v = max_v.max(v);
+    }
+    let span = (max_v - min_v).max(1e-9);
+    let (mut min_p, mut max_p) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+    for p in &snap.coords_nm {
+        for k in 0..3 {
+            min_p[k] = min_p[k].min(p[k]);
+            max_p[k] = max_p[k].max(p[k]);
+        }
+    }
+    let center = [
+        0.5 * (min_p[0] + max_p[0]),
+        0.5 * (min_p[1] + max_p[1]),
+        0.5 * (min_p[2] + max_p[2]),
+    ];
+    let (sin_a, cos_a) = rotation_deg.to_radians().sin_cos();
+    let project = |p: &[f32; 3]| -> [f32; 3] {
+        let dx = p[0] - center[0];
+        let dy = p[1] - center[1];
+        let dz = p[2] - center[2];
+        let rx = dx * cos_a - dy * sin_a;
+        let ry = dx * sin_a + dy * cos_a;
+        [rx, dz * 1.15 - ry * 0.38, ry]
+    };
+    let (mut pmin, mut pmax) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
+    for p in &snap.coords_nm {
+        let q = project(p);
+        pmin[0] = pmin[0].min(q[0]);
+        pmin[1] = pmin[1].min(q[1]);
+        pmax[0] = pmax[0].max(q[0]);
+        pmax[1] = pmax[1].max(q[1]);
+    }
+    let range_x = (pmax[0] - pmin[0]).max(1e-6);
+    let range_y = (pmax[1] - pmin[1]).max(1e-6);
+    let desired = egui::vec2(ui.available_width().max(360.0), 430.0);
+    let (response, painter) = ui.allocate_painter(desired, egui::Sense::hover());
+    let rect = response.rect;
+    painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(8, 12, 22));
+    let pad = 18.0;
+    let legend_h = 34.0;
+    let plot_h = (rect.height() - legend_h).max(40.0);
+    let scale = ((rect.width() - 2.0 * pad) / range_x)
+        .min((plot_h - 2.0 * pad) / range_y)
+        .max(1e-4);
+    let origin = egui::pos2(
+        rect.center().x - 0.5 * (pmin[0] + pmax[0]) * scale,
+        rect.top() + pad + 0.5 * (plot_h - pad) - 0.5 * (pmin[1] + pmax[1]) * scale,
+    );
+    let stride = (snap.len() / 7000).max(1);
+    for i in (0..snap.len()).step_by(stride) {
+        let q = project(&snap.coords_nm[i]);
+        let pos = egui::pos2(origin.x + q[0] * scale, origin.y + q[1] * scale);
+        let t = (values[i] - min_v) / span;
+        let site_type = snap.site_type.get(i).copied().unwrap_or(0);
+        let radius = if site_type != 0 { 2.7 } else { 1.5 };
+        painter.circle_filled(pos, radius, heat_color(t));
+    }
+    // Дефекты поверх решётки: вакансии — кольцо, междоузельные — крест.
+    for i in (0..snap.len()).step_by(stride) {
+        let site_type = snap.site_type.get(i).copied().unwrap_or(0);
+        if site_type == 0 {
+            continue;
+        }
+        let q = project(&snap.coords_nm[i]);
+        let pos = egui::pos2(origin.x + q[0] * scale, origin.y + q[1] * scale);
+        if site_type == 1 {
+            painter.circle_stroke(pos, 4.0, egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(255, 80, 200)));
+        } else {
+            let s = 4.0;
+            let color = if site_type == 2 {
+                egui::Color32::from_rgb(255, 255, 255)
+            } else {
+                egui::Color32::from_rgb(120, 255, 120)
+            };
+            painter.line_segment([pos - egui::vec2(s, s), pos + egui::vec2(s, s)], egui::Stroke::new(1.5_f32, color));
+            painter.line_segment([pos - egui::vec2(s, -s), pos + egui::vec2(s, -s)], egui::Stroke::new(1.5_f32, color));
+        }
+    }
+    // Легенда-градиент.
+    let bar_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + pad, rect.bottom() - 24.0),
+        egui::vec2((rect.width() - 2.0 * pad - 130.0).max(60.0), 10.0),
+    );
+    let steps = 48;
+    for s in 0..steps {
+        let t = s as f32 / (steps - 1) as f32;
+        let x0 = bar_rect.left() + bar_rect.width() * t;
+        let x1 = bar_rect.left() + bar_rect.width() * (s + 1) as f32 / steps as f32;
+        painter.rect_filled(
+            egui::Rect::from_min_max(egui::pos2(x0, bar_rect.top()), egui::pos2(x1 + 1.0, bar_rect.bottom())),
+            0.0,
+            heat_color(t),
+        );
+    }
+    painter.text(
+        egui::pos2(rect.left() + pad, rect.bottom() - 28.0),
+        egui::Align2::LEFT_BOTTOM,
+        format!("{column}: {min_v:.3e}"),
+        egui::FontId::monospace(11.0),
+        egui::Color32::LIGHT_GRAY,
+    );
+    painter.text(
+        egui::pos2(bar_rect.right() + 8.0, rect.bottom() - 17.0),
+        egui::Align2::LEFT_CENTER,
+        format!("{max_v:.3e}"),
+        egui::FontId::monospace(11.0),
+        egui::Color32::LIGHT_GRAY,
+    );
+    painter.text(
+        egui::pos2(rect.right() - 8.0, rect.top() + 6.0),
+        egui::Align2::RIGHT_TOP,
+        format!(
+            "{} узлов · {} дефектов{} · поворот {:.0}°",
+            snap.metrics.total_sites,
+            snap.metrics.defect_count,
+            if stride > 1 { format!(" · шаг {stride}") } else { String::new() },
+            rotation_deg
+        ),
+        egui::FontId::proportional(11.0),
+        egui::Color32::GRAY,
+    );
+}
+
+fn lattice_histogram_ui(ui: &mut egui::Ui, snap: &LatticeSnapshot, column: &str) {
+    let Some(values) = snap.selected_column(column) else {
+        return;
+    };
+    if values.is_empty() {
+        return;
+    }
+    let (mut min_v, mut max_v) = (f32::INFINITY, f32::NEG_INFINITY);
+    for &v in &values {
+        min_v = min_v.min(v);
+        max_v = max_v.max(v);
+    }
+    let span = (max_v - min_v).max(1e-9);
+    let bins = 32usize;
+    let mut counts = vec![0usize; bins];
+    for &v in &values {
+        let idx = (((v - min_v) / span) * (bins as f32 - 1.0)).round() as usize;
+        counts[idx.min(bins - 1)] += 1;
+    }
+    let max_count = counts.iter().copied().max().unwrap_or(1).max(1) as f32;
+    let desired = egui::vec2(ui.available_width().max(360.0), 130.0);
+    let (response, painter) = ui.allocate_painter(desired, egui::Sense::hover());
+    let rect = response.rect;
+    painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(12, 16, 26));
+    let pad = 10.0;
+    let bar_w = (rect.width() - 2.0 * pad) / bins as f32;
+    for (i, &count) in counts.iter().enumerate() {
+        let h = (count as f32 / max_count) * (rect.height() - 2.0 * pad);
+        let x0 = rect.left() + pad + i as f32 * bar_w;
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(x0 + 1.0, rect.bottom() - pad - h),
+            egui::pos2(x0 + bar_w - 1.0, rect.bottom() - pad),
+        );
+        painter.rect_filled(bar, 0.0, heat_color(i as f32 / (bins - 1) as f32));
+    }
+    painter.text(
+        egui::pos2(rect.left() + pad, rect.top() + 4.0),
+        egui::Align2::LEFT_TOP,
+        format!("Гистограмма «{column}»: {min_v:.3e} … {max_v:.3e}"),
+        egui::FontId::monospace(11.0),
+        egui::Color32::LIGHT_GRAY,
+    );
+}
+
+fn yield_bars_ui(ui: &mut egui::Ui, report: &DefectReport) {
+    let items = [
+        ("Poisson", report.yield_poisson),
+        ("Murphy", report.yield_murphy),
+        ("Seeds", report.yield_seeds),
+        ("Neg. binomial", report.yield_negative_binomial),
+        ("Defect-limited", report.yield_defect_limited),
+    ];
+    let row_h = 24.0;
+    let desired = egui::vec2(ui.available_width().max(320.0), row_h * items.len() as f32 + 10.0);
+    let (response, painter) = ui.allocate_painter(desired, egui::Sense::hover());
+    let rect = response.rect;
+    painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(12, 16, 26));
+    for (i, (name, value)) in items.iter().enumerate() {
+        let y = rect.top() + 6.0 + i as f32 * row_h;
+        painter.text(
+            egui::pos2(rect.left() + 8.0, y + 8.0),
+            egui::Align2::LEFT_CENTER,
+            *name,
+            egui::FontId::proportional(12.0),
+            egui::Color32::GRAY,
+        );
+        let bar_left = rect.left() + 120.0;
+        let bar_w = (rect.right() - bar_left - 64.0).max(60.0);
+        painter.rect_filled(
+            egui::Rect::from_min_size(egui::pos2(bar_left, y), egui::vec2(bar_w, 16.0)),
+            2.0,
+            egui::Color32::from_rgb(30, 36, 52),
+        );
+        let frac = value.clamp(0.0, 1.0) as f32;
+        let color = if frac > 0.7 {
+            egui::Color32::from_rgb(80, 220, 120)
+        } else if frac > 0.4 {
+            egui::Color32::from_rgb(250, 210, 70)
+        } else {
+            egui::Color32::from_rgb(240, 90, 90)
+        };
+        painter.rect_filled(
+            egui::Rect::from_min_size(egui::pos2(bar_left, y), egui::vec2(bar_w * frac, 16.0)),
+            2.0,
+            color,
+        );
+        painter.text(
+            egui::pos2(bar_left + bar_w + 8.0, y + 8.0),
+            egui::Align2::LEFT_CENTER,
+            format!("{:.3}", value),
+            egui::FontId::monospace(12.0),
+            egui::Color32::LIGHT_GRAY,
+        );
+    }
+}
+
+fn defect_map_canvas_ui(ui: &mut egui::Ui, map: &DefectMap) {
+    if map.width == 0 || map.height == 0 || map.density.len() != map.width * map.height {
+        return;
+    }
+    let side = ui.available_width().min(520.0).max(240.0);
+    let desired = egui::vec2(side, side);
+    let (response, painter) = ui.allocate_painter(desired, egui::Sense::hover());
+    let rect = response.rect;
+    painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(8, 12, 22));
+    let cell_w = rect.width() / map.width as f32;
+    let cell_h = rect.height() / map.height as f32;
+    let max_d = map.max_density.max(1e-9);
+    for gy in 0..map.height {
+        for gx in 0..map.width {
+            let d = map.density[gy * map.width + gx];
+            let x0 = rect.left() + gx as f32 * cell_w;
+            let y0 = rect.bottom() - (gy as f32 + 1.0) * cell_h;
+            let cell = egui::Rect::from_min_size(egui::pos2(x0, y0), egui::vec2(cell_w + 0.5, cell_h + 0.5));
+            painter.rect_filled(cell, 0.0, heat_color(d / max_d));
+        }
+    }
+    for point in &map.points {
+        let pos = egui::pos2(
+            rect.left() + point[0].clamp(0.0, 1.0) * rect.width(),
+            rect.bottom() - point[1].clamp(0.0, 1.0) * rect.height(),
+        );
+        let radius = 1.2 + point[2].clamp(0.0, 2.5) * 0.8;
+        painter.circle_filled(pos, radius, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 190));
+    }
+    painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.0_f32, egui::Color32::DARK_GRAY));
 }
 
 fn num_field(ui: &mut egui::Ui, label: &str, value: &mut f64) {
@@ -2569,6 +3463,97 @@ impl eframe::App for TspiceWorkbenchApp {
             Tab::Pdk => self.pdk_tab_ui(ui),
             Tab::PdkLayers => self.pdk_layers_tab_ui(ui),
             Tab::Presets => self.presets_tab_ui(ui),
+            Tab::Lattice => self.lattice_tab_ui(ui),
+            Tab::Defects => self.defects_tab_ui(ui),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_workbench_has_gpu_and_defect_defaults() {
+        let app = TspiceWorkbenchApp::default();
+        assert!(app.gpu_enabled);
+        assert_eq!(app.lattice_kind, DeviceKind::Finfet);
+        assert_eq!(app.lattice_column, "strain_y");
+        assert_eq!(app.defect_kind, DeviceKind::PlanarMosfet);
+        assert_eq!(app.defect_params.material, "Si");
+        assert!(app.defect_grid_n >= 8);
+    }
+
+    #[test]
+    fn heat_color_is_opaque_and_clamped() {
+        for t in [-1.0, 0.0, 0.25, 0.5, 0.75, 1.0, 2.0] {
+            let c = heat_color(t);
+            assert_eq!(c.a(), 255);
+        }
+        let cold = heat_color(0.0);
+        let hot = heat_color(1.0);
+        assert_ne!(cold, hot);
+    }
+
+    #[test]
+    fn workbench_lattice_parquet_and_defect_actions_roundtrip() {
+        let mut app = TspiceWorkbenchApp::default();
+        app.lattice_kind = DeviceKind::Hemt;
+        app.lattice_params.repeats = [3, 2, 2];
+        app.lattice_params.defect_density = 0.08;
+        let path = std::env::temp_dir().join(format!(
+            "tspice_ui_lattice_{}.parquet",
+            std::process::id()
+        ));
+        app.parquet_path = path.to_string_lossy().into_owned();
+
+        app.generate_lattice_action();
+        assert!(app.error.is_none());
+        assert!(app.lattice_snapshot.is_some());
+        let original = app.lattice_snapshot.clone().unwrap();
+
+        app.save_lattice_parquet_action();
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert!(app.parquet_info.is_some());
+        let info = app.parquet_info.clone().unwrap();
+        assert_eq!(info.num_rows as usize, original.len());
+
+        app.lattice_snapshot = None;
+        app.load_lattice_parquet_action();
+        assert!(app.error.is_none(), "{:?}", app.error);
+        let restored = app.lattice_snapshot.clone().unwrap();
+        assert_eq!(restored.coords_nm, original.coords_nm);
+        assert_eq!(restored.site_type, original.site_type);
+        assert_eq!(app.lattice_kind, DeviceKind::Hemt);
+
+        app.defect_map_from_lattice_action();
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert!(app.defect_map.is_some());
+
+        app.calculate_defects_action();
+        assert!(app.error.is_none(), "{:?}", app.error);
+        let report = app.defect_report.clone().unwrap();
+        assert!((0.0..=1.0).contains(&report.yield_poisson));
+
+        app.compute_defect_map_action();
+        assert!(app.error.is_none());
+        assert!(app.defect_map.as_ref().unwrap().width == app.defect_grid_n);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn actions_without_prerequisites_report_errors() {
+        let mut app = TspiceWorkbenchApp::default();
+        app.lattice_snapshot = None;
+        app.parquet_path = "no_such_dir/missing.parquet".into();
+        app.save_lattice_parquet_action();
+        assert!(app.error.is_some());
+        app.error = None;
+        app.load_lattice_parquet_action();
+        assert!(app.error.is_some());
+        app.error = None;
+        app.defect_map_from_lattice_action();
+        assert!(app.error.is_some());
     }
 }

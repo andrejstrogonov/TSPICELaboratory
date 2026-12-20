@@ -1,0 +1,27 @@
+{
+  "kind": "memristor",
+  "title": "Биполярный мемристор MeR/Ox/MeR",
+  "lattice": {
+    "structure": "tetragonal",
+    "material": "HfO2",
+    "a_angstrom": 5.12,
+    "c_angstrom": 5.18,
+    "basis": [[0, 0, 0], [0.5, 0.5, 0.5]]
+  },
+  "bounding_box_nm": [1000.0, 1000.0, 60.0],
+  "parameters": {
+    "device_width_nm": 1000.0,
+    "device_length_nm": 1000.0,
+    "active_layer_nm": 10.0,
+    "electrode_thickness_nm": 25.0,
+    "set_voltage_v": 0.3,
+    "reset_voltage_v": -0.3
+  },
+  "layers": [
+    {"name": "bottom_electrode", "material": "TiN", "role": "electrode", "z_from_nm": 0.0, "z_to_nm": 25.0, "thickness_nm": 25.0, "doping_cm3": 0.0},
+    {"name": "active_hfo2", "material": "HfO2-x", "role": "switching", "z_from_nm": 25.0, "z_to_nm": 35.0, "thickness_nm": 10.0, "doping_cm3": 0.0},
+    {"name": "oxygen_reservoir", "material": "TiOx", "role": "reservoir", "z_from_nm": 35.0, "z_to_nm": 40.0, "thickness_nm": 5.0, "doping_cm3": 0.0},
+    {"name": "top_electrode", "material": "Pt", "role": "electrode", "z_from_nm": 40.0, "z_to_nm": 65.0, "thickness_nm": 25.0, "doping_cm3": 0.0}
+  ],
+  "notes": ["Проводящий путь — цепочка кислородных вакансий в HfO2-x.", "Расчёт дефектов связывает концентрацию вакансий с переключением LRS/HRS."]
+}

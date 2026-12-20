@@ -1,0 +1,27 @@
+{
+  "kind": "memtransistor",
+  "title": "Мемтранзистор на 2D-канале MoS2",
+  "lattice": {
+    "structure": "hexagonal",
+    "material": "MoS2",
+    "a_angstrom": 3.16,
+    "c_angstrom": 12.3,
+    "basis": [[0, 0, 0], [0.3333, 0.6667, 0.25], [0.6667, 0.3333, 0.75]]
+  },
+  "bounding_box_nm": [100.0, 200.0, 60.0],
+  "parameters": {
+    "channel_length_nm": 100.0,
+    "channel_width_nm": 200.0,
+    "monolayer_thickness_nm": 0.65,
+    "active_layer_nm": 10.0,
+    "gate_coupling": 2.0
+  },
+  "layers": [
+    {"name": "substrate", "material": "Si/SiO2", "role": "substrate", "z_from_nm": 0.0, "z_to_nm": 20.0, "thickness_nm": 20.0, "doping_cm3": 0.0},
+    {"name": "bottom_gate", "material": "TiN", "role": "gate", "z_from_nm": 20.0, "z_to_nm": 45.0, "thickness_nm": 25.0, "doping_cm3": 0.0},
+    {"name": "memory_dielectric", "material": "HfO2", "role": "switching", "z_from_nm": 45.0, "z_to_nm": 55.0, "thickness_nm": 10.0, "doping_cm3": 0.0},
+    {"name": "mos2_channel", "material": "MoS2 (monolayer)", "role": "channel", "z_from_nm": 55.0, "z_to_nm": 55.65, "thickness_nm": 0.65, "doping_cm3": 1e18},
+    {"name": "contact", "material": "Ti/Au", "role": "source_drain", "z_from_nm": 55.65, "z_to_nm": 75.0, "thickness_nm": 19.35, "doping_cm3": 0.0}
+  ],
+  "notes": ["Затвор управляет как каналом, так и concentration вакансий в HfO2.", "Толщина канала — один слой MoS2."]
+}

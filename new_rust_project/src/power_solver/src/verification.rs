@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Максимально допустимое время полного цикла верификации (NFR-PERF-04: <= 5 мин).
 pub const DEFAULT_VERIFICATION_BUDGET_S: f64 = 300.0;
@@ -468,8 +468,11 @@ pub fn validate_hysteresis_portrait(
         };
     }
 
-    // Площадь замкнутого контура по формуле Гаусса (шнурования)
-    let mut signed_area2 = 0.0_f64;
+    // Площадь петли: фигура «восьмёрка» состоит из двух лепестков с противоположной
+    // ориентацией, поэтому знаковая формула Гаусса даёт ноль. Точка пинча (0,0) лежит
+    // на кривой, поэтому веерная триангуляция из начала координат даёт площадь каждого
+    // лепестка; модули вкладов суммируем.
+    let mut unsigned_area2 = 0.0_f64;
     let mut v_max = 0.0_f64;
     let mut i_max = 0.0_f64;
 
@@ -480,12 +483,12 @@ pub fn validate_hysteresis_portrait(
         let v1 = curve.voltage_v[next];
         let i1 = curve.current_a[next];
 
-        signed_area2 += v0 * i1 - v1 * i0;
+        unsigned_area2 += (v0 * i1 - v1 * i0).abs();
         v_max = v_max.max(v0.abs());
         i_max = i_max.max(i0.abs());
     }
 
-    let loop_area = 0.5 * signed_area2.abs();
+    let loop_area = 0.5 * unsigned_area2;
     let bounding_box_area = (2.0 * v_max) * (2.0 * i_max);
 
     // Относительный коэффициент раскрытия петли: если < 1e-4, петля выродилась в прямую линию

@@ -194,8 +194,16 @@ pub fn solve_quantum_charge_distribution(
         ..Default::default()
     };
 
+    let accelerator = if use_gpu {
+        crate::gpu::WgpuQuantumAccelerator::new()
+    } else {
+        None
+    };
+    let accelerator_ref: Option<&dyn crate::quantum_poisson::QuantumGpuAccelerator> = accelerator
+        .as_ref()
+        .map(|a| a as &dyn crate::quantum_poisson::QuantumGpuAccelerator);
     let solution =
-        crate::quantum_poisson::solve_quantum_charge_distribution(&params, &cfg, None)
+        crate::quantum_poisson::solve_quantum_charge_distribution(&params, &cfg, accelerator_ref)
             .map_err(|e| DomainError::Unsupported(e.to_string()))?;
 
     let (sx, sy, sz) = solution.shape;
@@ -206,7 +214,10 @@ pub fn solve_quantum_charge_distribution(
     metrics.insert("CONVERGED".into(), if solution.converged { 1.0 } else { 0.0 });
 
     let backend = match solution.backend {
-        crate::quantum_poisson::ComputeBackend::CudaFp64 => "CUDA FP64 (Rust stencil-CG)".into(),
+        crate::quantum_poisson::ComputeBackend::CudaFp64 => match &accelerator {
+            Some(acc) => format!("GPU wgpu FP64 ({} · stencil-CG)", acc.adapter_name()),
+            None => "GPU FP64 (stencil-CG)".into(),
+        },
         crate::quantum_poisson::ComputeBackend::CpuFallback => "CPU (Rust Newton-CG)".into(),
     };
 
@@ -314,7 +325,7 @@ pub fn solve_steady_thermal(
         v_gate: 0.0,
         i_drain: drain_current_a,
     };
-    let hw = crate::fem::HardwareCapabilities::default();
+    let hw = crate::fem::HardwareCapabilities::detect();
     let result = crate::fem::solve_steady_thermal(&params, &op, grid_shape, &hw)
         .map_err(|e| DomainError::Unsupported(e.to_string()))?;
 
@@ -325,7 +336,7 @@ pub fn solve_steady_thermal(
     metrics.insert("RTH_K_W".into(), result.r_th_k_w);
 
     let backend = match result.temperature.backend {
-        crate::fem::ComputeBackend::CudaFp64 => "CUDA FP64".into(),
+        crate::fem::ComputeBackend::CudaFp64 => gpu_backend_label("FEM thermal"),
         crate::fem::ComputeBackend::CpuScipy => "CPU (sprs/CG)".into(),
     };
     Ok((
@@ -355,12 +366,12 @@ pub fn solve_quasistatic_electric_field(
         v_gate: gate_voltage,
         i_drain: drain_current_a,
     };
-    let hw = crate::fem::HardwareCapabilities::default();
+    let hw = crate::fem::HardwareCapabilities::detect();
     let result = crate::fem::solve_quasistatic_electric_field(&params, &op, grid_shape, &hw)
         .map_err(|e| DomainError::Unsupported(e.to_string()))?;
 
     let backend: String = match result.potential.backend {
-        crate::fem::ComputeBackend::CudaFp64 => "CUDA FP64".into(),
+        crate::fem::ComputeBackend::CudaFp64 => gpu_backend_label("FEM electrostatics"),
         crate::fem::ComputeBackend::CpuScipy => "CPU (sprs/CG)".into(),
     };
     let mut metrics = HashMap::new();
@@ -450,6 +461,13 @@ pub fn generate_memory_verilog_a(
 }
 
 /// Конвертация кривой измерения из `io::Measurement` в sweep экстрактора.
+fn gpu_backend_label(kind: &str) -> String {
+    match crate::gpu::GpuRuntime::global() {
+        Some(gpu) => format!("GPU wgpu FP64 ({} · {})", gpu.info().name, kind),
+        None => format!("GPU FP64 ({kind})"),
+    }
+}
+
 pub fn measurement_to_idvg_sweeps(measurements: &[crate::io::Measurement]) -> Vec<crate::extraction::IvSweep> {
     measurements
         .iter()

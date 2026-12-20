@@ -1,0 +1,28 @@
+{
+  "kind": "finfet",
+  "title": "FinFET (трёхзатворный кремниевый фин)",
+  "lattice": {
+    "structure": "diamond_cubic",
+    "material": "Si",
+    "a_angstrom": 5.431,
+    "basis": [[0, 0, 0], [0.25, 0.25, 0.25], [0.5, 0.5, 0], [0.75, 0.75, 0.25]]
+  },
+  "bounding_box_nm": [30.0, 80.0, 830.0],
+  "parameters": {
+    "channel_length_nm": 30.0,
+    "fin_width_nm": 8.0,
+    "fin_height_nm": 40.0,
+    "fin_count": 1.0,
+    "tox_nm": 1.2,
+    "gate_length_nm": 30.0
+  },
+  "layers": [
+    {"name": "substrate", "material": "Si (p)", "role": "substrate", "z_from_nm": 0.0, "z_to_nm": 700.0, "thickness_nm": 700.0, "doping_cm3": 1e15},
+    {"name": "fin_body", "material": "Si", "role": "channel", "z_from_nm": 0.0, "z_to_nm": 40.0, "thickness_nm": 40.0, "doping_cm3": 1e17},
+    {"name": "source_drain_epi", "material": "Si:P", "role": "source_drain", "z_from_nm": 0.0, "z_to_nm": 55.0, "thickness_nm": 55.0, "doping_cm3": 2e20},
+    {"name": "interface_layer", "material": "SiO2", "role": "gate_dielectric", "z_from_nm": 40.0, "z_to_nm": 41.0, "thickness_nm": 1.0, "doping_cm3": 0.0},
+    {"name": "high_k", "material": "HfO2", "role": "gate_dielectric", "z_from_nm": 41.0, "z_to_nm": 43.0, "thickness_nm": 2.0, "doping_cm3": 0.0},
+    {"name": "metal_gate", "material": "TiN/W", "role": "gate", "z_from_nm": 43.0, "z_to_nm": 130.0, "thickness_nm": 87.0, "doping_cm3": 0.0}
+  ],
+  "notes": ["Затвор охватывает фин с трёх сторон.", "Эффективная ширина канала = 2*Hfin + Wfin на один фин."]
+}

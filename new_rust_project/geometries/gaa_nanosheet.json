@@ -1,0 +1,28 @@
+{
+  "kind": "gaa_nanosheet",
+  "title": "GAA stacked nanosheet FET",
+  "lattice": {
+    "structure": "diamond_cubic",
+    "material": "Si",
+    "a_angstrom": 5.431,
+    "basis": [[0, 0, 0], [0.25, 0.25, 0.25], [0.5, 0.5, 0], [0.75, 0.75, 0.25]]
+  },
+  "bounding_box_nm": [20.0, 100.0, 1300.0],
+  "parameters": {
+    "channel_length_nm": 16.0,
+    "sheet_width_nm": 40.0,
+    "sheet_thickness_nm": 8.0,
+    "sheet_count": 3.0,
+    "sheet_pitch_nm": 20.0,
+    "tox_nm": 1.0
+  },
+  "layers": [
+    {"name": "substrate", "material": "Si (p)", "role": "substrate", "z_from_nm": 0.0, "z_to_nm": 1200.0, "thickness_nm": 1200.0, "doping_cm3": 1e15},
+    {"name": "sheet_1", "material": "Si", "role": "channel", "z_from_nm": 0.0, "z_to_nm": 8.0, "thickness_nm": 8.0, "doping_cm3": 1e16},
+    {"name": "sheet_2", "material": "Si", "role": "channel", "z_from_nm": 20.0, "z_to_nm": 28.0, "thickness_nm": 8.0, "doping_cm3": 1e16},
+    {"name": "sheet_3", "material": "Si", "role": "channel", "z_from_nm": 40.0, "z_to_nm": 48.0, "thickness_nm": 8.0, "doping_cm3": 1e16},
+    {"name": "inner_spacer", "material": "Si3N4", "role": "spacer", "z_from_nm": 8.0, "z_to_nm": 20.0, "thickness_nm": 12.0, "doping_cm3": 0.0},
+    {"name": "gate_stack", "material": "HfO2/TiN/W", "role": "gate", "z_from_nm": 48.0, "z_to_nm": 120.0, "thickness_nm": 72.0, "doping_cm3": 0.0}
+  ],
+  "notes": ["Затвор полностью охватывает каждый нанолист (GAA).", "Эффективная ширина = N*(2*W+2*T)."]
+}

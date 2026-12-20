@@ -1,0 +1,27 @@
+{
+  "kind": "planar_mosfet",
+  "title": "Планарный bulk MOSFET",
+  "lattice": {
+    "structure": "diamond_cubic",
+    "material": "Si",
+    "a_angstrom": 5.431,
+    "basis": [[0, 0, 0], [0.25, 0.25, 0.25], [0.5, 0.5, 0], [0.75, 0.75, 0.25]]
+  },
+  "bounding_box_nm": [100.0, 1000.0, 100000.0],
+  "parameters": {
+    "channel_length_nm": 100.0,
+    "channel_width_nm": 1000.0,
+    "tox_nm": 2.0,
+    "junction_depth_nm": 40.0,
+    "substrate_thickness_nm": 100000.0
+  },
+  "layers": [
+    {"name": "substrate", "material": "Si (p)", "role": "substrate", "z_from_nm": 0.0, "z_to_nm": 100000.0, "thickness_nm": 100000.0, "doping_cm3": 1e15},
+    {"name": "channel", "material": "Si", "role": "channel", "z_from_nm": 0.0, "z_to_nm": 20.0, "thickness_nm": 20.0, "doping_cm3": 1e17},
+    {"name": "source_drain", "material": "Si (n+)", "role": "source_drain", "z_from_nm": 0.0, "z_to_nm": 40.0, "thickness_nm": 40.0, "doping_cm3": 1e20},
+    {"name": "gate_oxide", "material": "SiO2", "role": "gate_dielectric", "z_from_nm": -2.0, "z_to_nm": 0.0, "thickness_nm": 2.0, "doping_cm3": 0.0},
+    {"name": "gate", "material": "n+ poly-Si", "role": "gate", "z_from_nm": -102.0, "z_to_nm": -2.0, "thickness_nm": 100.0, "doping_cm3": 1e20},
+    {"name": "spacer", "material": "Si3N4", "role": "spacer", "z_from_nm": -102.0, "z_to_nm": 0.0, "thickness_nm": 102.0, "doping_cm3": 0.0}
+  ],
+  "notes": ["Классический планарный bulk-транзистор для узлов >= 65 нм.", "Канал формируется инверсией в Si (100)."]
+}

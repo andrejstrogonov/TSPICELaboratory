@@ -1,0 +1,29 @@
+{
+  "kind": "hemt",
+  "title": "AlGaN/GaN HEMT на подложке SiC",
+  "lattice": {
+    "structure": "wurtzite",
+    "material": "GaN",
+    "a_angstrom": 3.189,
+    "c_angstrom": 5.185,
+    "basis": [[0, 0, 0], [0.3333, 0.6667, 0.5]]
+  },
+  "bounding_box_nm": [100.0, 1000.0, 350100.0],
+  "parameters": {
+    "gate_length_nm": 100.0,
+    "gate_width_nm": 1000.0,
+    "barrier_thickness_nm": 25.0,
+    "spacer_thickness_nm": 1.0,
+    "channel_thickness_nm": 30.0
+  },
+  "layers": [
+    {"name": "sic_substrate", "material": "4H-SiC", "role": "substrate", "z_from_nm": 0.0, "z_to_nm": 350000.0, "thickness_nm": 350000.0, "doping_cm3": 1e16},
+    {"name": "nucleation", "material": "AlN", "role": "buffer", "z_from_nm": 350000.0, "z_to_nm": 351000.0, "thickness_nm": 1000.0, "doping_cm3": 0.0},
+    {"name": "gan_buffer", "material": "GaN (i)", "role": "buffer", "z_from_nm": 351000.0, "z_to_nm": 352000.0, "thickness_nm": 1000.0, "doping_cm3": 1e15},
+    {"name": "gan_channel", "material": "GaN (i)", "role": "channel", "z_from_nm": 352000.0, "z_to_nm": 352030.0, "thickness_nm": 30.0, "doping_cm3": 1e15},
+    {"name": "algan_barrier", "material": "Al0.25Ga0.75N", "role": "barrier", "z_from_nm": 352030.0, "z_to_nm": 352055.0, "thickness_nm": 25.0, "doping_cm3": 0.0},
+    {"name": "passivation", "material": "Si3N4", "role": "passivation", "z_from_nm": 352055.0, "z_to_nm": 352085.0, "thickness_nm": 30.0, "doping_cm3": 0.0},
+    {"name": "gate", "material": "Ni/Au", "role": "gate", "z_from_nm": 352055.0, "z_to_nm": 352135.0, "thickness_nm": 80.0, "doping_cm3": 0.0}
+  ],
+  "notes": ["Двумерный электронный газ (2DEG) на гетероинтерфейсе AlGaN/GaN.", "Спонтанная и пьезоэлектрическая поляризация создают заряд без легирования барьера."]
+}

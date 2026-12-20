@@ -1,0 +1,28 @@
+{
+  "kind": "fd_soi",
+  "title": "FD-SOI MOSFET с buried oxide",
+  "lattice": {
+    "structure": "diamond_cubic",
+    "material": "Si",
+    "a_angstrom": 5.431,
+    "basis": [[0, 0, 0], [0.25, 0.25, 0.25], [0.5, 0.5, 0], [0.75, 0.75, 0.25]]
+  },
+  "bounding_box_nm": [50.0, 1000.0, 2525.0],
+  "parameters": {
+    "channel_length_nm": 50.0,
+    "channel_width_nm": 1000.0,
+    "body_thickness_nm": 10.0,
+    "buried_oxide_nm": 25.0,
+    "tox_nm": 1.2,
+    "substrate_thickness_nm": 2500.0
+  },
+  "layers": [
+    {"name": "handle_substrate", "material": "Si (p)", "role": "substrate", "z_from_nm": 25.0, "z_to_nm": 2525.0, "thickness_nm": 2500.0, "doping_cm3": 1e15},
+    {"name": "buried_oxide", "material": "SiO2", "role": "box", "z_from_nm": 0.0, "z_to_nm": 25.0, "thickness_nm": 25.0, "doping_cm3": 0.0},
+    {"name": "channel", "material": "Si (undoped)", "role": "channel", "z_from_nm": -10.0, "z_to_nm": 0.0, "thickness_nm": 10.0, "doping_cm3": 1e15},
+    {"name": "source_drain", "material": "Si (n+)", "role": "source_drain", "z_from_nm": -10.0, "z_to_nm": 0.0, "thickness_nm": 10.0, "doping_cm3": 1e20},
+    {"name": "gate_oxide", "material": "SiO2", "role": "gate_dielectric", "z_from_nm": -11.2, "z_to_nm": -10.0, "thickness_nm": 1.2, "doping_cm3": 0.0},
+    {"name": "gate", "material": "TiN", "role": "gate", "z_from_nm": -61.2, "z_to_nm": -11.2, "thickness_nm": 50.0, "doping_cm3": 0.0}
+  ],
+  "notes": ["Ультратонкое тело полностью обеднено затвором.", "BOX подавляет паразитные токи утечки."]
+}

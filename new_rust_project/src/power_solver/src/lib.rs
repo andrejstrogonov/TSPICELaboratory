@@ -15,6 +15,11 @@
 pub mod domain;
 pub mod engine;
 pub mod io;
+pub mod gpu;
+pub mod geometry;
+pub mod parquet;
+pub mod lattice;
+pub mod defects;
 
 pub mod fem;
 pub mod quantum_poisson;
@@ -37,3 +42,7 @@ pub use engine::{
     solve_quasistatic_electric_field, solve_steady_thermal,
 };
 pub use io::{load_cad_device_model, load_measurement, load_stl, Measurement, StlMesh};
+pub use geometry::{all_geometries, geometry_for_kind, DeviceGeometry, GeometryLayer, LatticeSpec};
+pub use lattice::{generate_lattice, generate_lattice_for_kind, LatticeParams, LatticeSnapshot};
+pub use defects::{calculate_defects, compute_defect_map, DefectMap, DefectParams, DefectReport};
+pub use parquet::{parquet_file_info, read_parquet, write_parquet, ParquetFileInfo, ParquetTable};

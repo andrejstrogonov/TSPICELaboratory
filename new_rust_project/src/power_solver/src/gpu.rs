@@ -1,0 +1,1052 @@
+//! GPU-ускоритель на wgpu (DirectX 12 / Vulkan) для вычислений TSPICE.
+//!
+//! Задача модуля — максимально задействовать дискретную видеокарту (в первую
+//! очередь NVIDIA RTX 40-й серии): кристаллическая решётка, карта дефектов,
+//! классификация кристаллов на пластине, разреженные matvec FEM и шаблон
+//! Quantum-Poisson. Для численных ядер требуется расширение `shader-f64`;
+//! если адаптер его не предоставляет, соответствующий расчёт честно уходит на
+//! CPU, а f32-ядра (решётка/дефекты/визуализация) работают на любом GPU.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll, Wake, Waker};
+
+use serde_json::{json, Value};
+
+const WG_LATTICE: &str = r#"
+struct Coords { p: vec4<f32> };
+struct Defect { p: vec4<f32> };
+
+@group(0) @binding(0) var<storage, read> coords: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> defects: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> params_f: array<f32>;
+@group(0) @binding(3) var<storage, read> params_u: array<u32>;
+@group(0) @binding(4) var<storage, read_write> out: array<vec4<f32>>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    let n = arrayLength(&out);
+    if (i >= n) { return; }
+    let p = coords[i].xyz;
+    let amplitude = params_f[0];
+    let frequency = params_f[1];
+    let sigma = max(params_f[2], 1e-4);
+    let temperature = params_f[3];
+    let defect_count = params_u[0];
+
+    let base = sin(p.x * frequency + temperature * 0.013) * cos(p.y * frequency)
+        * sin(p.z * frequency + 0.35);
+    var strain = base * amplitude;
+    var dmin = 1000000.0;
+    let inv_two_sigma2 = 0.5 / (sigma * sigma);
+    for (var d: u32 = 0u; d < defect_count; d = d + 1u) {
+        let c = defects[d];
+        let delta = p - c.xyz;
+        let r2 = dot(delta, delta);
+        let r = sqrt(r2);
+        dmin = min(dmin, r);
+        let strength = c.w;
+        strain += strength * exp(-r2 * inv_two_sigma2) * (1.0 + 0.15 * base);
+    }
+    let energy = 0.5 * strain * strain + 0.08 * abs(base) + temperature * 0.00012;
+    out[i] = vec4<f32>(base * amplitude, strain, energy, dmin);
+}
+"#;
+
+const WG_DENSITY: &str = r#"
+@group(0) @binding(0) var<storage, read> defects: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> params_f: array<f32>;
+@group(0) @binding(2) var<storage, read> params_u: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let total = arrayLength(&out);
+    if (idx >= total) { return; }
+    let width = params_u[0];
+    let height = params_u[1];
+    let defect_count = params_u[2];
+    let gx = idx % width;
+    let gy = idx / width;
+    if (gy >= height) { return; }
+    let sigma = max(params_f[0], 1e-4);
+    let x = (f32(gx) + 0.5) / f32(width);
+    let y = (f32(gy) + 0.5) / f32(height);
+    let inv2 = 0.5 / (sigma * sigma);
+    var sum = 0.0;
+    for (var d: u32 = 0u; d < defect_count; d = d + 1u) {
+        let c = defects[d];
+        let dx = x - c.x;
+        let dy = y - c.y;
+        sum += c.w * exp(-(dx * dx + dy * dy) * inv2);
+    }
+    out[idx] = sum;
+}
+"#;
+
+const WG_CLASSIFY: &str = r#"
+@group(0) @binding(0) var<storage, read> defects: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> params_f: array<f32>;
+@group(0) @binding(2) var<storage, read> params_u: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out: array<atomic<u32>>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= arrayLength(&defects)) { return; }
+    let d = defects[i];
+    let ncols = f32(params_u[0]);
+    let nrows = f32(params_u[1]);
+    let die_w = max(params_f[0], 1e-6);
+    let die_h = max(params_f[1], 1e-6);
+    let grid_w = params_f[2];
+    let grid_h = params_f[3];
+    let col_f = (d.x + grid_w * 0.5) / die_w;
+    let row_f = (d.y + grid_h * 0.5) / die_h;
+    if (col_f < 0.0 || row_f < 0.0) { return; }
+    let col = u32(col_f);
+    let row = u32(row_f);
+    if (f32(col) >= ncols || f32(row) >= nrows) { return; }
+    atomicAdd(&out[row * params_u[0] + col], 1u);
+}
+"#;
+
+const WG_CSR_MATVEC_F64: &str = r#"
+@group(0) @binding(0) var<storage, read> row_ptr: array<u32>;
+@group(0) @binding(1) var<storage, read> col_idx: array<u32>;
+@group(0) @binding(2) var<storage, read> values: array<f64>;
+@group(0) @binding(3) var<storage, read> x: array<f64>;
+@group(0) @binding(4) var<storage, read_write> y: array<f64>;
+@group(0) @binding(5) var<storage, read> params_u: array<u32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let r = gid.x;
+    if (r >= params_u[0]) { return; }
+    var sum: f64 = 0.0;
+    let start = row_ptr[r];
+    let end = row_ptr[r + 1u];
+    for (var k: u32 = start; k < end; k = k + 1u) {
+        sum += values[k] * x[col_idx[k]];
+    }
+    y[r] = sum;
+}
+"#;
+
+const WG_STENCIL_F64: &str = r#"
+@group(0) @binding(0) var<storage, read> params_u: array<u32>;
+@group(0) @binding(1) var<storage, read> params_f: array<f64>;
+@group(0) @binding(2) var<storage, read> eps_r: array<f64>;
+@group(0) @binding(3) var<storage, read> dirichlet_mask: array<u32>;
+@group(0) @binding(4) var<storage, read> dirichlet_values: array<f64>;
+@group(0) @binding(5) var<storage, read> robin_mask: array<u32>;
+@group(0) @binding(6) var<storage, read> x: array<f64>;
+@group(0) @binding(7) var<storage, read_write> out: array<f64>;
+
+fn idx(ix: u32, iy: u32, iz: u32, ny: u32, nz: u32) -> u32 {
+    return (ix * ny + iy) * nz + iz;
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let id = gid.x;
+    let nx = params_u[0];
+    let ny = params_u[1];
+    let nz = params_u[2];
+    let total = nx * ny * nz;
+    if (id >= total) { return; }
+    if (dirichlet_mask[id] != 0u) {
+        out[id] = x[id];
+        return;
+    }
+    let inv_dx2 = params_f[0];
+    let inv_dy2 = params_f[1];
+    let inv_dz2 = params_f[2];
+    let robin_alpha = params_f[3];
+    let dz = params_f[4];
+    let ix = id / (ny * nz);
+    let rem = id % (ny * nz);
+    let iy = rem / nz;
+    let iz = rem % nz;
+    let eps_c = eps_r[id];
+    let xc = x[id];
+    var diag: f64 = 0.0;
+    var off: f64 = 0.0;
+
+    if (ix > 0u) {
+        let id_m = idx(ix - 1u, iy, iz, ny, nz);
+        let eps_m = 0.5 * (eps_c + eps_r[id_m]);
+        diag += eps_m * inv_dx2;
+        if (dirichlet_mask[id_m] == 0u) { off -= eps_m * inv_dx2 * x[id_m]; }
+    }
+    if (ix + 1u < nx) {
+        let id_p = idx(ix + 1u, iy, iz, ny, nz);
+        let eps_p = 0.5 * (eps_c + eps_r[id_p]);
+        diag += eps_p * inv_dx2;
+        if (dirichlet_mask[id_p] == 0u) { off -= eps_p * inv_dx2 * x[id_p]; }
+    }
+    if (ny > 1u) {
+        if (iy > 0u) {
+            let id_m = idx(ix, iy - 1u, iz, ny, nz);
+            let eps_m = 0.5 * (eps_c + eps_r[id_m]);
+            diag += eps_m * inv_dy2;
+            if (dirichlet_mask[id_m] == 0u) { off -= eps_m * inv_dy2 * x[id_m]; }
+        }
+        if (iy + 1u < ny) {
+            let id_p = idx(ix, iy + 1u, iz, ny, nz);
+            let eps_p = 0.5 * (eps_c + eps_r[id_p]);
+            diag += eps_p * inv_dy2;
+            if (dirichlet_mask[id_p] == 0u) { off -= eps_p * inv_dy2 * x[id_p]; }
+        }
+    }
+    if (iz > 0u) {
+        let id_m = idx(ix, iy, iz - 1u, ny, nz);
+        let eps_m = 0.5 * (eps_c + eps_r[id_m]);
+        diag += eps_m * inv_dz2;
+        if (dirichlet_mask[id_m] == 0u) { off -= eps_m * inv_dz2 * x[id_m]; }
+    }
+    if (iz + 1u < nz) {
+        let id_p = idx(ix, iy, iz + 1u, ny, nz);
+        let eps_p = 0.5 * (eps_c + eps_r[id_p]);
+        diag += eps_p * inv_dz2;
+        if (dirichlet_mask[id_p] == 0u) { off -= eps_p * inv_dz2 * x[id_p]; }
+    }
+    if (robin_mask[id] != 0u) {
+        diag += eps_c * robin_alpha / dz;
+    }
+    out[id] = diag * xc + off;
+}
+"#;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GpuAdapterInfo {
+    pub name: String,
+    pub backend: String,
+    pub device_type: String,
+    pub vendor: u32,
+    pub device: u32,
+    pub vram_bytes: u64,
+    pub supports_f64: bool,
+    pub is_rtx40: bool,
+}
+
+impl GpuAdapterInfo {
+    pub fn summary(&self) -> String {
+        format!(
+            "{} · {} · {} · VRAM {:.1} ГБ{}",
+            self.name,
+            self.backend,
+            self.device_type,
+            self.vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            if self.supports_f64 { " · FP64" } else { " · FP32" }
+        )
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "name": self.name,
+            "backend": self.backend,
+            "device_type": self.device_type,
+            "vendor": self.vendor,
+            "device": self.device,
+            "vram_bytes": self.vram_bytes,
+            "supports_f64": self.supports_f64,
+            "is_rtx40": self.is_rtx40,
+        })
+    }
+}
+
+/// Параметры f32-ядра поля кристаллической решётки.
+#[derive(Debug, Clone, Copy)]
+pub struct LatticeFieldParams {
+    pub amplitude: f32,
+    pub frequency: f32,
+    pub defect_sigma: f32,
+    pub temperature_k: f32,
+}
+
+/// Размеры пластины для GPU-классификации дефектов по кристаллам.
+#[derive(Debug, Clone, Copy)]
+pub struct DieGridParams {
+    pub n_cols: u32,
+    pub n_rows: u32,
+    pub die_w: f32,
+    pub die_h: f32,
+    pub grid_w: f32,
+    pub grid_h: f32,
+}
+
+/// Параметры 5/7-точечного шаблона Пуассона для GPU-ядра.
+pub struct StencilDesc<'a> {
+    pub nx: usize,
+    pub ny: usize,
+    pub nz: usize,
+    pub inv_dx2: f64,
+    pub inv_dy2: f64,
+    pub inv_dz2: f64,
+    pub robin_alpha: f64,
+    pub dz: f64,
+    pub eps_r: &'a [f64],
+    pub dirichlet_mask: &'a [bool],
+    pub dirichlet_values: &'a [f64],
+    pub robin_mask: &'a [bool],
+}
+
+pub struct GpuRuntime {
+    info: GpuAdapterInfo,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    // Один wgpu-девайс разделяется потоками; poll/map_async и переиспользование буферов
+    // не должны пересекаться между параллельными вызовами.
+    lock: std::sync::Mutex<()>,
+}
+
+static GLOBAL_GPU: OnceLock<Option<GpuRuntime>> = OnceLock::new();
+
+fn block_on<F: Future>(future: F) -> F::Output {
+    struct ThreadWaker(std::thread::Thread);
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = Box::pin(future);
+    loop {
+        match Pin::new(&mut fut).poll(&mut cx) {
+            Poll::Ready(v) => return v,
+            Poll::Pending => std::thread::park(),
+        }
+    }
+}
+
+impl GpuRuntime {
+    pub fn global() -> Option<&'static GpuRuntime> {
+        GLOBAL_GPU.get_or_init(Self::initialize).as_ref()
+    }
+
+    fn initialize() -> Option<GpuRuntime> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
+        let adapters = instance.enumerate_adapters(wgpu::Backends::all());
+        let mut best: Option<(wgpu::Adapter, u32)> = None;
+        for adapter in adapters {
+            let info = adapter.get_info();
+            let mut score = 0u32;
+            match info.device_type {
+                wgpu::DeviceType::DiscreteGpu => score += 100,
+                wgpu::DeviceType::IntegratedGpu => score += 30,
+                wgpu::DeviceType::VirtualGpu => score += 10,
+                _ => {}
+            }
+            if info.name.to_ascii_lowercase().contains("nvidia")
+                || info.name.to_ascii_lowercase().contains("geforce")
+            {
+                score += 50;
+            }
+            if adapter.features().contains(wgpu::Features::SHADER_F64) {
+                score += 20;
+            }
+            if best.as_ref().map(|(_, s)| score > *s).unwrap_or(true) {
+                best = Some((adapter, score));
+            }
+        }
+        let adapter = best.map(|(a, _)| a)?;
+        let info = adapter.get_info();
+        let adapter_limits = adapter.limits();
+        let supports_f64 = adapter.features().contains(wgpu::Features::SHADER_F64);
+        let mut features = wgpu::Features::empty();
+        if supports_f64 {
+            features |= wgpu::Features::SHADER_F64;
+        }
+        let descriptor = wgpu::DeviceDescriptor {
+            label: Some("tspice-gpu-device"),
+            required_features: features,
+            required_limits: adapter_limits,
+        };
+        let (device, queue) = block_on(adapter.request_device(&descriptor, None)).ok()?;
+        let vram_bytes = estimate_vram_bytes(&info, &adapter);
+        let lower = info.name.to_ascii_lowercase();
+        let is_rtx40 = lower.contains("rtx 40") || lower.contains("rtx40");
+        Some(GpuRuntime {
+            info: GpuAdapterInfo {
+                name: info.name,
+                backend: format!("{:?}", info.backend),
+                device_type: format!("{:?}", info.device_type),
+                vendor: info.vendor,
+                device: info.device,
+                vram_bytes,
+                supports_f64,
+                is_rtx40,
+            },
+            device,
+            queue,
+            lock: std::sync::Mutex::new(()),
+        })
+    }
+
+    pub fn info(&self) -> &GpuAdapterInfo {
+        &self.info
+    }
+
+    pub fn supports_f64(&self) -> bool {
+        self.info.supports_f64
+    }
+
+    pub fn status_json() -> Value {
+        match Self::global() {
+            Some(gpu) => json!({ "available": true, "adapter": gpu.info.to_json() }),
+            None => json!({ "available": false }),
+        }
+    }
+
+    pub fn status_summary() -> String {
+        match Self::global() {
+            Some(gpu) => format!("GPU: {}", gpu.info.summary()),
+            None => "GPU недоступен — расчёт на CPU".to_string(),
+        }
+    }
+
+    fn create_buffer(&self, label: &str, bytes: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
+        let size = bytes.len().max(4) as wgpu::BufferAddress;
+        let padded = if bytes.is_empty() {
+            vec![0u8; 4]
+        } else {
+            bytes.to_vec()
+        };
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage: usage | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&buffer, 0, &padded);
+        buffer
+    }
+
+    fn storage_buffer(&self, label: &str, bytes: &[u8]) -> wgpu::Buffer {
+        self.create_buffer(label, bytes, wgpu::BufferUsages::STORAGE)
+    }
+
+    fn read_buffer_bytes(&self, source: &wgpu::Buffer, size: usize) -> Vec<u8> {
+        let size = size as wgpu::BufferAddress;
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tspice-readback"),
+            size: size.max(4),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("tspice-readback-encoder"),
+            });
+        encoder.copy_buffer_to_buffer(source, 0, &staging, 0, size.max(4));
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        let _ = rx.recv();
+        let data = slice.get_mapped_range();
+        let out = data[..size as usize].to_vec();
+        drop(data);
+        staging.unmap();
+        out
+    }
+
+    fn run_kernel(
+        &self,
+        label: &str,
+        shader: &str,
+        bindings: &[(u32, &wgpu::Buffer)],
+        writable_binding: u32,
+        workgroups: u32,
+    ) {
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(shader.into()),
+            });
+        let layout_entries: Vec<wgpu::BindGroupLayoutEntry> = bindings
+            .iter()
+            .map(|(binding, _)| wgpu::BindGroupLayoutEntry {
+                binding: *binding,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage {
+                        read_only: *binding != writable_binding,
+                    },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            })
+            .collect();
+        let layout = self
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(label),
+                entries: &layout_entries,
+            });
+        let pipeline_layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &[&layout],
+                push_constant_ranges: &[],
+            });
+        let pipeline = self
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: "main",
+            });
+        let group_entries: Vec<wgpu::BindGroupEntry> = bindings
+            .iter()
+            .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                binding: *binding,
+                resource: buffer.as_entire_binding(),
+            })
+            .collect();
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: &layout,
+            entries: &group_entries,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("tspice-compute-encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("tspice-compute-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(workgroups.max(1), 1, 1);
+        }
+        self.queue.submit(Some(encoder.finish()));
+        self.device.poll(wgpu::Maintain::Wait);
+    }
+
+    /// Поле кристаллической решётки (strain, energy, nearest defect) на GPU.
+    /// Возвращает `None`, если GPU недоступен.
+    pub fn lattice_field_f32(
+        &self,
+        coords: &[[f32; 3]],
+        defects: &[[f32; 4]],
+        params: &LatticeFieldParams,
+    ) -> Vec<[f32; 4]> {
+        if coords.is_empty() {
+            return Vec::new();
+        }
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut coords_flat = Vec::with_capacity(coords.len() * 4);
+        for c in coords {
+            coords_flat.extend_from_slice(&[c[0], c[1], c[2], 0.0]);
+        }
+        let mut defects_flat = Vec::with_capacity(defects.len().max(1) * 4);
+        for d in defects {
+            defects_flat.extend_from_slice(d);
+        }
+        if defects_flat.is_empty() {
+            defects_flat.extend_from_slice(&[0.0; 4]);
+        }
+        let params_f: [f32; 4] = [
+            params.amplitude,
+            params.frequency,
+            params.defect_sigma,
+            params.temperature_k,
+        ];
+        let params_u: [u32; 4] = [defects.len() as u32, 0, 0, 0];
+
+        let coords_buf = self.storage_buffer("lattice-coords", bytemuck_slice(&coords_flat));
+        let defects_buf = self.storage_buffer("lattice-defects", bytemuck_slice(&defects_flat));
+        let params_f_buf = self.storage_buffer("lattice-params-f", bytemuck_slice(&params_f));
+        let params_u_buf = self.storage_buffer("lattice-params-u", bytemuck_slice(&params_u));
+        let out_size = coords.len() * 16;
+        let out_buf = self.create_buffer("lattice-out", &vec![0u8; out_size], wgpu::BufferUsages::STORAGE);
+        let workgroups = ((coords.len() + 63) / 64) as u32;
+        self.run_kernel(
+            "lattice-field",
+            WG_LATTICE,
+            &[
+                (0, &coords_buf),
+                (1, &defects_buf),
+                (2, &params_f_buf),
+                (3, &params_u_buf),
+                (4, &out_buf),
+            ],
+            4,
+            workgroups,
+        );
+        let bytes = self.read_buffer_bytes(&out_buf, out_size);
+        bytes
+            .chunks_exact(16)
+            .map(|c| {
+                [
+                    f32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+                    f32::from_le_bytes([c[4], c[5], c[6], c[7]]),
+                    f32::from_le_bytes([c[8], c[9], c[10], c[11]]),
+                    f32::from_le_bytes([c[12], c[13], c[14], c[15]]),
+                ]
+            })
+            .collect()
+    }
+
+    /// Карта плотности дефектов на сетке (нормированные координаты 0..1).
+    pub fn defect_density_grid_f32(
+        &self,
+        defects: &[[f32; 2]],
+        strength: &[f32],
+        width: usize,
+        height: usize,
+        sigma: f32,
+    ) -> Vec<f32> {
+        if width == 0 || height == 0 {
+            return Vec::new();
+        }
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut defects_flat = Vec::with_capacity(defects.len().max(1) * 4);
+        for (i, d) in defects.iter().enumerate() {
+            defects_flat.extend_from_slice(&[d[0], d[1], 0.0, strength.get(i).copied().unwrap_or(1.0)]);
+        }
+        if defects_flat.is_empty() {
+            defects_flat.extend_from_slice(&[0.0; 4]);
+        }
+        let params_f: [f32; 4] = [sigma, 0.0, 0.0, 0.0];
+        let params_u: [u32; 4] = [width as u32, height as u32, defects.len() as u32, 0];
+        let defects_buf = self.storage_buffer("density-defects", bytemuck_slice(&defects_flat));
+        let params_f_buf = self.storage_buffer("density-params-f", bytemuck_slice(&params_f));
+        let params_u_buf = self.storage_buffer("density-params-u", bytemuck_slice(&params_u));
+        let total = width * height;
+        let out_buf = self.create_buffer("density-out", &vec![0u8; total * 4], wgpu::BufferUsages::STORAGE);
+        let workgroups = ((total + 63) / 64) as u32;
+        self.run_kernel(
+            "defect-density-grid",
+            WG_DENSITY,
+            &[
+                (0, &defects_buf),
+                (1, &params_f_buf),
+                (2, &params_u_buf),
+                (3, &out_buf),
+            ],
+            3,
+            workgroups,
+        );
+        let bytes = self.read_buffer_bytes(&out_buf, total * 4);
+        bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    /// Отмечает кристаллы пластины, поражённые дефектами (флаги по сетке n_cols × n_rows).
+    pub fn classify_defects_grid(
+        &self,
+        defects: &[[f32; 2]],
+        grid: DieGridParams,
+    ) -> Vec<u32> {
+        let total = (grid.n_cols as usize) * (grid.n_rows as usize);
+        if defects.is_empty() || total == 0 {
+            return vec![0; total];
+        }
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut defects_flat = Vec::with_capacity(defects.len() * 4);
+        for d in defects {
+            defects_flat.extend_from_slice(&[d[0], d[1], 0.0, 1.0]);
+        }
+        let params_f: [f32; 4] = [grid.die_w, grid.die_h, grid.grid_w, grid.grid_h];
+        let params_u: [u32; 4] = [grid.n_cols, grid.n_rows, 0, 0];
+        let defects_buf = self.storage_buffer("classify-defects", bytemuck_slice(&defects_flat));
+        let params_f_buf = self.storage_buffer("classify-params-f", bytemuck_slice(&params_f));
+        let params_u_buf = self.storage_buffer("classify-params-u", bytemuck_slice(&params_u));
+        let out_buf = self.create_buffer("classify-out", &vec![0u8; total * 4], wgpu::BufferUsages::STORAGE);
+        let workgroups = ((defects.len() + 63) / 64) as u32;
+        self.run_kernel(
+            "classify-defects",
+            WG_CLASSIFY,
+            &[
+                (0, &defects_buf),
+                (1, &params_f_buf),
+                (2, &params_u_buf),
+                (3, &out_buf),
+            ],
+            3,
+            workgroups,
+        );
+        let bytes = self.read_buffer_bytes(&out_buf, total * 4);
+        bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    /// CSR matvec в FP64 на GPU (`None` если адаптер не поддерживает shader-f64).
+    pub fn csr_matvec_f64(
+        &self,
+        row_ptr: &[usize],
+        col_idx: &[usize],
+        values: &[f64],
+        x: &[f64],
+    ) -> Option<Vec<f64>> {
+        if !self.info.supports_f64 {
+            return None;
+        }
+        let nrows = row_ptr.len().saturating_sub(1);
+        if nrows == 0 || x.len() < nrows {
+            return None;
+        }
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let row_ptr_u32: Vec<u32> = row_ptr.iter().map(|&v| v as u32).collect();
+        let col_idx_u32: Vec<u32> = col_idx.iter().map(|&v| v as u32).collect();
+        let row_buf = self.storage_buffer("csr-rowptr", bytemuck_slice(&row_ptr_u32));
+        let col_buf = self.storage_buffer("csr-colidx", bytemuck_slice(&col_idx_u32));
+        let val_buf = self.storage_buffer("csr-values", bytemuck_slice(values));
+        let x_buf = self.storage_buffer("csr-x", bytemuck_slice(&x[..nrows]));
+        let out_buf = self.create_buffer("csr-out", &vec![0u8; nrows * 8], wgpu::BufferUsages::STORAGE);
+        let params_u: [u32; 4] = [nrows as u32, values.len() as u32, 0, 0];
+        let params_buf = self.storage_buffer("csr-params", bytemuck_slice(&params_u));
+        let workgroups = ((nrows + 63) / 64) as u32;
+        self.run_kernel(
+            "csr-matvec-f64",
+            WG_CSR_MATVEC_F64,
+            &[
+                (0, &row_buf),
+                (1, &col_buf),
+                (2, &val_buf),
+                (3, &x_buf),
+                (4, &out_buf),
+                (5, &params_buf),
+            ],
+            4,
+            workgroups,
+        );
+        let bytes = self.read_buffer_bytes(&out_buf, nrows * 8);
+        Some(
+            bytes
+                .chunks_exact(8)
+                .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+                .collect(),
+        )
+    }
+
+    /// Применение 5/7-точечного шаблона Пуассона в FP64 на GPU.
+    pub fn stencil_apply_f64(&self, desc: &StencilDesc<'_>, x: &[f64]) -> Option<Vec<f64>> {
+        if !self.info.supports_f64 {
+            return None;
+        }
+        let total = desc.nx * desc.ny * desc.nz;
+        if total == 0 || x.len() < total {
+            return None;
+        }
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let params_u: [u32; 4] = [desc.nx as u32, desc.ny as u32, desc.nz as u32, 0];
+        let params_f: [f64; 8] = [
+            desc.inv_dx2,
+            desc.inv_dy2,
+            desc.inv_dz2,
+            desc.robin_alpha,
+            desc.dz,
+            0.0,
+            0.0,
+            0.0,
+        ];
+        let dir_mask: Vec<u32> = desc.dirichlet_mask.iter().map(|&b| b as u32).collect();
+        let robin_mask: Vec<u32> = desc.robin_mask.iter().map(|&b| b as u32).collect();
+        let params_u_buf = self.storage_buffer("stencil-params-u", bytemuck_slice(&params_u));
+        let params_f_buf = self.storage_buffer("stencil-params-f", bytemuck_slice(&params_f));
+        let eps_buf = self.storage_buffer("stencil-eps", bytemuck_slice(&desc.eps_r[..total]));
+        let dir_mask_buf = self.storage_buffer("stencil-dir-mask", bytemuck_slice(&dir_mask));
+        let dir_val_buf = self.storage_buffer("stencil-dir-val", bytemuck_slice(&desc.dirichlet_values[..total]));
+        let robin_buf = self.storage_buffer("stencil-robin", bytemuck_slice(&robin_mask));
+        let x_buf = self.storage_buffer("stencil-x", bytemuck_slice(&x[..total]));
+        let out_buf = self.create_buffer("stencil-out", &vec![0u8; total * 8], wgpu::BufferUsages::STORAGE);
+        let workgroups = ((total + 63) / 64) as u32;
+        self.run_kernel(
+            "stencil-apply-f64",
+            WG_STENCIL_F64,
+            &[
+                (0, &params_u_buf),
+                (1, &params_f_buf),
+                (2, &eps_buf),
+                (3, &dir_mask_buf),
+                (4, &dir_val_buf),
+                (5, &robin_buf),
+                (6, &x_buf),
+                (7, &out_buf),
+            ],
+            7,
+            workgroups,
+        );
+        let bytes = self.read_buffer_bytes(&out_buf, total * 8);
+        Some(
+            bytes
+                .chunks_exact(8)
+                .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+                .collect(),
+        )
+    }
+}
+
+fn estimate_vram_bytes(info: &wgpu::AdapterInfo, adapter: &wgpu::Adapter) -> u64 {
+    // wgpu 0.19 не отдаёт объём VRAM напрямую; используем лимит буфера как оценку.
+    let _ = info;
+    adapter.limits().max_storage_buffer_binding_size as u64 * 4
+}
+
+fn bytemuck_slice<T>(slice: &[T]) -> &[u8] {
+    // Безопасное представление POD-срезов без внешней зависимости bytemuck.
+    unsafe {
+        std::slice::from_raw_parts(slice.as_ptr() as *const u8, std::mem::size_of_val(slice))
+    }
+}
+
+/// Реализация контракта `QuantumGpuAccelerator` на wgpu FP64-ядрах.
+pub struct WgpuQuantumAccelerator {
+    runtime: &'static GpuRuntime,
+}
+
+impl WgpuQuantumAccelerator {
+    pub fn new() -> Option<Self> {
+        GpuRuntime::global()
+            .filter(|g| g.supports_f64())
+            .map(|runtime| Self { runtime })
+    }
+
+    pub fn adapter_name(&self) -> &str {
+        &self.runtime.info.name
+    }
+}
+
+impl crate::quantum_poisson::QuantumGpuAccelerator for WgpuQuantumAccelerator {
+    fn available_vram_bytes(&self) -> Option<usize> {
+        Some(self.runtime.info.vram_bytes as usize)
+    }
+
+    fn empty_vram_cache(&self) {}
+
+    fn solve_poisson_stencil_fp64(
+        &self,
+        grid: &crate::quantum_poisson::PoissonStencilSystem,
+        rhs: &[f64],
+        initial_psi: &[f64],
+        tol: f64,
+        max_iters: usize,
+    ) -> Result<(Vec<f64>, usize, f64), crate::quantum_poisson::QuantumSolverError> {
+        let inv_dx2 = 1.0 / (grid.dx * grid.dx);
+        let inv_dy2 = if grid.ny > 1 {
+            1.0 / (grid.dy * grid.dy)
+        } else {
+            0.0
+        };
+        let inv_dz2 = 1.0 / (grid.dz * grid.dz);
+        let desc = StencilDesc {
+            nx: grid.nx,
+            ny: grid.ny,
+            nz: grid.nz,
+            inv_dx2,
+            inv_dy2,
+            inv_dz2,
+            robin_alpha: grid.robin_alpha,
+            dz: grid.dz,
+            eps_r: &grid.eps_r,
+            dirichlet_mask: &grid.dirichlet_mask,
+            dirichlet_values: &grid.dirichlet_values,
+            robin_mask: &grid.robin_mask,
+        };
+        let runtime = self.runtime;
+        crate::quantum_poisson::solve_poisson_cg_with_apply(
+            grid,
+            rhs,
+            initial_psi,
+            tol,
+            max_iters,
+            |x, out| {
+                if let Some(values) = runtime.stencil_apply_f64(&desc, x) {
+                    out.copy_from_slice(&values);
+                } else {
+                    grid.apply_stencil(x, out);
+                }
+            },
+        )
+    }
+}
+
+/// Признак доступности GPU-вычислений (любой адаптер).
+pub fn gpu_available() -> bool {
+    GpuRuntime::global().is_some()
+}
+
+/// Признак доступности GPU FP64-ядер (FEM/Quantum-Poisson).
+pub fn gpu_f64_available() -> bool {
+    GpuRuntime::global().map(|g| g.supports_f64()).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_status_never_panics() {
+        let status = GpuRuntime::status_json();
+        assert!(status.get("available").is_some());
+    }
+
+    #[test]
+    fn lattice_kernel_matches_cpu_formula_when_gpu_available() {
+        let Some(gpu) = GpuRuntime::global() else {
+            return;
+        };
+        let coords = vec![[0.0, 0.0, 0.0], [0.5, 0.5, 0.5], [1.0, 1.0, 1.0]];
+        let defects = vec![[0.5, 0.5, 0.5, 1.0]];
+        let params = LatticeFieldParams {
+            amplitude: 0.2,
+            frequency: 3.0,
+            defect_sigma: 0.4,
+            temperature_k: 300.0,
+        };
+        let gpu_out = gpu.lattice_field_f32(&coords, &defects, &params);
+        let cpu_out = crate::lattice::cpu_lattice_field(&coords, &defects, &params);
+        assert_eq!(gpu_out.len(), cpu_out.len());
+        for (g, c) in gpu_out.iter().zip(cpu_out.iter()) {
+            for k in 0..4 {
+                assert!((g[k] - c[k]).abs() < 1e-4, "gpu={:?} cpu={:?}", g, c);
+            }
+        }
+    }
+
+    #[test]
+    fn applies_fp64_csr_matvec_and_stencil_like_cpu() {
+        let Some(gpu) = GpuRuntime::global() else {
+            return;
+        };
+        let row_ptr = vec![0usize, 2, 4];
+        let col_idx = vec![0usize, 1, 0, 1];
+        let values = vec![2.0f64, 1.0, 1.0, 3.0];
+        let x = vec![1.0f64, 2.0];
+        if let Some(y) = gpu.csr_matvec_f64(&row_ptr, &col_idx, &values, &x) {
+            assert_eq!(y.len(), 2);
+            assert!((y[0] - 4.0).abs() < 1e-12);
+            assert!((y[1] - 7.0).abs() < 1e-12);
+        }
+        if let Some(accel) = WgpuQuantumAccelerator::new() {
+            use crate::quantum_poisson::*;
+            let params = QuantumDeviceParams::default();
+            let cfg = QuantumPoissonConfig {
+                mode: GridModeForTest::mode(),
+                ..Default::default()
+            };
+            let grid = PoissonStencilSystem::build(&params, &cfg);
+            let mut x = grid.dirichlet_values.clone();
+            for (i, v) in x.iter_mut().enumerate() {
+                if !grid.dirichlet_mask[i] {
+                    *v = 0.01 * (i as f64 % 7.0);
+                }
+            }
+            let mut cpu_out = vec![0.0; grid.total_nodes()];
+            grid.apply_stencil(&x, &mut cpu_out);
+            let desc = StencilDesc {
+                nx: grid.nx,
+                ny: grid.ny,
+                nz: grid.nz,
+                inv_dx2: 1.0 / (grid.dx * grid.dx),
+                inv_dy2: if grid.ny > 1 { 1.0 / (grid.dy * grid.dy) } else { 0.0 },
+                inv_dz2: 1.0 / (grid.dz * grid.dz),
+                robin_alpha: grid.robin_alpha,
+                dz: grid.dz,
+                eps_r: &grid.eps_r,
+                dirichlet_mask: &grid.dirichlet_mask,
+                dirichlet_values: &grid.dirichlet_values,
+                robin_mask: &grid.robin_mask,
+            };
+            if let Some(gpu_out) = gpu.stencil_apply_f64(&desc, &x) {
+                // Коэффициенты шаблона ~ eps/h² велики (1e18), поэтому результат получается
+                // катастрофическим вычитанием; сверяем с допуском относительно масштаба слагаемых,
+                // а не относительно самого результата.
+                let x_scale = x.iter().fold(0.0_f64, |m, &v| m.max(v.abs())).max(1.0);
+                for (i, (g, c)) in gpu_out.iter().zip(cpu_out.iter()).enumerate() {
+                    let inv_scale = grid.eps_r[i]
+                        * (1.0 / (grid.dx * grid.dx)
+                            + if grid.ny > 1 { 1.0 / (grid.dy * grid.dy) } else { 0.0 }
+                            + 1.0 / (grid.dz * grid.dz));
+                    let tol = 1e-12 * (inv_scale * x_scale * 4.0).max(1.0);
+                    assert!(
+                        (g - c).abs() <= tol,
+                        "idx={i} gpu={g} cpu={c} tol={tol:.3e}"
+                    );
+                }
+            }
+            let rhs = grid.build_rhs(&vec![0.0; grid.total_nodes()]);
+            let solution = accel
+                .solve_poisson_stencil_fp64(&grid, &rhs, &x, 1e-8, 200)
+                .expect("gpu stencil cg");
+            // Невязка нормируется на ||rhs||: коэффициенты шаблона ~1e18,
+            // поэтому абсолютный порог 1e-5 недостижим в принципе.
+            let rhs_scale = rhs.iter().map(|v| v * v).sum::<f64>().sqrt().max(1.0);
+            assert!(
+                solution.2 <= 1e-5 * rhs_scale,
+                "относительная невязка GPU CG слишком велика: {:.3e}",
+                solution.2 / rhs_scale
+            );
+            let (cpu_solution, _, cpu_res) =
+                crate::quantum_poisson::solve_poisson_cg_with_apply(
+                    &grid,
+                    &rhs,
+                    &x,
+                    1e-8,
+                    200,
+                    |a, b| grid.apply_stencil(a, b),
+                )
+                .expect("cpu stencil cg");
+            assert!(cpu_res <= 1e-5 * rhs_scale);
+            let sol_scale = cpu_solution
+                .iter()
+                .fold(0.0_f64, |m, &v| m.max(v.abs()))
+                .max(1.0);
+            for (g, c) in solution.0.iter().zip(cpu_solution.iter()) {
+                assert!(
+                    (g - c).abs() <= 1e-6 * sol_scale,
+                    "gpu_sol={g} cpu_sol={c}"
+                );
+            }
+        }
+    }
+
+    struct GridModeForTest;
+    impl GridModeForTest {
+        fn mode() -> crate::quantum_poisson::QuantumGridMode {
+            crate::quantum_poisson::QuantumGridMode::Mode2D { nx: 8, nz: 6 }
+        }
+    }
+
+    #[test]
+    fn defect_density_grid_matches_cpu_when_gpu_available() {
+        let Some(gpu) = GpuRuntime::global() else {
+            return;
+        };
+        let defects = vec![[0.25f32, 0.75], [0.6, 0.4]];
+        let strength = vec![1.0f32, 0.5];
+        let gpu_grid = gpu.defect_density_grid_f32(&defects, &strength, 8, 6, 0.2);
+        let cpu_grid = crate::defects::cpu_density_grid(&defects, &strength, 8, 6, 0.2);
+        assert_eq!(gpu_grid.len(), cpu_grid.len());
+        for (g, c) in gpu_grid.iter().zip(cpu_grid.iter()) {
+            assert!((g - c).abs() < 1e-4);
+        }
+    }
+}

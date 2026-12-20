@@ -597,6 +597,23 @@ fn solve_poisson_cg_cpu(
     tol: f64,
     max_iters: usize,
 ) -> Result<(Vec<f64>, usize, f64), QuantumSolverError> {
+    solve_poisson_cg_with_apply(system, rhs, initial_psi, tol, max_iters, |x, out| {
+        system.apply_stencil(x, out)
+    })
+}
+
+/// CG с абстрактным применением шаблона: используется и CPU-, и GPU-путями.
+pub(crate) fn solve_poisson_cg_with_apply<F>(
+    system: &PoissonStencilSystem,
+    rhs: &[f64],
+    initial_psi: &[f64],
+    tol: f64,
+    max_iters: usize,
+    mut apply: F,
+) -> Result<(Vec<f64>, usize, f64), QuantumSolverError>
+where
+    F: FnMut(&[f64], &mut [f64]),
+{
     let n = system.total_nodes();
     let mut x = initial_psi.to_vec();
     for i in 0..n {
@@ -606,7 +623,7 @@ fn solve_poisson_cg_cpu(
     }
 
     let mut ax = vec![0.0; n];
-    system.apply_stencil(&x, &mut ax);
+    apply(&x, &mut ax);
 
     let mut r = vec![0.0; n];
     let mut p = vec![0.0; n];
@@ -634,7 +651,7 @@ fn solve_poisson_cg_cpu(
     let mut final_res = rs_old.sqrt();
 
     for iter in 1..=max_iters {
-        system.apply_stencil(&p, &mut ap);
+        apply(&p, &mut ap);
 
         let mut p_ap = 0.0;
         for i in 0..n {

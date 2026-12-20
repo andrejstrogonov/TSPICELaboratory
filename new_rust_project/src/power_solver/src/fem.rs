@@ -119,6 +119,21 @@ impl Default for HardwareCapabilities {
     }
 }
 
+impl HardwareCapabilities {
+    /// Реальное определение доступной видеокарты через wgpu.
+    pub fn detect() -> Self {
+        match crate::gpu::GpuRuntime::global() {
+            Some(gpu) => Self {
+                cuda_available: gpu.supports_f64(),
+                free_vram_bytes: gpu.info().vram_bytes as usize,
+                free_ram_bytes: 16 * 1024 * 1024 * 1024,
+                simulate_cuda_oom: false,
+            },
+            None => Self::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DeviceParameters {
     pub device_type: String,
@@ -522,6 +537,16 @@ pub fn conjugate_gradient(
     tol: f64,
     max_iter: usize,
 ) -> Result<(Vec<f64>, usize, f64, Vec<IterationRecord>), FemError> {
+    conjugate_gradient_impl(matrix, rhs, tol, max_iter, None)
+}
+
+fn conjugate_gradient_impl(
+    matrix: &CsrMatrix,
+    rhs: &[f64],
+    tol: f64,
+    max_iter: usize,
+    gpu: Option<&crate::gpu::GpuRuntime>,
+) -> Result<(Vec<f64>, usize, f64, Vec<IterationRecord>), FemError> {
     let n = rhs.len();
     let mut x = vec![0.0; n];
     let mut r = rhs.to_vec();
@@ -536,7 +561,11 @@ pub fn conjugate_gradient(
     }
 
     for iter in 1..=max_iter {
-        let ap = matrix.matvec(&p);
+        let ap = gpu
+            .and_then(|g| {
+                g.csr_matvec_f64(&matrix.row_ptr, &matrix.col_idx, &matrix.values, &p)
+            })
+            .unwrap_or_else(|| matrix.matvec(&p));
         let p_ap = dot(&p, &ap);
         if p_ap.abs() <= 1e-36 {
             break;
@@ -619,6 +648,7 @@ pub fn solve_dirichlet(
     let preferred_backend = select_backend(&reduced_matrix, hw);
     let mut used_backend = preferred_backend;
     let mut fallback_reason = None;
+    let mut active_gpu: Option<&crate::gpu::GpuRuntime> = None;
 
     if preferred_backend == ComputeBackend::CudaFp64 {
         if hw.simulate_cuda_oom {
@@ -627,11 +657,26 @@ pub fn solve_dirichlet(
             fallback_reason = Some(
                 "CUDA OutOfMemory: очищен кэш VRAM, выполнено переключение на cpu_scipy".to_string(),
             );
+        } else {
+            match crate::gpu::GpuRuntime::global() {
+                Some(gpu) if gpu.supports_f64() => active_gpu = Some(gpu),
+                _ => {
+                    used_backend = ComputeBackend::CpuScipy;
+                    fallback_reason = Some(
+                        "GPU FP64 (shader-f64) недоступен: переключение на cpu_scipy".to_string(),
+                    );
+                }
+            }
         }
     }
 
-    let (sol, iters, res, history) =
-        conjugate_gradient(&reduced_matrix, &mod_rhs, CG_TOLERANCE, CG_MAX_ITERATIONS)?;
+    let (sol, iters, res, history) = conjugate_gradient_impl(
+        &reduced_matrix,
+        &mod_rhs,
+        CG_TOLERANCE,
+        CG_MAX_ITERATIONS,
+        active_gpu,
+    )?;
 
     Ok((sol, used_backend, fallback_reason, iters, res, history))
 }

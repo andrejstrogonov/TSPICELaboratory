@@ -922,17 +922,23 @@ pub fn simulate_wafer_with_presets(
         cell_at[cell.rows * n_cols + cell.cols] = Some(idx);
     }
     let mut failed_flags = vec![false; cells.len()];
-    for (dx, dy) in &defects {
-        let col_f = (*dx + grid_w / 2.0) / die_w;
-        let row_f = (*dy + grid_h / 2.0) / die_h;
-        if col_f < 0.0 || row_f < 0.0 {
-            continue;
-        }
-        let col = col_f.floor() as usize;
-        let row = row_f.floor() as usize;
-        if col < n_cols && row < n_rows {
-            if let Some(idx) = cell_at[row * n_cols + col] {
-                failed_flags[idx] = true;
+    let defect_points: Vec<[f32; 2]> = defects
+        .iter()
+        .map(|&(x, y)| [x as f32, y as f32])
+        .collect();
+    let (defect_grid, _backend) = crate::defects::classify_defects_for_wafer(
+        &defect_points,
+        n_cols as u32,
+        n_rows as u32,
+        die_w as f32,
+        die_h as f32,
+        grid_w as f32,
+        grid_h as f32,
+    );
+    for (grid_idx, flag) in defect_grid.iter().enumerate() {
+        if *flag > 0 && grid_idx < cell_at.len() {
+            if let Some(cell_idx) = cell_at[grid_idx] {
+                failed_flags[cell_idx] = true;
             }
         }
     }

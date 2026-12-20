@@ -1,0 +1,23 @@
+{
+  "kind": "cad_custom",
+  "title": "CAD-транзистор (импортированная STL-геометрия)",
+  "lattice": {
+    "structure": "diamond_cubic",
+    "material": "Si",
+    "a_angstrom": 5.431,
+    "basis": [[0, 0, 0], [0.25, 0.25, 0.25], [0.5, 0.5, 0], [0.75, 0.75, 0.25]]
+  },
+  "bounding_box_nm": [100.0, 100.0, 100.0],
+  "parameters": {
+    "channel_length_nm": 100.0,
+    "channel_width_nm": 100.0,
+    "tox_nm": 1.2,
+    "body_thickness_nm": 30.0
+  },
+  "layers": [
+    {"name": "cad_body", "material": "Si", "role": "channel", "z_from_nm": 0.0, "z_to_nm": 30.0, "thickness_nm": 30.0, "doping_cm3": 1e16},
+    {"name": "cad_gate_oxide", "material": "SiO2", "role": "gate_dielectric", "z_from_nm": -1.2, "z_to_nm": 0.0, "thickness_nm": 1.2, "doping_cm3": 0.0},
+    {"name": "cad_gate", "material": "Metal", "role": "gate", "z_from_nm": -51.2, "z_to_nm": -1.2, "thickness_nm": 50.0, "doping_cm3": 0.0}
+  ],
+  "notes": ["Габариты уточняются по импортированному STL.", "Решётка и дефекты считаются по материалу подложки."]
+}
