@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use tspice_solver::defects::{self, DefectMap, DefectParams, DefectReport};
-use tspice_solver::domain::{CurveResult, Device, DeviceKind, SweepConfig};
+use tspice_solver::domain::{CurveResult, Device, DeviceKind, FieldResult, SweepConfig};
 use tspice_solver::engine;
 use tspice_solver::geometry::{geometry_for_kind, DeviceGeometry};
 use tspice_solver::gpu::GpuRuntime;
@@ -29,7 +29,9 @@ use tspice_solver::neural_gnn::{
     GraphMeshEncoder, GnnConfig, GnnWarmStart, IvJacobian, OperatingPoint, PhysicsInformedLoss,
     PinnLossReport, QualityGateReport, SemiconductorGnn,
 };
-use tspice_solver::compute_control::{build_compute_control, ComputeControlReport};
+use tspice_solver::compute_control::{
+    build_compute_control, ComputeControlReport, QuantumExecutionPlan,
+};
 use tspice_solver::system_scan::{scan_system, SystemScanReport};
 use tspice_solver::lattice::{
     generate_lattice_for_kind, load_lattice_parquet, save_lattice_parquet, LatticeParams,
@@ -383,6 +385,92 @@ struct GnnDemoState {
     id_curve: Vec<f64>,
 }
 
+#[derive(Clone)]
+struct LabFieldVolume {
+    kind: String,
+    label: String,
+    unit: String,
+    description: String,
+    backend: String,
+    values: Vec<f64>,
+    shape: [usize; 3],
+    log_scale: bool,
+    min_display: f64,
+    max_display: f64,
+}
+
+impl LabFieldVolume {
+    fn from_result(
+        kind: &str,
+        label: &str,
+        unit: &str,
+        result: &FieldResult,
+        log_scale: bool,
+    ) -> Option<Self> {
+        let [nx, ny, nz] = result.shape;
+        if nx == 0 || ny == 0 || nz == 0 || result.values.len() < nx * ny * nz {
+            return None;
+        }
+        let mut volume = Self {
+            kind: kind.to_string(),
+            label: label.to_string(),
+            unit: unit.to_string(),
+            description: result.description.clone(),
+            backend: result.backend.clone(),
+            values: result.values[..nx * ny * nz].to_vec(),
+            shape: result.shape,
+            log_scale,
+            min_display: f64::INFINITY,
+            max_display: f64::NEG_INFINITY,
+        };
+        for &v in &volume.values {
+            let dv = volume.display_value(v);
+            if dv.is_finite() {
+                volume.min_display = volume.min_display.min(dv);
+                volume.max_display = volume.max_display.max(dv);
+            }
+        }
+        if !volume.min_display.is_finite() || !volume.max_display.is_finite() {
+            volume.min_display = 0.0;
+            volume.max_display = 1.0;
+        }
+        Some(volume)
+    }
+
+    fn display_value(&self, value: f64) -> f64 {
+        if self.log_scale {
+            value.max(1e-30).log10()
+        } else {
+            value
+        }
+    }
+
+    fn total_nodes(&self) -> usize {
+        self.shape[0] * self.shape[1] * self.shape[2]
+    }
+}
+
+#[derive(Clone)]
+struct Lab3dView {
+    yaw_deg: f32,
+    pitch_deg: f32,
+    zoom: f32,
+    show_layers: bool,
+    show_field: bool,
+}
+
+impl Default for Lab3dView {
+    fn default() -> Self {
+        Self {
+            yaw_deg: -35.0,
+            pitch_deg: 28.0,
+            zoom: 1.0,
+            show_layers: true,
+            show_field: true,
+        }
+    }
+}
+
 pub struct TspiceWorkbenchApp {
     device: Device,
     device_name: String,
@@ -393,6 +481,9 @@ pub struct TspiceWorkbenchApp {
     csv_path: String,
     plots: Vec<CurveResult>,
     metrics: BTreeMap<String, f64>,
+    lab_fields: Vec<LabFieldVolume>,
+    lab_field_index: usize,
+    lab_view: Lab3dView,
     output_text: String,
     status: String,
     error: Option<String>,
@@ -470,6 +561,7 @@ pub struct TspiceWorkbenchApp {
     // Полное сканирование компьютера
     system_report: Option<SystemScanReport>,
     compute_control: Option<ComputeControlReport>,
+    quantum_plan: Option<QuantumExecutionPlan>,
     system_scan_auto_attempted: bool,
     system_scan_log: Vec<String>,
 
@@ -505,6 +597,9 @@ impl Default for TspiceWorkbenchApp {
             csv_path: String::new(),
             plots: Vec::new(),
             metrics: BTreeMap::new(),
+            lab_fields: Vec::new(),
+            lab_field_index: 0,
+            lab_view: Lab3dView::default(),
             output_text: String::new(),
             status: "Готов к работе. Выберите тип прибора и запустите расчёт.".into(),
             error: None,
@@ -572,6 +667,7 @@ impl Default for TspiceWorkbenchApp {
             defect_seed: 0x5EED_2026,
             system_report: None,
             compute_control: None,
+            quantum_plan: None,
             system_scan_auto_attempted: false,
             system_scan_log: Vec::new(),
             neural_kind: SurrogateKind::Poisson,
@@ -657,14 +753,25 @@ impl TspiceWorkbenchApp {
         ])
         .map_err(|e| e.to_string())?;
         self.metrics = metrics.into_iter().collect();
+        let z_profile = field.values.clone();
         self.plots = vec![CurveResult {
             kind: "temperature_z".into(),
             label: "T(z) по оси толщины".into(),
             x_name: "z [точка]".into(),
             y_name: "T [K]".into(),
-            x: (0..field.values.len()).map(|i| i as f64).collect(),
-            y: field.values,
+            x: (0..z_profile.len()).map(|i| i as f64).collect(),
+            y: z_profile,
         }];
+        self.lab_fields = LabFieldVolume::from_result(
+            "thermal",
+            "Температура",
+            "K",
+            &field,
+            false,
+        )
+        .into_iter()
+        .collect();
+        self.lab_field_index = 0;
         self.last_backend = field.backend;
         self.output_text.clear();
         Ok(())
@@ -684,6 +791,15 @@ impl TspiceWorkbenchApp {
         metrics.insert("EMAX_V_M".into(), efield.values.iter().cloned().fold(0.0, f64::max));
         metrics.insert("BMAX_T".into(), bfield.values.iter().cloned().fold(0.0, f64::max));
         self.metrics = metrics.into_iter().collect();
+        self.lab_fields = [
+            LabFieldVolume::from_result("potential", "Потенциал φ", "В", &pot, false),
+            LabFieldVolume::from_result("efield", "Поле |E|", "В/м", &efield, false),
+            LabFieldVolume::from_result("bfield", "Индукция |B|", "Тл", &bfield, false),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        self.lab_field_index = 0;
         self.plots = vec![
             CurveResult {
                 kind: "potential".into(),
@@ -709,17 +825,51 @@ impl TspiceWorkbenchApp {
 
     fn run_quantum(&mut self) -> Result<(), String> {
         let device = self.validated_device()?;
+        if !device.kind.supports_quantum() {
+            return Err(format!(
+                "Quantum-Poisson не применим к семейству {} (доступен для MOS-семейств и CAD custom)",
+                device.kind
+            ));
+        }
+        if self.compute_control.is_none() {
+            self.system_scan_action();
+        }
+        let control = self
+            .compute_control
+            .clone()
+            .ok_or_else(|| "Не удалось определить ресурсы компьютера для выбора схемы расчёта".to_string())?;
+        let mut plan = control.plan_quantum(device.kind, self.grid);
+        // Автосхема сама выбирает GPU/CPU; ручной переключатель GPU может только запретить GPU.
+        if plan.use_gpu && !self.gpu_enabled {
+            plan.use_gpu = false;
+            plan.backend_label = "CPU Rust Newton-CG";
+            plan.reason.push_str(" GPU отключена пользователем — принудительно CPU-схема.");
+        }
         let field = engine::solve_quantum_charge_distribution(
             &device,
             self.vg,
             self.vd,
-            "3d",
-            self.grid,
+            plan.dimension,
+            plan.grid_shape,
             0.26,
-            self.gpu_enabled,
+            plan.use_gpu,
         )
         .map_err(|e| e.to_string())?;
-        self.metrics = field.metrics.into_iter().collect();
+        let mut metrics: BTreeMap<String, f64> = field.metrics.into_iter().collect();
+        metrics.insert("QUANTUM_NODES".into(), plan.total_nodes as f64);
+        metrics.insert("QUANTUM_MODE_3D".into(), if plan.is_3d() { 1.0 } else { 0.0 });
+        metrics.insert("QUANTUM_AUTO_GPU".into(), if plan.use_gpu { 1.0 } else { 0.0 });
+        self.metrics = metrics;
+        self.lab_fields = LabFieldVolume::from_result(
+            "quantum_electron_density",
+            "Плотность электронов n",
+            "см⁻³",
+            &field,
+            true,
+        )
+        .into_iter()
+        .collect();
+        self.lab_field_index = 0;
         let (nx, ny, nz) = (field.shape[0], field.shape[1], field.shape[2]);
         let (midx, midy) = (nx / 2, ny / 2);
         let z_profile: Vec<f64> = (0..nz).map(|k| field.values[(midx * ny + midy) * nz + k]).collect();
@@ -731,7 +881,8 @@ impl TspiceWorkbenchApp {
             x: (0..nz).map(|i| i as f64).collect(),
             y: z_profile,
         }];
-        self.last_backend = field.backend;
+        self.last_backend = format!("{} · {}", field.backend, plan.scheme_label);
+        self.quantum_plan = Some(plan);
         self.output_text.clear();
         Ok(())
     }
@@ -1105,6 +1256,9 @@ impl TspiceWorkbenchApp {
             });
         if kind != self.device.kind {
             self.device = Device::new(self.device_name.clone(), kind);
+            self.lab_fields.clear();
+            self.lab_field_index = 0;
+            self.quantum_plan = None;
         }
         ui.text_edit_singleline(&mut self.device_name);
         egui::Grid::new("device_grid")
@@ -1142,10 +1296,27 @@ impl TspiceWorkbenchApp {
             if ui.button("Электрика (FEM)").clicked() {
                 self.run(&RunAction::Electric);
             }
-            if ui.button("Quantum-Poisson").clicked() {
+            if ui.button("Quantum-Poisson (авто-схема)").clicked() {
                 self.run(&RunAction::Quantum);
             }
         });
+        if let Some(plan) = &self.quantum_plan {
+            ui.label(
+                RichText::new(format!(
+                    "Схема Quantum: {} · {}",
+                    plan.backend_label, plan.scheme_label
+                ))
+                .small(),
+            );
+            ui.label(RichText::new(&plan.reason).small());
+        } else {
+            ui.label(
+                RichText::new(
+                    "Quantum-Poisson: схема (2D/3D, сетка, CPU/GPU) выбирается автоматически по ресурсам ПК",
+                )
+                .small(),
+            );
+        }
         egui::Grid::new("op_grid").num_columns(2).spacing(egui::vec2(8.0, 4.0)).show(ui, |ui| {
             num_field(ui, "Vg [В]", &mut self.vg);
             num_field(ui, "Vd [В]", &mut self.vd);
@@ -1201,6 +1372,15 @@ impl TspiceWorkbenchApp {
             ui.separator();
             ui.vertical(|ui| {
                 ui.heading("Результаты");
+                let geometry = geometry_for_kind(self.device.kind);
+                lab_3d_field_ui(
+                    ui,
+                    &geometry,
+                    &self.lab_fields,
+                    &mut self.lab_field_index,
+                    &mut self.lab_view,
+                );
+                ui.separator();
                 if !self.metrics.is_empty() {
                     egui::CollapsingHeader::new("Метрики")
                         .default_open(true)
@@ -4190,6 +4370,441 @@ impl TspiceWorkbenchApp {
     }
 }
 
+fn layer_role_color(role: &str) -> egui::Color32 {
+    match role {
+        "substrate" => egui::Color32::from_rgb(120, 108, 96),
+        "box" | "buffer" => egui::Color32::from_rgb(110, 140, 170),
+        "channel" | "switching" => egui::Color32::from_rgb(50, 190, 240),
+        "gate" => egui::Color32::from_rgb(255, 150, 50),
+        "gate_dielectric" | "barrier" => egui::Color32::from_rgb(250, 220, 80),
+        "source_drain" | "source" | "drain" => egui::Color32::from_rgb(80, 210, 120),
+        "electrode" | "contact" => egui::Color32::from_rgb(220, 225, 235),
+        "spacer" | "passivation" | "reservoir" | "pocket" => {
+            egui::Color32::from_rgb(170, 120, 230)
+        }
+        _ => egui::Color32::from_rgb(160, 170, 185),
+    }
+}
+
+struct LabDisplayLayer {
+    name: String,
+    material: String,
+    thickness_nm: f64,
+    z_lo: f32,
+    z_hi: f32,
+    color: egui::Color32,
+}
+
+struct LabGeometryDisplay {
+    x_half: f32,
+    y_half: f32,
+    z_min: f32,
+    z_max: f32,
+    layers: Vec<LabDisplayLayer>,
+}
+
+fn lab_geometry_display(geometry: &DeviceGeometry) -> LabGeometryDisplay {
+    let lx = geometry.bounding_box_nm[0].abs().max(1.0) as f32;
+    let ly = geometry.bounding_box_nm[1].abs().max(1.0) as f32;
+    let max_xy = lx.max(ly).max(1e-6);
+    let x_half = 0.5 * lx / max_xy;
+    let y_half = 0.5 * ly / max_xy;
+    let z_half = 0.55;
+
+    // Кусочно-степенное сжатие Z: каждый реальный интервал толщины
+    // отображается пропорционально thickness^0.30, поэтому тонкие
+    // оксид/канальные слои остаются видимыми рядом с массивной подложкой.
+    let mut bounds: Vec<f64> = geometry
+        .layers
+        .iter()
+        .flat_map(|l| [l.z_from_nm, l.z_to_nm])
+        .filter(|z| z.is_finite())
+        .collect();
+    bounds.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    bounds.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
+    if bounds.len() < 2 {
+        bounds = vec![0.0, geometry.total_thickness_nm().max(1.0)];
+    }
+    let mut display_pos = vec![0.0_f32; bounds.len()];
+    for i in 0..bounds.len() - 1 {
+        let w = (bounds[i + 1] - bounds[i]).abs().max(1e-12);
+        display_pos[i + 1] = display_pos[i] + w.powf(0.30) as f32;
+    }
+    let total_display = display_pos.last().copied().unwrap_or(1.0).max(1e-6);
+    let map_z = |z: f64| -> f32 {
+        let s = if z <= bounds[0] {
+            display_pos[0]
+        } else if z >= bounds[bounds.len() - 1] {
+            display_pos[bounds.len() - 1]
+        } else {
+            let mut value = display_pos[0];
+            for i in 0..bounds.len() - 1 {
+                if z >= bounds[i] && z <= bounds[i + 1] {
+                    let span = (bounds[i + 1] - bounds[i]).max(1e-12);
+                    let frac = ((z - bounds[i]) / span).clamp(0.0, 1.0) as f32;
+                    value = display_pos[i] + frac * (display_pos[i + 1] - display_pos[i]);
+                    break;
+                }
+            }
+            value
+        };
+        ((s / total_display) * 2.0 - 1.0) * z_half
+    };
+
+    let mut layers = Vec::with_capacity(geometry.layers.len());
+    let mut z_min = f32::INFINITY;
+    let mut z_max = f32::NEG_INFINITY;
+    for layer in &geometry.layers {
+        let a = map_z(layer.z_from_nm.min(layer.z_to_nm));
+        let b = map_z(layer.z_from_nm.max(layer.z_to_nm));
+        let (mut lo, mut hi) = (a.min(b), a.max(b));
+        if hi - lo < 0.006 {
+            let mid = 0.5 * (lo + hi);
+            lo = mid - 0.003;
+            hi = mid + 0.003;
+        }
+        z_min = z_min.min(lo);
+        z_max = z_max.max(hi);
+        layers.push(LabDisplayLayer {
+            name: layer.name.clone(),
+            material: layer.material.clone(),
+            thickness_nm: layer.thickness_nm,
+            z_lo: lo,
+            z_hi: hi,
+            color: layer_role_color(&layer.role),
+        });
+    }
+    if !z_min.is_finite() || !z_max.is_finite() {
+        z_min = -z_half;
+        z_max = z_half;
+    }
+    LabGeometryDisplay {
+        x_half,
+        y_half,
+        z_min,
+        z_max,
+        layers,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LabProjector {
+    yaw: f32,
+    pitch: f32,
+    scale: f32,
+    center: egui::Pos2,
+}
+
+impl LabProjector {
+    fn project(&self, p: [f32; 3]) -> (egui::Pos2, f32) {
+        let (yaw_sin, yaw_cos) = self.yaw.to_radians().sin_cos();
+        let x1 = p[0] * yaw_cos - p[1] * yaw_sin;
+        let y1 = p[0] * yaw_sin + p[1] * yaw_cos;
+        let (pitch_sin, pitch_cos) = self.pitch.to_radians().sin_cos();
+        let screen_x = self.center.x + x1 * self.scale;
+        let screen_y = self.center.y - (p[2] * pitch_cos - y1 * pitch_sin) * self.scale;
+        let depth = y1 * pitch_cos + p[2] * pitch_sin;
+        (egui::pos2(screen_x, screen_y), depth)
+    }
+}
+
+fn color_with_alpha(color: egui::Color32, alpha: u8) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+}
+
+fn lab_3d_field_ui(
+    ui: &mut egui::Ui,
+    geometry: &DeviceGeometry,
+    fields: &[LabFieldVolume],
+    selected_idx: &mut usize,
+    view: &mut Lab3dView,
+) {
+    ui.heading("3D-модель прибора и распределение поля");
+    if fields.is_empty() {
+        *selected_idx = 0;
+    } else if *selected_idx >= fields.len() {
+        *selected_idx = fields.len() - 1;
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        if fields.is_empty() {
+            ui.label(RichText::new("Нет рассчитанного поля").small());
+        } else {
+            let selected_label = fields
+                .get(*selected_idx)
+                .map(|f| format!("{} [{}]", f.label, f.unit))
+                .unwrap_or_else(|| "—".into());
+            egui::ComboBox::from_id_source("lab_3d_field_combo")
+                .selected_text(selected_label)
+                .show_ui(ui, |ui| {
+                    for (i, field) in fields.iter().enumerate() {
+                        ui.selectable_value(
+                            selected_idx,
+                            i,
+                            format!("{} [{}]", field.label, field.unit),
+                        );
+                    }
+                });
+        }
+        ui.checkbox(&mut view.show_layers, "Слои");
+        ui.checkbox(&mut view.show_field, "Поле");
+        ui.add(egui::Slider::new(&mut view.yaw_deg, -180.0..=180.0).text("поворот"));
+        ui.add(egui::Slider::new(&mut view.pitch_deg, -80.0..=80.0).text("наклон"));
+        ui.add(egui::Slider::new(&mut view.zoom, 0.5..=2.0).text("масштаб"));
+    });
+
+    let desired = egui::vec2(ui.available_width().max(420.0), 470.0);
+    let (response, painter) = ui.allocate_painter(desired, egui::Sense::drag());
+    if response.dragged() {
+        let delta = response.drag_delta();
+        view.yaw_deg = (view.yaw_deg + delta.x * 0.45).clamp(-180.0, 180.0);
+        view.pitch_deg = (view.pitch_deg - delta.y * 0.35).clamp(-80.0, 80.0);
+    }
+    let rect = response.rect;
+    painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(8, 12, 22));
+
+    let display = lab_geometry_display(geometry);
+    let projector = LabProjector {
+        yaw: view.yaw_deg,
+        pitch: view.pitch_deg,
+        scale: (rect.width().min(rect.height()) * 0.44 * view.zoom).max(1.0),
+        center: egui::pos2(rect.center().x, rect.center().y - 12.0),
+    };
+
+    if view.show_layers {
+        let corners = [
+            [-display.x_half, -display.y_half],
+            [display.x_half, -display.y_half],
+            [display.x_half, display.y_half],
+            [-display.x_half, display.y_half],
+        ];
+        let mut faces: Vec<(f32, [egui::Pos2; 4], egui::Color32, egui::Stroke)> = Vec::new();
+        for layer in &display.layers {
+            let lo = layer.z_lo;
+            let hi = layer.z_hi;
+            let pts = [
+                [corners[0][0], corners[0][1], lo],
+                [corners[1][0], corners[1][1], lo],
+                [corners[2][0], corners[2][1], lo],
+                [corners[3][0], corners[3][1], lo],
+                [corners[0][0], corners[0][1], hi],
+                [corners[1][0], corners[1][1], hi],
+                [corners[2][0], corners[2][1], hi],
+                [corners[3][0], corners[3][1], hi],
+            ];
+            let faces_idx = [
+                [0, 1, 2, 3],
+                [4, 5, 6, 7],
+                [0, 1, 5, 4],
+                [1, 2, 6, 5],
+                [2, 3, 7, 6],
+                [3, 0, 4, 7],
+            ];
+            let fill = color_with_alpha(layer.color, 42);
+            let stroke = egui::Stroke::new(1.0_f32, color_with_alpha(layer.color, 210));
+            for idxs in faces_idx {
+                let mut poly = [egui::Pos2::ZERO; 4];
+                let mut depth = 0.0_f32;
+                for (k, &idx) in idxs.iter().enumerate() {
+                    let (pos, d) = projector.project(pts[idx]);
+                    poly[k] = pos;
+                    depth += d;
+                }
+                faces.push((depth * 0.25, poly, fill, stroke));
+            }
+        }
+        faces.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        for (_, poly, fill, stroke) in faces {
+            painter.add(egui::Shape::convex_polygon(poly.to_vec(), fill, stroke));
+        }
+    }
+
+    let selected_field = fields.get(*selected_idx);
+    if view.show_field {
+        if let Some(field) = selected_field {
+            let [nx, ny, nz] = field.shape;
+            let total = field.total_nodes();
+            if total > 0 {
+                let stride = ((total + 5999) / 6000).max(1);
+                let span = (field.max_display - field.min_display).max(1e-12);
+                let mut points: Vec<(egui::Pos2, f32, egui::Color32, f32)> = Vec::new();
+                for idx in (0..total).step_by(stride) {
+                    let ix = idx / (ny * nz);
+                    let rem = idx % (ny * nz);
+                    let iy = rem / nz;
+                    let iz = rem % nz;
+                    let fx = if nx > 1 { ix as f32 / (nx - 1) as f32 } else { 0.5 };
+                    let fy = if ny > 1 { iy as f32 / (ny - 1) as f32 } else { 0.5 };
+                    let fz = if nz > 1 { iz as f32 / (nz - 1) as f32 } else { 0.5 };
+                    let world = [
+                        (fx - 0.5) * 2.0 * display.x_half,
+                        (fy - 0.5) * 2.0 * display.y_half,
+                        display.z_min + fz * (display.z_max - display.z_min),
+                    ];
+                    let (pos, depth) = projector.project(world);
+                    let raw = field.values.get(idx).copied().unwrap_or(0.0);
+                    let t = ((field.display_value(raw) - field.min_display) / span).clamp(0.0, 1.0) as f32;
+                    let color = color_with_alpha(heat_color(t), if ny == 1 { 235 } else { 215 });
+                    let radius = if ny == 1 { 3.2 } else { 2.4 };
+                    points.push((pos, depth, color, radius));
+                }
+                points.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                for (pos, _, color, radius) in points {
+                    painter.circle_filled(pos, radius, color);
+                }
+                if ny == 1 {
+                    let slice = [
+                        [-display.x_half, 0.0, display.z_min],
+                        [display.x_half, 0.0, display.z_min],
+                        [display.x_half, 0.0, display.z_max],
+                        [-display.x_half, 0.0, display.z_max],
+                    ];
+                    let poly: Vec<egui::Pos2> = slice
+                        .iter()
+                        .map(|p| projector.project(*p).0)
+                        .collect();
+                    painter.add(egui::Shape::convex_polygon(
+                        poly,
+                        egui::Color32::TRANSPARENT,
+                        egui::Stroke::new(1.2_f32, egui::Color32::from_rgba_unmultiplied(220, 235, 255, 150)),
+                    ));
+                }
+            }
+        }
+    }
+
+    // Заголовок и легенда.
+    painter.text(
+        egui::pos2(rect.left() + 10.0, rect.top() + 8.0),
+        egui::Align2::LEFT_TOP,
+        format!(
+            "{} · {} слоёв · {:.1}×{:.1}×{:.1} нм",
+            geometry.title,
+            geometry.layers.len(),
+            geometry.bounding_box_nm[0],
+            geometry.bounding_box_nm[1],
+            geometry.bounding_box_nm[2]
+        ),
+        egui::FontId::proportional(11.0),
+        egui::Color32::LIGHT_GRAY,
+    );
+    painter.text(
+        egui::pos2(rect.right() - 10.0, rect.top() + 8.0),
+        egui::Align2::RIGHT_TOP,
+        "X — канал · Y — ширина · Z — стек слоёв (сжатая шкала)",
+        egui::FontId::proportional(10.0),
+        egui::Color32::GRAY,
+    );
+
+    if let Some(field) = selected_field {
+        let [nx, ny, nz] = field.shape;
+        painter.text(
+            egui::pos2(rect.right() - 10.0, rect.top() + 24.0),
+            egui::Align2::RIGHT_TOP,
+            format!(
+                "{} [{}]{} · {}×{}×{} · {}",
+                field.label,
+                field.unit,
+                if field.log_scale { " (log10)" } else { "" },
+                nx,
+                ny,
+                nz,
+                field.backend
+            ),
+            egui::FontId::proportional(10.0),
+            egui::Color32::LIGHT_GRAY,
+        );
+        let bar_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 14.0, rect.bottom() - 24.0),
+            egui::vec2((rect.width() - 28.0 - 150.0).max(70.0), 10.0),
+        );
+        let steps = 56;
+        for s in 0..steps {
+            let t = s as f32 / (steps - 1) as f32;
+            let x0 = bar_rect.left() + bar_rect.width() * t;
+            let x1 = bar_rect.left() + bar_rect.width() * (s + 1) as f32 / steps as f32;
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(x0, bar_rect.top()),
+                    egui::pos2(x1 + 1.0, bar_rect.bottom()),
+                ),
+                0.0,
+                heat_color(t),
+            );
+        }
+        painter.text(
+            egui::pos2(rect.left() + 14.0, rect.bottom() - 28.0),
+            egui::Align2::LEFT_BOTTOM,
+            if field.log_scale {
+                format!("log10({}): {:.3}", field.label, field.min_display)
+            } else {
+                format!("{}: {:.3e} {}", field.label, field.min_display, field.unit)
+            },
+            egui::FontId::monospace(10.0),
+            egui::Color32::LIGHT_GRAY,
+        );
+        painter.text(
+            egui::pos2(bar_rect.right() + 8.0, rect.bottom() - 19.0),
+            egui::Align2::LEFT_CENTER,
+            format!("{:.3e}", field.max_display),
+            egui::FontId::monospace(10.0),
+            egui::Color32::LIGHT_GRAY,
+        );
+    } else {
+        let hint = "Запустите «Тепло (FEM)», «Электрика (FEM)» или «Quantum-Poisson» — поле отобразится на реальной 3D-модели прибора";
+        painter.text(
+            egui::pos2(rect.center().x, rect.bottom() - 20.0),
+            egui::Align2::CENTER_CENTER,
+            hint,
+            egui::FontId::proportional(11.0),
+            egui::Color32::GRAY,
+        );
+    }
+
+    // Легенда слоёв внизу слева (кратко).
+    let mut x = rect.left() + 12.0;
+    let legend_y = rect.bottom() - 44.0;
+    for layer in display.layers.iter().take(8) {
+        let label = format!("{} · {} ({:.1} нм)", layer.name, layer.material, layer.thickness_nm);
+        let width = 10.0 + label.len() as f32 * 5.8;
+        if x + width > rect.right() - 12.0 {
+            break;
+        }
+        painter.rect_filled(
+            egui::Rect::from_min_size(egui::pos2(x, legend_y - 4.0), egui::vec2(8.0, 8.0)),
+            1.0,
+            layer.color,
+        );
+        painter.text(
+            egui::pos2(x + 11.0, legend_y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(9.0),
+            egui::Color32::from_rgb(190, 200, 215),
+        );
+        x += width + 8.0;
+    }
+
+    if let Some(field) = selected_field {
+        ui.label(
+            RichText::new(format!(
+                "{} · {} · узлов {} · {}",
+                field.description,
+                field.label,
+                field.total_nodes(),
+                field.backend
+            ))
+            .small(),
+        );
+    }
+    ui.label(
+        RichText::new(
+            "3D-модель строится по слоям встроенной геометрии прибора; поле накладывается на её объём (Z-ось сжата для видимости тонких слоёв).",
+        )
+        .small(),
+    );
+}
+
 fn geometry_preview_ui(ui: &mut egui::Ui, geometry: &DeviceGeometry) {
     egui::CollapsingHeader::new(format!("Геометрия: {}", geometry.title))
         .default_open(false)
@@ -4844,5 +5459,20 @@ mod tests {
         assert_eq!(demo.id_curve.len(), 25);
         assert!(demo.loss.total.is_finite());
         assert!(demo.jacobian.gm.is_finite());
+    }
+
+    #[test]
+    fn workbench_quantum_auto_scheme_computes_on_cpu_for_small_grid() {
+        let mut app = TspiceWorkbenchApp::default();
+        app.run_quantum().expect("quantum auto solve");
+        assert!(app.error.is_none(), "{:?}", app.error);
+        let plan = app.quantum_plan.clone().expect("quantum plan");
+        assert_eq!(plan.dimension, "2d");
+        assert!(!plan.use_gpu, "малая сетка должна считать на CPU");
+        assert!(plan.reason.contains("Автосхема"), "{}", plan.reason);
+        assert!(app.last_backend.contains("2D"), "{}", app.last_backend);
+        assert!(app.metrics.get("QUANTUM_ITERATIONS").copied().unwrap_or(0.0) > 0.0);
+        assert_eq!(app.metrics.get("QUANTUM_MODE_3D"), Some(&0.0));
+        assert!(!app.plots.is_empty());
     }
 }

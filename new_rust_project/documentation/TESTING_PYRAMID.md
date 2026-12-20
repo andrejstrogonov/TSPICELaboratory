@@ -14,7 +14,7 @@ cargo test --offline -p tspice_solver --lib
 cargo test --offline -p tspice_ui --lib
 ```
 
-Покрытие (`tspice_solver`, 57 тестов):
+Покрытие (`tspice_solver`, 60 тестов):
 
 - `gpu` — доступность wgpu-адаптера, совпадение GPU/CPU ядер поля решётки, плотности
   дефектов, FP64 CSR matvec и 5/7-точечного шаблона; CG на GPU против CPU.
@@ -28,7 +28,9 @@ cargo test --offline -p tspice_ui --lib
 - `system_scan` — тесты положительных ресурсов CPU/памяти и корректности JSON.
 - `compute_control` — рекомендации вычислительного маршрута: распознавание NVIDIA
   RTX 30 (Ampere, 8.6) и RTX 40 (Ada, 8.9), профили GPU-first/FP32-гибрид/CPU-only,
-  согласованность FP64-рекомендаций с shader-f64 и JSON/сводка.
+  согласованность FP64-рекомендаций с shader-f64 и JSON/сводка; автоматический
+  планировщик Quantum-Poisson (2D/3D по семейству, сетка под бюджет ОЗУ, порог узлов
+  для GPU RTX 30/40, CPU-фолбэк без shader-f64).
 - `neural` — U-Net на Rust: соответствие спецификаций Python-схеме, детерминизм
   синтетики, формы forward/backward, проверка градиента конечной разностью,
   обучение с падением loss и held-out метриками, чекпоинты, 3D warm start.
@@ -37,11 +39,13 @@ cargo test --offline -p tspice_ui --lib
 - `verification`, `quantum_poisson`, `memory_state`, `hybrid_runtime`,
   `gradient_comparison` — существующие модули ядра.
 
-Покрытие (`tspice_ui`, 7 тестов): значения по умолчанию (GPU включён, дефекты, решётка,
+Покрытие (`tspice_ui`, 8 тестов): значения по умолчанию (GPU включён, дефекты, решётка,
 сканер ПК, нейросети), цветовая шкала визуализации, сквозные действия UI
 «сгенерировать решётку → записать Parquet → прочитать Parquet → карта дефектов по
 решётке → расчёт дефектов → карта дефектов», действия сканирования ПК, генерации,
-обучения, инференса U-Net и GNN-демо, обработка ошибок при отсутствии предпосылок.
+обучения, инференса U-Net и GNN-демо, автоматический выбор схемы и успешный расчёт
+Quantum-Poisson в лаборатории на CPU для малой сетки, обработка ошибок при отсутствии
+предпосылок.
 
 ## Уровень 2 — интеграционные тесты (public API ядра)
 
@@ -89,6 +93,6 @@ export PATH="$HOME/.cargo/bin:$PATH"
 cargo test --offline --workspace
 ```
 
-Ожидаемый результат: 105 тестов, 0 ошибок (57 unit `tspice_solver` + 7 unit `tspice_ui` +
+Ожидаемый результат: 109 тестов, 0 ошибок (60 unit `tspice_solver` + 8 unit `tspice_ui` +
 22 интеграционных существующих + 5 geometry + 3 lattice/Parquet + 4 defects +
 4 system_scan/neural/control + 3 E2E).

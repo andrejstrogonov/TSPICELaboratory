@@ -52,9 +52,9 @@ pub use defects::{calculate_defects, compute_defect_map, DefectMap, DefectParams
 pub use parquet::{parquet_file_info, read_parquet, write_parquet, ParquetFileInfo, ParquetTable};
 pub use system_scan::{scan_system, CpuInfo, CudaStatus, GpuScanEntry, MemoryInfo, SystemScanReport};
 pub use compute_control::{
-    build_compute_control, classify_nvidia_generation, control_for_system, CalculationKind,
-    CalculationRecommendation, ComputeControlReport, HardwareAssessment, NvidiaGeneration,
-    RecommendedBackend,
+    build_compute_control, classify_nvidia_generation, control_for_system,
+    plan_quantum_execution, CalculationKind, CalculationRecommendation, ComputeControlReport,
+    HardwareAssessment, NvidiaGeneration, QuantumExecutionPlan, RecommendedBackend,
 };
 pub use neural::{
     all_model_specs, create_test_example, evaluate, generate_test_examples, load_checkpoint,

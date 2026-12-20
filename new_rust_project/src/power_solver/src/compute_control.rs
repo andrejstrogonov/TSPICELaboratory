@@ -9,6 +9,7 @@
 
 use serde_json::{json, Value};
 
+use crate::domain::DeviceKind;
 use crate::gpu::GpuAdapterInfo;
 use crate::system_scan::SystemScanReport;
 
@@ -390,6 +391,260 @@ impl ComputeControlReport {
 
     pub fn to_json_string(&self) -> String {
         serde_json::to_string_pretty(&self.to_json()).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Автоматически выбирает схему Quantum-Poisson (2D/3D, сетка, CPU/GPU)
+    /// по ресурсам компьютера из этого отчёта.
+    pub fn plan_quantum(
+        &self,
+        kind: DeviceKind,
+        requested_grid: (usize, usize, usize),
+    ) -> QuantumExecutionPlan {
+        plan_quantum_execution(self, kind, requested_grid)
+    }
+}
+
+/// Автоматически выбранная схема расчёта Quantum-Poisson для лаборатории.
+#[derive(Debug, Clone)]
+pub struct QuantumExecutionPlan {
+    /// "2d" или "3d".
+    pub dimension: &'static str,
+    pub grid_shape: (usize, usize, usize),
+    pub total_nodes: usize,
+    pub use_gpu: bool,
+    pub backend_label: &'static str,
+    pub estimated_memory_mb: f64,
+    /// Порог числа узлов, начиная с которого GPU-путь выгоднее CPU для этой серии GPU.
+    pub gpu_threshold_nodes: usize,
+    pub scheme_label: String,
+    pub reason: String,
+}
+
+impl QuantumExecutionPlan {
+    pub fn is_3d(&self) -> bool {
+        self.dimension == "3d"
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "dimension": self.dimension,
+            "grid_shape": [self.grid_shape.0, self.grid_shape.1, self.grid_shape.2],
+            "total_nodes": self.total_nodes,
+            "use_gpu": self.use_gpu,
+            "backend_label": self.backend_label,
+            "estimated_memory_mb": self.estimated_memory_mb,
+            "gpu_threshold_nodes": self.gpu_threshold_nodes,
+            "scheme_label": self.scheme_label,
+            "reason": self.reason,
+        })
+    }
+}
+
+const QUANTUM_MIN_DIM: usize = 5;
+const QUANTUM_MIN_Y_3D: usize = 3;
+const QUANTUM_MAX_NODES: usize = 300_000;
+/// Консервативная оценка памяти на узел для всех векторов Newton-CG и полей сетки.
+const QUANTUM_BYTES_PER_NODE: f64 = 256.0;
+
+fn quantum_nodes(grid: (usize, usize, usize)) -> usize {
+    grid.0.saturating_mul(grid.1).saturating_mul(grid.2)
+}
+
+fn shrink_quantum_grid(
+    mut grid: (usize, usize, usize),
+    max_nodes: usize,
+) -> (usize, usize, usize) {
+    let (min_x, min_y, min_z) = if grid.1 > 1 {
+        (QUANTUM_MIN_DIM, QUANTUM_MIN_Y_3D, QUANTUM_MIN_DIM)
+    } else {
+        (QUANTUM_MIN_DIM, 1, QUANTUM_MIN_DIM)
+    };
+    let min_nodes = min_x * min_y * min_z;
+    let budget = max_nodes.max(min_nodes);
+    let is_3d = grid.1 > 1;
+
+    for _ in 0..64 {
+        let total = quantum_nodes(grid);
+        if total <= budget {
+            break;
+        }
+        let active_dims = if is_3d { 3.0 } else { 2.0 };
+        let ratio = (budget as f64 / total as f64)
+            .powf(1.0 / active_dims)
+            .clamp(0.05, 0.98);
+        let next = (
+            ((grid.0 as f64 * ratio).floor() as usize).max(min_x),
+            if is_3d {
+                ((grid.1 as f64 * ratio).floor() as usize).max(min_y)
+            } else {
+                1
+            },
+            ((grid.2 as f64 * ratio).floor() as usize).max(min_z),
+        );
+        if next == grid {
+            break;
+        }
+        grid = next;
+    }
+
+    while quantum_nodes(grid) > budget {
+        if grid.0 > min_x && grid.0 >= grid.2 {
+            grid.0 -= 1;
+        } else if grid.2 > min_z {
+            grid.2 -= 1;
+        } else if is_3d && grid.1 > min_y {
+            grid.1 -= 1;
+        } else {
+            break;
+        }
+    }
+    grid
+}
+
+/// Планировщик схемы Quantum-Poisson по ресурсам компьютера.
+///
+/// Правила:
+/// - многозатворные приборы (FinFET/GAA) считаются в 3D, остальные MOS — в 2D-сечении (x–z);
+/// - сетка уменьшается, если выходит за лимит узлов или бюджет доступной ОЗУ;
+/// - GPU wgpu FP64 выбирается только при поддержке `shader-f64`, достаточной VRAM
+///   и размере сетки не меньше порога для поколения (RTX 40 — 8k, RTX 30 — 12k узлов);
+///   на малых сетках накладные расходы обмена с GPU выше выигрыша, поэтому CPU быстрее.
+pub fn plan_quantum_execution(
+    control: &ComputeControlReport,
+    kind: DeviceKind,
+    requested_grid: (usize, usize, usize),
+) -> QuantumExecutionPlan {
+    let assessment = &control.assessment;
+    let is_multigate = matches!(
+        kind,
+        DeviceKind::Finfet | DeviceKind::GaaNanosheet | DeviceKind::GaaNanowire
+    );
+
+    let initial = (
+        requested_grid.0.max(QUANTUM_MIN_DIM),
+        if is_multigate {
+            requested_grid.1.max(QUANTUM_MIN_Y_3D)
+        } else {
+            1
+        },
+        requested_grid.2.max(QUANTUM_MIN_DIM),
+    );
+
+    let ram_budget_bytes = (assessment.ram_available_gb.max(0.125)
+        * 1024.0
+        * 1024.0
+        * 1024.0
+        * 0.35) as f64;
+    let max_nodes_ram = ((ram_budget_bytes / QUANTUM_BYTES_PER_NODE).floor() as usize)
+        .clamp(QUANTUM_MIN_DIM * QUANTUM_MIN_DIM, QUANTUM_MAX_NODES);
+    let fitted = shrink_quantum_grid(initial, max_nodes_ram);
+    let total_nodes = quantum_nodes(fitted);
+    let estimated_memory_mb = total_nodes as f64 * QUANTUM_BYTES_PER_NODE / (1024.0 * 1024.0);
+    let estimated_memory_bytes = total_nodes as f64 * QUANTUM_BYTES_PER_NODE;
+
+    let fp64_gpu_ready = assessment.gpu_runtime_ready
+        && assessment.active_gpu_fp64
+        && control.should_use_gpu(CalculationKind::QuantumPoisson);
+    let gpu_threshold_nodes = if assessment.rtx40 || assessment.nvidia_series == Some(40) {
+        8_000
+    } else if assessment.rtx30 || assessment.nvidia_series == Some(30) {
+        12_000
+    } else {
+        20_000
+    };
+    let vram_budget_bytes = assessment.active_gpu_vram_gb.max(0.0)
+        * 1024.0
+        * 1024.0
+        * 1024.0
+        * 0.5;
+    let fits_vram = estimated_memory_bytes <= vram_budget_bytes;
+    let use_gpu = fp64_gpu_ready && total_nodes >= gpu_threshold_nodes && fits_vram;
+
+    let (nx, ny, nz) = fitted;
+    let grid_label = if ny > 1 {
+        format!("{nx}×{ny}×{nz}")
+    } else {
+        format!("{nx}×{nz} (2D)")
+    };
+    let scheme_kind = if ny > 1 { "3D" } else { "2D" };
+    let backend_label = if use_gpu {
+        "GPU wgpu FP64"
+    } else {
+        "CPU Rust Newton-CG"
+    };
+    let scheme_label = format!(
+        "{scheme_kind} · сетка {grid_label} = {total_nodes} узлов (~{estimated_memory_mb:.2} МБ)"
+    );
+
+    let gpu_desc = assessment.gpu_label();
+    let fp64_desc = if assessment.gpu_runtime_ready && assessment.active_gpu_fp64 {
+        "shader-f64 доступен"
+    } else if assessment.gpu_runtime_ready {
+        "shader-f64 недоступен"
+    } else {
+        "GPU wgpu-адаптер недоступен"
+    };
+    let dimension_desc = if ny > 1 {
+        "3D-область (многозатворный прибор)"
+    } else {
+        "2D-сечение x–z (плоскостной прибор)"
+    };
+    let shrink_note = if fitted != initial {
+        format!(
+            " Сетка уменьшена под бюджет ресурсов: {}×{}×{} → {}×{}×{}.",
+            initial.0, initial.1, initial.2, nx, ny, nz
+        )
+    } else {
+        String::new()
+    };
+
+    let reason = if use_gpu {
+        format!(
+            "Автосхема: {dimension_desc} для {}; {total_nodes} узлов (~{estimated_memory_mb:.2} МБ) ≥ порога GPU {gpu_threshold_nodes} узлов и ≤ бюджета VRAM {:.2} ГБ; выбрана GPU wgpu FP64 ({fp64_desc}). Ресурсы: {} физ./{} лог. ядер CPU, свободно {:.2} ГБ ОЗУ, {gpu_desc}. При OOM — автоматический откат на CPU (NFR-REL-03).{shrink_note}",
+            kind.as_str(),
+            assessment.active_gpu_vram_gb * 0.5,
+            assessment.physical_cores,
+            assessment.logical_cores,
+            assessment.ram_available_gb
+        )
+    } else {
+        let why = if !fp64_gpu_ready {
+            if assessment.gpu_runtime_ready {
+                "FP64-путь GPU недоступен или не рекомендован управляющим модулем".to_string()
+            } else {
+                "GPU wgpu-адаптер недоступен".to_string()
+            }
+        } else if total_nodes < gpu_threshold_nodes {
+            format!(
+                "сетка меньше порога GPU {gpu_threshold_nodes} узлов для данной серии — на CPU быстрее без накладных расходов обмена с GPU"
+            )
+        } else if !fits_vram {
+            format!(
+                "оценка памяти {estimated_memory_mb:.2} МБ превышает доступный бюджет VRAM {:.2} ГБ",
+                assessment.active_gpu_vram_gb * 0.5
+            )
+        } else {
+            "выбрана CPU-схема".to_string()
+        };
+        format!(
+            "Автосхема: {dimension_desc} для {}; {backend_label}: {why}. Ресурсы: {} физ./{} лог. ядер CPU, свободно {:.2} ГБ ОЗУ, {gpu_desc} ({fp64_desc}).{shrink_note}",
+            kind.as_str(),
+            assessment.physical_cores,
+            assessment.logical_cores,
+            assessment.ram_available_gb
+        )
+    };
+
+    QuantumExecutionPlan {
+        dimension: if ny > 1 { "3d" } else { "2d" },
+        grid_shape: fitted,
+        total_nodes,
+        use_gpu,
+        backend_label,
+        estimated_memory_mb,
+        gpu_threshold_nodes,
+        scheme_label,
+        reason,
     }
 }
 
@@ -987,5 +1242,82 @@ mod tests {
             .iter()
             .any(|w| w.contains("Дискретная GPU не обнаружена")));
         assert!(control.summary().contains("CPU-only"));
+    }
+
+    #[test]
+    fn quantum_plan_chooses_2d_cpu_for_small_planar_grid_on_rtx40() {
+        let mut report = base_report();
+        report.gpus.push(gpu_entry(
+            "NVIDIA GeForce RTX 4070 Ti SUPER",
+            16,
+            true,
+            false,
+            true,
+        ));
+        report.cuda.runtime_present = true;
+        report.cuda.initialized = true;
+        report.cuda.device_count = 1;
+        let control = build_compute_control(&report);
+        let plan = control.plan_quantum(DeviceKind::PlanarMosfet, (17, 7, 17));
+        assert_eq!(plan.dimension, "2d");
+        assert_eq!(plan.grid_shape, (17, 1, 17));
+        assert_eq!(plan.total_nodes, 289);
+        assert!(!plan.use_gpu, "малая 2D-сетка должна идти на CPU");
+        assert!(plan.scheme_label.contains("2D"));
+        assert!(plan.backend_label.contains("CPU"));
+        assert!(
+            plan.reason.contains("порога GPU"),
+            "reason was: {}",
+            plan.reason
+        );
+        assert!(plan.reason.contains("RTX 40"), "reason was: {}", plan.reason);
+    }
+
+    #[test]
+    fn quantum_plan_chooses_3d_gpu_for_large_finfet_grid_on_rtx40() {
+        let mut report = base_report();
+        report.gpus.push(gpu_entry(
+            "NVIDIA GeForce RTX 4070 Ti SUPER",
+            16,
+            true,
+            false,
+            true,
+        ));
+        report.cuda.runtime_present = true;
+        report.cuda.initialized = true;
+        report.cuda.device_count = 1;
+        let control = build_compute_control(&report);
+        let plan = control.plan_quantum(DeviceKind::Finfet, (64, 16, 64));
+        assert_eq!(plan.dimension, "3d");
+        assert_eq!(plan.grid_shape, (64, 16, 64));
+        assert!(plan.use_gpu, "крупная 3D-сетка на RTX 40 должна идти на GPU FP64");
+        assert!(plan.reason.contains("GPU wgpu FP64"));
+        assert!(plan.reason.contains("8000"));
+    }
+
+    #[test]
+    fn quantum_plan_falls_back_to_cpu_without_fp64_and_shrinks_large_grid() {
+        let mut report = base_report();
+        report.gpus.push(gpu_entry(
+            "NVIDIA GeForce RTX 3060",
+            12,
+            false,
+            true,
+            false,
+        ));
+        let control = build_compute_control(&report);
+        let plan = control.plan_quantum(DeviceKind::Finfet, (64, 16, 64));
+        assert!(!plan.use_gpu, "без shader-f64 FP64-расчёт должен идти на CPU");
+        assert!(plan.reason.contains("FP64-путь GPU недоступен"));
+
+        let mut low_mem = base_report();
+        low_mem.memory.total_bytes = 32 * 1024 * 1024;
+        low_mem.memory.available_bytes = 32 * 1024 * 1024;
+        low_mem.memory.used_bytes = 0;
+        let low_control = build_compute_control(&low_mem);
+        let small = low_control.plan_quantum(DeviceKind::Finfet, (256, 64, 256));
+        assert!(small.total_nodes < 256 * 64 * 256);
+        assert!(small.reason.contains("Сетка уменьшена"), "reason was: {}", small.reason);
+        assert!(small.grid_shape.0 >= 5 && small.grid_shape.1 >= 3 && small.grid_shape.2 >= 5);
     }
 }
