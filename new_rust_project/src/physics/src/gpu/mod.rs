@@ -434,6 +434,76 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+const WG_PROCESS_ANNEAL_INIT: &str = r#"
+@group(0) @binding(0) var<storage, read> concentration: array<f32>;
+@group(0) @binding(1) var<storage, read> diffusivity: array<f32>;
+@group(0) @binding(2) var<storage, read> params: array<f32>;
+@group(0) @binding(3) var<storage, read_write> coefficients: array<vec4<f32>>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let index = gid.x;
+    let count = arrayLength(&concentration);
+    if (index >= count) { return; }
+    let scale = params[1] / (params[0] * params[0]);
+    var left = 0.0;
+    var right = 0.0;
+    if (index > 0u) {
+        left = 0.5 * (diffusivity[index - 1u] + diffusivity[index]) * scale;
+    }
+    if (index + 1u < count) {
+        right = 0.5 * (diffusivity[index] + diffusivity[index + 1u]) * scale;
+    }
+    coefficients[index] = vec4<f32>(-left, 1.0 + left + right, -right, concentration[index]);
+}
+"#;
+
+const WG_PROCESS_ANNEAL_PCR: &str = r#"
+@group(0) @binding(0) var<storage, read> old_coefficients: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> params: array<u32>;
+@group(0) @binding(2) var<storage, read_write> new_coefficients: array<vec4<f32>>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let index = gid.x;
+    let count = params[0];
+    let stride = params[1];
+    if (index >= count) { return; }
+    let current = old_coefficients[index];
+    var a = current.x;
+    var b = current.y;
+    var c = current.z;
+    var d = current.w;
+    if (index >= stride) {
+        let left = old_coefficients[index - stride];
+        let alpha = -a / left.y;
+        a = alpha * left.x;
+        b = b + alpha * left.z;
+        d = d + alpha * left.w;
+    }
+    if (index + stride < count) {
+        let right = old_coefficients[index + stride];
+        let gamma = -c / right.y;
+        c = gamma * right.z;
+        b = b + gamma * right.x;
+        d = d + gamma * right.w;
+    }
+    new_coefficients[index] = vec4<f32>(a, b, c, d);
+}
+"#;
+
+const WG_PROCESS_ANNEAL_FINISH: &str = r#"
+@group(0) @binding(0) var<storage, read> coefficients: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> solution: array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let index = gid.x;
+    if (index >= arrayLength(&coefficients)) { return; }
+    solution[index] = coefficients[index].w / coefficients[index].y;
+}
+"#;
+
 const WG_DENSITY: &str = r#"
 @group(0) @binding(0) var<storage, read> defects: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read> params_f: array<f32>;
@@ -2926,14 +2996,10 @@ impl GpuRuntime {
         let _guard = self.lock.lock().unwrap_or_else(|error| error.into_inner());
         let params_f = self.storage_buffer("process-bca-parameters", bytemuck_slice(&parameters));
         let params_u = self.storage_buffer("process-bca-uniform", bytemuck_slice(&uniform));
-        let implanted = self.storage_buffer(
-            "process-bca-implanted",
-            bytemuck_slice(&zero_histogram),
-        );
-        let displacements = self.storage_buffer(
-            "process-bca-displacements",
-            bytemuck_slice(&zero_histogram),
-        );
+        let implanted =
+            self.storage_buffer("process-bca-implanted", bytemuck_slice(&zero_histogram));
+        let displacements =
+            self.storage_buffer("process-bca-displacements", bytemuck_slice(&zero_histogram));
         let counts = self.storage_buffer("process-bca-counts", bytemuck_slice(&zero_counts));
         self.run_kernel_multi(
             "process-bca-histories-f32",
@@ -2955,8 +3021,7 @@ impl GpuRuntime {
                 .collect::<Vec<_>>()
         };
         zero_histogram = decode_u32(&self.read_buffer_bytes(&implanted, output_size));
-        let displacement_counts =
-            decode_u32(&self.read_buffer_bytes(&displacements, output_size));
+        let displacement_counts = decode_u32(&self.read_buffer_bytes(&displacements, output_size));
         zero_counts.copy_from_slice(&decode_u32(&self.read_buffer_bytes(&counts, 16)));
         Ok((zero_histogram, displacement_counts, zero_counts))
     }

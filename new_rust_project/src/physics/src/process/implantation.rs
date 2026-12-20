@@ -224,6 +224,79 @@ pub fn simulate_bca(config: &BcaConfig) -> Result<ImplantationProfile, String> {
     })
 }
 
+pub fn simulate_bca_gpu(config: &BcaConfig) -> Result<ImplantationProfile, String> {
+    config.validate()?;
+    let gpu = crate::gpu::GpuRuntime::global()
+        .ok_or_else(|| "GPU недоступен для BCA-имплантации".to_string())?;
+    let dz_m = config.depth_m / config.depth_bins as f64;
+    let screening_m = 0.885_34 * BOHR_RADIUS_M
+        / (f64::from(config.ion_atomic_number).powf(0.23)
+            + f64::from(config.target_atomic_number).powf(0.23));
+    let cross_section_m2 = PI * screening_m * screening_m;
+    let parameters = [
+        config.ion_energy_kev * 1000.0,
+        config.tilt_rad.sin(),
+        config.tilt_rad.cos(),
+        config.azimuth_rad,
+        config.ion_mass_amu,
+        config.target_mass_amu,
+        config.target_atomic_density_m3,
+        config.displacement_energy_ev,
+        config.electronic_stopping_ev_m,
+        config.channeling_strength,
+        config.depth_m,
+        dz_m,
+        screening_m,
+        cross_section_m2,
+        COULOMB_EV_ANGSTROM
+            * f64::from(config.ion_atomic_number)
+            * f64::from(config.target_atomic_number),
+        config.critical_amorphization_dpa,
+    ]
+    .map(|value| value as f32);
+    if parameters.iter().any(|value| !value.is_finite()) {
+        return Err("Параметры BCA не представимы в f32 GPU".into());
+    }
+    let (implanted, displacements, counts) = gpu.bca_histories_f32(
+        parameters,
+        config.seed,
+        config.histories,
+        config.depth_bins,
+        config.max_collisions_per_ion,
+    )?;
+    let dz_cm = dz_m * 100.0;
+    let atomic_density_cm3 = config.target_atomic_density_m3 / 1e6;
+    let mut implanted_dopant_cm3 = Vec::with_capacity(config.depth_bins);
+    let mut vacancy_cm3 = Vec::with_capacity(config.depth_bins);
+    let mut displacements_per_atom = Vec::with_capacity(config.depth_bins);
+    let mut amorphous_fraction = Vec::with_capacity(config.depth_bins);
+    for bin in 0..config.depth_bins {
+        let implanted_dose = implanted[bin] as f64 / config.histories as f64 * config.dose_cm2;
+        let defect_dose = displacements[bin] as f64 / config.histories as f64 * config.dose_cm2;
+        let dopant = implanted_dose / dz_cm;
+        let defect_concentration = defect_dose / dz_cm;
+        let dpa = defect_concentration / atomic_density_cm3;
+        implanted_dopant_cm3.push(dopant);
+        vacancy_cm3.push(defect_concentration);
+        displacements_per_atom.push(dpa);
+        amorphous_fraction.push((dpa / config.critical_amorphization_dpa).clamp(0.0, 1.0));
+    }
+    Ok(ImplantationProfile {
+        depth_centres_m: (0..config.depth_bins)
+            .map(|bin| (bin as f64 + 0.5) * dz_m)
+            .collect(),
+        implanted_dopant_cm3,
+        interstitial_cm3: vacancy_cm3.clone(),
+        vacancy_cm3,
+        displacements_per_atom,
+        amorphous_fraction,
+        reflected_ions: counts[0] as usize,
+        transmitted_ions: counts[1] as usize,
+        stopped_ions: counts[2] as usize,
+        truncated_histories: counts[3] as usize,
+    })
+}
+
 fn scatter_direction(direction: [f64; 3], angle: f64, azimuth: f64) -> [f64; 3] {
     let reference = if direction[2].abs() < 0.9 {
         [0.0, 0.0, 1.0]
@@ -303,5 +376,24 @@ mod tests {
         let mut parameters = config();
         parameters.ion_energy_kev = 0.0;
         assert!(simulate_bca(&parameters).is_err());
+    }
+
+    #[test]
+    fn gpu_bca_keeps_per_history_counts_and_dose_bounded() {
+        if crate::gpu::GpuRuntime::global().is_none() {
+            return;
+        }
+        let parameters = config();
+        let profile = simulate_bca_gpu(&parameters).unwrap();
+        assert_eq!(
+            profile.reflected_ions
+                + profile.transmitted_ions
+                + profile.stopped_ions
+                + profile.truncated_histories,
+            parameters.histories
+        );
+        let integrated_dose = profile.implanted_dopant_cm3.iter().sum::<f64>()
+            * (parameters.depth_m / parameters.depth_bins as f64 * 100.0);
+        assert!(integrated_dose <= parameters.dose_cm2 * (1.0 + 1e-6));
     }
 }
