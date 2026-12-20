@@ -5,6 +5,7 @@ use crate::tcad::{
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Clone, Copy)]
+/// Circuit branch currents are oriented from `from_node` to `to_node`; node 0 is ground.
 pub enum MnaElement {
     Resistor {
         from_node: usize,
@@ -277,6 +278,7 @@ impl MnaCircuit {
                     "MNA получил неконечный ток TCAD".into(),
                 ));
             }
+            // FVM terminal current is positive from the device into the circuit node.
             kcl[node - 1] -= current;
         }
         kcl.extend(branch_equations);

@@ -186,8 +186,9 @@ impl AggregationAmgPreconditioner {
                 "AMG требует ненулевые диагональные элементы".into(),
             ));
         }
-        let coarse_dimension = matrix.dimension.min(128);
-        let group_size = matrix.dimension.div_ceil(coarse_dimension);
+        let target_coarse_dimension = matrix.dimension.min(128);
+        let group_size = matrix.dimension.div_ceil(target_coarse_dimension);
+        let coarse_dimension = matrix.dimension.div_ceil(group_size);
         let aggregate_of = (0..matrix.dimension)
             .map(|index| (index / group_size).min(coarse_dimension - 1))
             .collect::<Vec<_>>();
@@ -294,6 +295,7 @@ fn solve_dense(
     Ok(rhs)
 }
 
+/// Adapter for a trained GNN that maps normalized Newton residuals to corrections.
 pub struct GnnTcadPreconditioner<F>
 where
     F: Fn(&[f32], usize) -> Result<Vec<f32>, String>,
