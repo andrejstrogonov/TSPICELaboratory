@@ -447,6 +447,32 @@ mod tests {
     }
 
     #[test]
+    fn aggregation_amg_handles_a_coarsened_system() {
+        let dimension = 129;
+        let matrix = TcadCsrMatrix::new(
+            dimension,
+            (0..=dimension).collect(),
+            (0..dimension).collect(),
+            (0..dimension)
+                .map(|index| 1.0 + index as f32 / dimension as f32)
+                .collect(),
+        )
+        .unwrap();
+        let rhs = vec![1.0; dimension];
+        let amg = AggregationAmgPreconditioner::build(matrix.clone(), 0.65).unwrap();
+        let correction = amg.apply(&rhs, 0).unwrap();
+        let residual = matrix
+            .multiply(&correction)
+            .iter()
+            .zip(rhs)
+            .map(|(actual, expected)| actual - expected)
+            .map(|value| value * value)
+            .sum::<f32>()
+            .sqrt();
+        assert!(residual < (dimension as f32).sqrt());
+    }
+
+    #[test]
     fn gnn_adapter_checks_prediction_shape_and_values() {
         let preconditioner = GnnTcadPreconditioner::new(|residual: &[f32], _| {
             Ok(residual.iter().map(|value| value * 0.5).collect())
