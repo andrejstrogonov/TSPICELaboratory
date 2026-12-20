@@ -1,27 +1,21 @@
-pub mod compute_control;
-pub mod defect_stochastic;
-pub mod defects;
-pub mod diffusion_anneal;
-pub mod extraction;
+pub mod analysis;
+pub mod crystal;
+pub mod device;
 pub mod fem;
 pub mod gpu;
-pub mod gradient_comparison;
-pub mod hybrid_runtime;
-pub mod implantation;
-pub mod lattice;
-pub mod material_models;
-pub mod mechanics_stress;
-pub mod memory_state;
-pub mod memory_transport;
-pub mod negf;
-pub mod process_ray;
-pub mod process_to_device;
-pub mod quantum_poisson;
-pub mod reduced_pde;
-pub mod system_scan;
+pub mod material;
+pub mod process;
+pub mod quantum;
+pub mod runtime;
 pub mod tcad;
-pub mod tcad_linear;
-pub mod tcad_mna;
-pub mod tcad_trajectory;
-pub mod topography_ls;
-pub mod verification;
+
+pub use analysis::{extraction, gradient_comparison, reduced_pde, verification};
+pub use crystal::lattice;
+pub use device::{memory_state, memory_transport};
+pub use material::{defect_stochastic, defects, material_models};
+pub use process::{
+    diffusion_anneal, implantation, mechanics_stress, process_ray, process_to_device, topography_ls,
+};
+pub use quantum::{negf, quantum_poisson};
+pub use runtime::{compute_control, hybrid_runtime, system_scan};
+pub use tcad::{linear as tcad_linear, mna as tcad_mna, trajectory as tcad_trajectory};

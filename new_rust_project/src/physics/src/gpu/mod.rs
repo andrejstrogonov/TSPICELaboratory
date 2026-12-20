@@ -176,6 +176,264 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+const WG_PROCESS_LEVEL_SET_SEEDS: &str = r#"
+@group(0) @binding(0) var<storage, read> phi: array<f32>;
+@group(0) @binding(1) var<storage, read> dimensions: array<u32>;
+@group(0) @binding(2) var<storage, read> spacing: array<f32>;
+@group(0) @binding(3) var<storage, read_write> distance: array<f32>;
+
+fn stride(axis: u32) -> u32 {
+    if (axis == 0u) { return dimensions[1] * dimensions[2]; }
+    if (axis == 1u) { return dimensions[2]; }
+    return 1u;
+}
+
+fn coordinate(index: u32, axis: u32) -> u32 {
+    if (axis == 0u) { return index / (dimensions[1] * dimensions[2]); }
+    if (axis == 1u) { return (index / dimensions[2]) % dimensions[1]; }
+    return index % dimensions[2];
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let index = gid.x;
+    if (index >= arrayLength(&phi)) { return; }
+    let value = phi[index];
+    if (value == 0.0) {
+        distance[index] = 0.0;
+        return;
+    }
+    var closest = 1e30;
+    for (var axis = 0u; axis < 3u; axis = axis + 1u) {
+        let c = coordinate(index, axis);
+        let s = stride(axis);
+        if (c > 0u) {
+            let other = phi[index - s];
+            if ((other < 0.0) != (value < 0.0)) {
+                let fraction = abs(value) / max(abs(value) + abs(other), 1e-30);
+                closest = min(closest, spacing[axis] * fraction);
+            }
+        }
+        if (c + 1u < dimensions[axis]) {
+            let other = phi[index + s];
+            if ((other < 0.0) != (value < 0.0)) {
+                let fraction = abs(value) / max(abs(value) + abs(other), 1e-30);
+                closest = min(closest, spacing[axis] * fraction);
+            }
+        }
+    }
+    distance[index] = closest;
+}
+"#;
+
+const WG_PROCESS_LEVEL_SET_EIKONAL: &str = r#"
+@group(0) @binding(0) var<storage, read> old_distance: array<f32>;
+@group(0) @binding(1) var<storage, read> dimensions: array<u32>;
+@group(0) @binding(2) var<storage, read> spacing: array<f32>;
+@group(0) @binding(3) var<storage, read_write> new_distance: array<f32>;
+
+fn stride(axis: u32) -> u32 {
+    if (axis == 0u) { return dimensions[1] * dimensions[2]; }
+    if (axis == 1u) { return dimensions[2]; }
+    return 1u;
+}
+
+fn coordinate(index: u32, axis: u32) -> u32 {
+    if (axis == 0u) { return index / (dimensions[1] * dimensions[2]); }
+    if (axis == 1u) { return (index / dimensions[2]) % dimensions[1]; }
+    return index % dimensions[2];
+}
+
+fn solve_eikonal(values_in: array<f32, 3>, steps_in: array<f32, 3>, count: u32) -> f32 {
+    var values = values_in;
+    var steps = steps_in;
+    for (var i = 0u; i < count; i = i + 1u) {
+        for (var j = i + 1u; j < count; j = j + 1u) {
+            if (values[j] < values[i]) {
+                let old_value = values[i];
+                let old_step = steps[i];
+                values[i] = values[j];
+                steps[i] = steps[j];
+                values[j] = old_value;
+                steps[j] = old_step;
+            }
+        }
+    }
+    var candidate = 1e30;
+    for (var used = 1u; used <= count; used = used + 1u) {
+        var a = 0.0;
+        var b = 0.0;
+        var c = -1.0;
+        for (var axis = 0u; axis < used; axis = axis + 1u) {
+            let inverse_h2 = 1.0 / (steps[axis] * steps[axis]);
+            a = a + inverse_h2;
+            b = b - 2.0 * values[axis] * inverse_h2;
+            c = c + values[axis] * values[axis] * inverse_h2;
+        }
+        let discriminant = max(b * b - 4.0 * a * c, 0.0);
+        candidate = (-b + sqrt(discriminant)) / (2.0 * a);
+        if (used == count) { break; }
+        if (candidate <= values[used]) { break; }
+    }
+    return candidate;
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let index = gid.x;
+    if (index >= arrayLength(&old_distance)) { return; }
+    var axis_values: array<f32, 3>;
+    var axis_steps: array<f32, 3>;
+    var count = 0u;
+    for (var axis = 0u; axis < 3u; axis = axis + 1u) {
+        let c = coordinate(index, axis);
+        let s = stride(axis);
+        var best = 1e30;
+        if (c > 0u) { best = min(best, old_distance[index - s]); }
+        if (c + 1u < dimensions[axis]) { best = min(best, old_distance[index + s]); }
+        if (best < 1e29) {
+            axis_values[count] = best;
+            axis_steps[count] = spacing[axis];
+            count = count + 1u;
+        }
+    }
+    let current = old_distance[index];
+    if (current == 0.0 || count == 0u) {
+        new_distance[index] = current;
+        return;
+    }
+    let candidate = solve_eikonal(axis_values, axis_steps, count);
+    new_distance[index] = min(current, candidate);
+}
+"#;
+
+const WG_PROCESS_LEVEL_SET_SIGN: &str = r#"
+@group(0) @binding(0) var<storage, read> phi: array<f32>;
+@group(0) @binding(1) var<storage, read> distance: array<f32>;
+@group(0) @binding(2) var<storage, read_write> signed_distance: array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let index = gid.x;
+    if (index >= arrayLength(&phi)) { return; }
+    let sign = select(1.0, -1.0, phi[index] < 0.0);
+    signed_distance[index] = sign * distance[index];
+}
+"#;
+
+const WG_PROCESS_BCA_HISTORIES: &str = r#"
+@group(0) @binding(0) var<storage, read> params_f: array<f32>;
+@group(0) @binding(1) var<storage, read> params_u: array<u32>;
+@group(0) @binding(2) var<storage, read_write> implanted: array<atomic<u32>>;
+@group(0) @binding(3) var<storage, read_write> displacements: array<atomic<u32>>;
+@group(0) @binding(4) var<storage, read_write> counts: array<atomic<u32>>;
+
+fn next_random(state: u32) -> u32 {
+    var value = state;
+    value = value ^ (value << 13u);
+    value = value ^ (value >> 17u);
+    value = value ^ (value << 5u);
+    return value;
+}
+
+fn uniform01(value: u32) -> f32 {
+    return (f32(value) + 0.5) / 4294967296.0;
+}
+
+fn scatter_direction(direction: vec3<f32>, angle: f32, azimuth: f32) -> vec3<f32> {
+    var reference = vec3<f32>(0.0, 0.0, 1.0);
+    if (abs(direction.z) >= 0.9) { reference = vec3<f32>(1.0, 0.0, 0.0); }
+    let transverse = normalize(cross(direction, reference));
+    let binormal = cross(direction, transverse);
+    return normalize(direction * cos(angle)
+        + sin(angle) * (transverse * cos(azimuth) + binormal * sin(azimuth)));
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let ion = gid.x;
+    let histories = params_u[1];
+    if (ion >= histories) { return; }
+    let depth_bins = params_u[2];
+    let max_collisions = params_u[3];
+    var random_state = params_u[0] ^ (ion * 2654435761u) ^ 2246822519u;
+    if (random_state == 0u) { random_state = 3266489917u; }
+    var position = vec3<f32>(0.0, 0.0, 0.0);
+    let tilt_sine = params_f[1];
+    var direction = vec3<f32>(
+        tilt_sine * cos(params_f[3]),
+        tilt_sine * sin(params_f[3]),
+        params_f[2]
+    );
+    var energy = params_f[0];
+    var terminated = false;
+    for (var collision = 0u; collision < max_collisions; collision = collision + 1u) {
+        if (energy <= params_f[7]) {
+            if (position.z >= 0.0 && position.z < params_f[10]) {
+                let bin = min(u32(position.z / params_f[11]), depth_bins - 1u);
+                atomicAdd(&implanted[bin], 1u);
+                atomicAdd(&counts[2], 1u);
+            } else if (position.z < 0.0) {
+                atomicAdd(&counts[0], 1u);
+            } else {
+                atomicAdd(&counts[1], 1u);
+            }
+            terminated = true;
+            break;
+        }
+        let alignment = direction.z * direction.z;
+        let channeling = 1.0 + params_f[9] * alignment;
+        let mean_free_path = channeling / (params_f[6] * params_f[13]);
+        random_state = next_random(random_state);
+        let free_path = -mean_free_path * log(uniform01(random_state));
+        let next_position = position + direction * free_path;
+        if (next_position.z < 0.0) {
+            atomicAdd(&counts[0], 1u);
+            terminated = true;
+            break;
+        }
+        if (next_position.z >= params_f[10]) {
+            atomicAdd(&counts[1], 1u);
+            terminated = true;
+            break;
+        }
+        energy = max(energy - params_f[8] * free_path, 0.0);
+        position = next_position;
+        if (energy <= params_f[7]) { continue; }
+        random_state = next_random(random_state);
+        let impact = params_f[12] * sqrt(uniform01(random_state));
+        let impact_angstrom = (impact + params_f[12]) * 1e10;
+        let screened_potential = params_f[14] / impact_angstrom * exp(-impact / params_f[12]);
+        let angle = 2.0 * atan(screened_potential / (2.0 * max(energy, 1e-9)));
+        let mass_sum = params_f[4] + params_f[5];
+        let mass_factor = 4.0 * params_f[4] * params_f[5] / (mass_sum * mass_sum);
+        let recoil = min(
+            mass_factor * energy * pow(sin(0.5 * angle), 2.0),
+            energy
+        );
+        energy = max(energy - recoil, 0.0);
+        if (recoil >= 2.0 * params_f[7]) {
+            let pairs = max(floor(0.8 * recoil / (2.0 * params_f[7])), 1.0);
+            let bin = min(u32(position.z / params_f[11]), depth_bins - 1u);
+            atomicAdd(&displacements[bin], u32(pairs));
+        }
+        random_state = next_random(random_state);
+        direction = scatter_direction(
+            direction,
+            angle,
+            uniform01(random_state) * 6.283185307179586
+        );
+    }
+    if (!terminated) {
+        atomicAdd(&counts[3], 1u);
+        if (position.z >= 0.0 && position.z < params_f[10]) {
+            let bin = min(u32(position.z / params_f[11]), depth_bins - 1u);
+            atomicAdd(&implanted[bin], 1u);
+        }
+    }
+}
+"#;
+
 const WG_DENSITY: &str = r#"
 @group(0) @binding(0) var<storage, read> defects: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read> params_f: array<f32>;
@@ -448,15 +706,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
-const WG_MEMORY_PROFILE_F32: &str = include_str!("../shaders/memory_transport.wgsl");
-const WG_MEMORY_EXPAND_F32: &str = include_str!("../shaders/memory_expand.wgsl");
-const WG_TCAD_FVM_RESIDUAL_F32: &str = include_str!("../shaders/tcad_fvm_residual.wgsl");
-const WG_TCAD_AMR_INDICATOR_F32: &str = include_str!("../shaders/tcad_amr_indicator.wgsl");
-const WG_TCAD_DENSE_SOLVE_F32: &str = include_str!("../shaders/tcad_dense_solve.wgsl");
-const WG_TCAD_JACOBIAN_FD_F32: &str = include_str!("../shaders/tcad_jacobian_fd.wgsl");
-const WG_TCAD_NORM_INF_F32: &str = include_str!("../shaders/tcad_norm_inf.wgsl");
-const WG_TCAD_NEWTON_UPDATE_F32: &str = include_str!("../shaders/tcad_newton_update.wgsl");
-const WG_TCAD_MIXED_MODE_KCL_F32: &str = include_str!("../shaders/tcad_mixed_mode_kcl.wgsl");
+const WG_MEMORY_PROFILE_F32: &str = include_str!("../../shaders/memory_transport.wgsl");
+const WG_MEMORY_EXPAND_F32: &str = include_str!("../../shaders/memory_expand.wgsl");
+const WG_TCAD_FVM_RESIDUAL_F32: &str = include_str!("../../shaders/tcad_fvm_residual.wgsl");
+const WG_TCAD_AMR_INDICATOR_F32: &str = include_str!("../../shaders/tcad_amr_indicator.wgsl");
+const WG_TCAD_DENSE_SOLVE_F32: &str = include_str!("../../shaders/tcad_dense_solve.wgsl");
+const WG_TCAD_JACOBIAN_FD_F32: &str = include_str!("../../shaders/tcad_jacobian_fd.wgsl");
+const WG_TCAD_NORM_INF_F32: &str = include_str!("../../shaders/tcad_norm_inf.wgsl");
+const WG_TCAD_NEWTON_UPDATE_F32: &str = include_str!("../../shaders/tcad_newton_update.wgsl");
+const WG_TCAD_MIXED_MODE_KCL_F32: &str = include_str!("../../shaders/tcad_mixed_mode_kcl.wgsl");
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GpuAdapterInfo {
@@ -2371,6 +2629,337 @@ impl GpuRuntime {
         }
         Ok(output.into_iter().map(f64::from).collect())
     }
+
+    pub fn reinitialize_level_set_eikonal_f32(
+        &self,
+        dimensions: [usize; 3],
+        spacing_m: [f64; 3],
+        signed_distance_m: &[f64],
+    ) -> Result<Vec<f64>, String> {
+        let total = dimensions
+            .iter()
+            .try_fold(1usize, |count, size| count.checked_mul(*size))
+            .ok_or_else(|| "Размер level set превышает предел GPU".to_string())?;
+        if dimensions
+            .iter()
+            .any(|size| *size < 2 || *size > u32::MAX as usize)
+            || total > u32::MAX as usize
+            || total != signed_distance_m.len()
+            || spacing_m
+                .iter()
+                .any(|value| !value.is_finite() || *value <= 0.0)
+            || signed_distance_m
+                .iter()
+                .any(|value| !value.is_finite() || value.abs() > f32::MAX as f64)
+        {
+            return Err("Некорректные данные GPU Eikonal reinitialization".into());
+        }
+        let max_buffer_bytes = self.device.limits().max_storage_buffer_binding_size as usize;
+        if total
+            .checked_mul(std::mem::size_of::<f32>())
+            .is_none_or(|bytes| bytes > max_buffer_bytes)
+        {
+            return Err("Сетка level set превышает лимит GPU storage buffer".into());
+        }
+        let mut has_interface = signed_distance_m.iter().any(|value| *value == 0.0);
+        for x in 0..dimensions[0] {
+            for y in 0..dimensions[1] {
+                for z in 0..dimensions[2] {
+                    let index = (x * dimensions[1] + y) * dimensions[2] + z;
+                    let coordinate = [x, y, z];
+                    for axis in 0..3 {
+                        if coordinate[axis] + 1 >= dimensions[axis] {
+                            continue;
+                        }
+                        let mut neighbour = coordinate;
+                        neighbour[axis] += 1;
+                        let adjacent = (neighbour[0] * dimensions[1] + neighbour[1])
+                            * dimensions[2]
+                            + neighbour[2];
+                        if signed_distance_m[index].is_sign_negative()
+                            != signed_distance_m[adjacent].is_sign_negative()
+                        {
+                            has_interface = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !has_interface {
+            return Err("Level set не содержит пересечения с нулевым уровнем".into());
+        }
+
+        let phi: Vec<f32> = signed_distance_m
+            .iter()
+            .map(|value| *value as f32)
+            .collect();
+        let dims = dimensions.map(|size| size as u32);
+        let spacing = spacing_m.map(|value| value as f32);
+        if spacing
+            .iter()
+            .any(|value| !value.is_finite() || *value <= 0.0)
+        {
+            return Err("Шаг сетки не представим в f32 GPU".into());
+        }
+        let iterations = dimensions.iter().sum::<usize>() + 2;
+        let workgroups = ((total + 63) / 64) as u32;
+        let _guard = self.lock.lock().unwrap_or_else(|error| error.into_inner());
+        let phi_buffer = self.storage_buffer("process-eikonal-phi", bytemuck_slice(&phi));
+        let dims_buffer = self.storage_buffer("process-eikonal-dimensions", bytemuck_slice(&dims));
+        let spacing_buffer =
+            self.storage_buffer("process-eikonal-spacing", bytemuck_slice(&spacing));
+        let buffer_bytes = vec![0u8; total * std::mem::size_of::<f32>()];
+        let seed_buffer = self.create_buffer(
+            "process-eikonal-seeds",
+            &buffer_bytes,
+            wgpu::BufferUsages::STORAGE,
+        );
+        let scratch_buffer = self.create_buffer(
+            "process-eikonal-scratch",
+            &buffer_bytes,
+            wgpu::BufferUsages::STORAGE,
+        );
+        self.run_kernel(
+            "process-level-set-interface-seeds",
+            WG_PROCESS_LEVEL_SET_SEEDS,
+            &[
+                (0, &phi_buffer),
+                (1, &dims_buffer),
+                (2, &spacing_buffer),
+                (3, &seed_buffer),
+            ],
+            3,
+            workgroups,
+        );
+
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("process-level-set-eikonal"),
+                source: wgpu::ShaderSource::Wgsl(WG_PROCESS_LEVEL_SET_EIKONAL.into()),
+            });
+        let layout = self
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("process-level-set-eikonal-layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let pipeline_layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("process-level-set-eikonal-pipeline-layout"),
+                bind_group_layouts: &[&layout],
+                push_constant_ranges: &[],
+            });
+        let pipeline = self
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("process-level-set-eikonal-pipeline"),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: "main",
+            });
+        let make_group = |label: &'static str, source: &wgpu::Buffer, target: &wgpu::Buffer| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: source.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: dims_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: spacing_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: target.as_entire_binding(),
+                    },
+                ],
+            })
+        };
+        let forward_group = make_group("process-eikonal-forward", &seed_buffer, &scratch_buffer);
+        let reverse_group = make_group("process-eikonal-reverse", &scratch_buffer, &seed_buffer);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("process-level-set-eikonal-encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("process-level-set-eikonal-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipeline);
+            for iteration in 0..iterations {
+                pass.set_bind_group(
+                    0,
+                    if iteration % 2 == 0 {
+                        &forward_group
+                    } else {
+                        &reverse_group
+                    },
+                    &[],
+                );
+                pass.dispatch_workgroups(workgroups, 1, 1);
+            }
+        }
+        self.queue.submit(Some(encoder.finish()));
+        let distance_buffer = if iterations % 2 == 0 {
+            &seed_buffer
+        } else {
+            &scratch_buffer
+        };
+        let signed_buffer = self.create_buffer(
+            "process-eikonal-signed-output",
+            &buffer_bytes,
+            wgpu::BufferUsages::STORAGE,
+        );
+        self.run_kernel(
+            "process-level-set-restore-sign",
+            WG_PROCESS_LEVEL_SET_SIGN,
+            &[(0, &phi_buffer), (1, distance_buffer), (2, &signed_buffer)],
+            2,
+            workgroups,
+        );
+        let bytes = self.read_buffer_bytes(&signed_buffer, total * 4);
+        let output: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            .collect();
+        if output.iter().any(|value| !value.is_finite()) {
+            return Err("GPU Eikonal solver вернул не конечное поле".into());
+        }
+        Ok(output.into_iter().map(f64::from).collect())
+    }
+
+    pub fn bca_histories_f32(
+        &self,
+        parameters: [f32; 16],
+        seed: u64,
+        histories: usize,
+        depth_bins: usize,
+        max_collisions_per_ion: usize,
+    ) -> Result<(Vec<u32>, Vec<u32>, [u32; 4]), String> {
+        if histories == 0
+            || histories > u32::MAX as usize
+            || depth_bins == 0
+            || depth_bins > u32::MAX as usize
+            || max_collisions_per_ion == 0
+            || max_collisions_per_ion > u32::MAX as usize
+            || parameters.iter().any(|value| !value.is_finite())
+            || [
+                parameters[4],
+                parameters[5],
+                parameters[6],
+                parameters[7],
+                parameters[10],
+                parameters[11],
+                parameters[12],
+                parameters[13],
+            ]
+            .iter()
+            .any(|value| *value <= 0.0)
+        {
+            return Err("Некорректные GPU BCA параметры".into());
+        }
+        let output_size = depth_bins
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| "BCA depth bins exceed GPU buffer limits".to_string())?;
+        if output_size > self.device.limits().max_storage_buffer_binding_size as usize {
+            return Err("BCA histogram exceeds GPU storage buffer limit".into());
+        }
+        let uniform = [
+            seed as u32,
+            histories as u32,
+            depth_bins as u32,
+            max_collisions_per_ion as u32,
+        ];
+        let mut zero_histogram = vec![0u32; depth_bins];
+        let mut zero_counts = [0u32; 4];
+        let _guard = self.lock.lock().unwrap_or_else(|error| error.into_inner());
+        let params_f = self.storage_buffer("process-bca-parameters", bytemuck_slice(&parameters));
+        let params_u = self.storage_buffer("process-bca-uniform", bytemuck_slice(&uniform));
+        let implanted = self.storage_buffer(
+            "process-bca-implanted",
+            bytemuck_slice(&zero_histogram),
+        );
+        let displacements = self.storage_buffer(
+            "process-bca-displacements",
+            bytemuck_slice(&zero_histogram),
+        );
+        let counts = self.storage_buffer("process-bca-counts", bytemuck_slice(&zero_counts));
+        self.run_kernel_multi(
+            "process-bca-histories-f32",
+            WG_PROCESS_BCA_HISTORIES,
+            &[
+                (0, &params_f),
+                (1, &params_u),
+                (2, &implanted),
+                (3, &displacements),
+                (4, &counts),
+            ],
+            &[2, 3, 4],
+            ((histories + 63) / 64) as u32,
+        );
+        let decode_u32 = |bytes: &[u8]| {
+            bytes
+                .chunks_exact(4)
+                .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                .collect::<Vec<_>>()
+        };
+        zero_histogram = decode_u32(&self.read_buffer_bytes(&implanted, output_size));
+        let displacement_counts =
+            decode_u32(&self.read_buffer_bytes(&displacements, output_size));
+        zero_counts.copy_from_slice(&decode_u32(&self.read_buffer_bytes(&counts, 16)));
+        Ok((zero_histogram, displacement_counts, zero_counts))
+    }
 }
 
 fn estimate_vram_bytes(info: &wgpu::AdapterInfo, adapter: &wgpu::Adapter) -> u64 {
@@ -2549,6 +3138,29 @@ mod tests {
         let center = (2 * dimensions[1] + 2) * dimensions[2] + 2;
         let expected_delta = -speed * dt * 14.0f64.sqrt();
         assert!(((output[center] - phi[center]) - expected_delta).abs() < 1e-15);
+    }
+
+    #[test]
+    fn gpu_eikonal_reinitialization_recovers_a_planar_distance_field() {
+        let Some(gpu) = GpuRuntime::global() else {
+            return;
+        };
+        let dimensions = [7, 5, 5];
+        let spacing = [1e-9; 3];
+        let phi = (0..dimensions[0])
+            .flat_map(|x| {
+                (0..dimensions[1]).flat_map(move |_| {
+                    (0..dimensions[2]).map(move |_| (x as f64 - 3.2) * spacing[0])
+                })
+            })
+            .collect::<Vec<_>>();
+        let distance = gpu
+            .reinitialize_level_set_eikonal_f32(dimensions, spacing, &phi)
+            .unwrap();
+        let first = (0 * dimensions[1] + 2) * dimensions[2] + 2;
+        let last = (6 * dimensions[1] + 2) * dimensions[2] + 2;
+        assert!((distance[first] + 3.2e-9).abs() < 2e-15);
+        assert!((distance[last] - 2.8e-9).abs() < 2e-15);
     }
 
     #[test]

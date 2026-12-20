@@ -1,5 +1,9 @@
 //! Device-independent finite-volume TCAD problem description.
 
+pub mod linear;
+pub mod mna;
+pub mod trajectory;
+
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

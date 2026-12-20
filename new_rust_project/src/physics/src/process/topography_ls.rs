@@ -264,7 +264,25 @@ impl SparseFieldLevelSet {
             &self.signed_distance_m,
             normal_velocity_m_s,
         )?;
-        self.reinitialize_fast_marching()
+        self.signed_distance_m = gpu.reinitialize_level_set_eikonal_f32(
+            self.grid.shape,
+            self.grid.spacing_m,
+            &self.signed_distance_m,
+        )?;
+        let band_width_m = self.band_width_cells as f64
+            * self
+                .grid
+                .spacing_m
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min);
+        self.active_indices = self
+            .signed_distance_m
+            .iter()
+            .enumerate()
+            .filter_map(|(index, value)| (value.abs() <= band_width_m).then_some(index))
+            .collect();
+        Ok(())
     }
 
     pub fn volume_m3(&self) -> f64 {
