@@ -11,4 +11,5 @@ pub mod memory_transport;
 pub mod quantum_poisson;
 pub mod reduced_pde;
 pub mod system_scan;
+pub mod tcad;
 pub mod verification;

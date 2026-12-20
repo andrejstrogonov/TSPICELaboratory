@@ -329,6 +329,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 const WG_MEMORY_PROFILE_F32: &str = include_str!("../shaders/memory_transport.wgsl");
 const WG_MEMORY_EXPAND_F32: &str = include_str!("../shaders/memory_expand.wgsl");
+const WG_TCAD_FVM_RESIDUAL_F32: &str = include_str!("../shaders/tcad_fvm_residual.wgsl");
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GpuAdapterInfo {
@@ -1171,6 +1172,329 @@ impl GpuRuntime {
             profile_b,
             volume_a,
             volume_b,
+        })
+    }
+
+    pub fn tcad_fvm_residual_f32(
+        &self,
+        problem: &crate::tcad::TcadProblem,
+        state: &crate::tcad::TcadState,
+        step: &crate::tcad::TcadStep,
+    ) -> Result<crate::tcad::TcadResidual, crate::tcad::TcadError> {
+        use crate::tcad::{BoundaryCondition, SpeciesKind, TcadError, TransportModel};
+
+        let cells = problem.mesh.cell_volumes_m3.len();
+        let faces = problem.mesh.faces.len();
+        let species_count = problem.species.len();
+        let equation_stride = species_count + 2;
+        if [cells, faces, species_count]
+            .iter()
+            .any(|&value| value > u32::MAX as usize)
+            || cells
+                .checked_mul(equation_stride)
+                .and_then(|values| values.checked_mul(4))
+                .is_none()
+        {
+            return Err(TcadError::Gpu(
+                "Размер TCAD-системы превышает пределы GPU".into(),
+            ));
+        }
+
+        let mut face_cells = Vec::with_capacity(faces);
+        let mut face_area_distance = Vec::with_capacity(faces);
+        let mut face_neighbour_distance = Vec::with_capacity(faces);
+        let mut face_bc_kind = Vec::with_capacity(faces);
+        let mut face_bc_params = Vec::with_capacity(faces);
+        let mut face_bc_density = Vec::with_capacity(faces * species_count);
+        for face in &problem.mesh.faces {
+            face_cells.push([face.owner, face.neighbour.unwrap_or(u32::MAX)]);
+            face_area_distance.push([
+                face.area_normal_m2[0],
+                face.area_normal_m2[1],
+                face.area_normal_m2[2],
+                face.owner_distance_m,
+            ]);
+            face_neighbour_distance.push(face.neighbour_distance_m);
+            let mut kind = 0u32;
+            let mut params = [0.0f32; 4];
+            let mut densities = vec![0.0f32; species_count];
+            if let Some(boundary_id) = face.boundary_id {
+                match problem.boundaries.get(&boundary_id).ok_or_else(|| {
+                    TcadError::InvalidModel(format!("Не задано граничное условие {boundary_id}"))
+                })? {
+                    BoundaryCondition::OhmicContact {
+                        potential_v,
+                        species_density_m3,
+                    } => {
+                        kind = 1;
+                        params[0] = *potential_v;
+                        densities.copy_from_slice(species_density_m3);
+                    }
+                    BoundaryCondition::SchottkyContact {
+                        potential_v,
+                        barrier_height_ev,
+                        image_force_lowering,
+                        vacancy_barrier_coefficient_ev,
+                        species_density_m3,
+                    } => {
+                        kind = if *image_force_lowering { 3 } else { 2 };
+                        params[0] = *potential_v;
+                        params[1] = *barrier_height_ev;
+                        params[2] = *vacancy_barrier_coefficient_ev;
+                        densities.copy_from_slice(species_density_m3);
+                    }
+                    BoundaryCondition::BlockingIons => kind = 4,
+                    BoundaryCondition::ReactiveIon {
+                        species_index,
+                        surface_rate_m_s,
+                        equilibrium_density_m3,
+                    } => {
+                        kind = 5;
+                        params[0] = *species_index as f32;
+                        params[1] = *surface_rate_m_s;
+                        params[2] = *equilibrium_density_m3;
+                    }
+                    BoundaryCondition::ThermalDirichlet { temperature_k } => {
+                        kind = 6;
+                        params[0] = *temperature_k;
+                    }
+                }
+            }
+            face_bc_kind.push(kind);
+            face_bc_params.push(params);
+            face_bc_density.extend(densities);
+        }
+
+        let mut dielectric_rows = Vec::with_capacity(cells * 3);
+        let mut fixed_charge = Vec::with_capacity(cells);
+        let mut cell_temperature = Vec::with_capacity(cells);
+        let mut thermal_conductivity = Vec::with_capacity(cells);
+        let mut volumetric_heat_capacity = Vec::with_capacity(cells);
+        for (index, material) in problem.cell_materials.iter().enumerate() {
+            for row in material.dielectric.relative_permittivity {
+                dielectric_rows.push([row[0], row[1], row[2], 0.0]);
+            }
+            fixed_charge.push(material.fixed_charge_c_m3);
+            thermal_conductivity.push(material.thermal_conductivity_w_mk);
+            volumetric_heat_capacity.push(material.volumetric_heat_capacity_j_m3k);
+            cell_temperature.push([
+                state.lattice_temperature_k[index],
+                state.electron_temperature_k[index],
+                state.hole_temperature_k[index],
+                0.0,
+            ]);
+        }
+        let cell_face_offsets = &problem.mesh.cell_face_offsets;
+        let cell_face_refs = &problem.mesh.cell_face_refs;
+        let cell_volume = &problem.mesh.cell_volumes_m3;
+        let potential = &state.potential_v;
+        let species_data: Vec<[f32; 4]> = problem
+            .species
+            .iter()
+            .map(|species| {
+                let kind = match species.kind {
+                    SpeciesKind::Electron => 0.0,
+                    SpeciesKind::Hole => 1.0,
+                    SpeciesKind::Ion => 2.0,
+                };
+                [
+                    species.charge_number as f32,
+                    species.diffusion_m2_s,
+                    kind,
+                    species.quantum_effective_mass_kg.unwrap_or(0.0),
+                ]
+            })
+            .collect();
+        let species_model_data: Vec<[f32; 8]> = problem
+            .species
+            .iter()
+            .map(|species| match species.model {
+                TransportModel::DriftDiffusion {
+                    reference_mobility_m2_vs,
+                    field_saturation_v_m,
+                    doping_degradation_m3,
+                    surface_scattering,
+                    defect_scattering,
+                } => [
+                    0.0,
+                    reference_mobility_m2_vs,
+                    field_saturation_v_m,
+                    doping_degradation_m3,
+                    surface_scattering,
+                    defect_scattering,
+                    0.0,
+                    0.0,
+                ],
+                TransportModel::MottVariableRangeHopping {
+                    localization_length_m,
+                    characteristic_temperature_k,
+                    prefactor_s_m,
+                } => [
+                    1.0,
+                    localization_length_m,
+                    characteristic_temperature_k,
+                    prefactor_s_m,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                ],
+                TransportModel::PooleFrenkel {
+                    zero_field_conductivity_s_m,
+                    field_coefficient_sqrt_m_v,
+                } => [
+                    2.0,
+                    zero_field_conductivity_s_m,
+                    field_coefficient_sqrt_m_v,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                ],
+                TransportModel::MottGurneyIonic {
+                    attempt_mobility_m2_vs,
+                    activation_energy_ev,
+                    field_coefficient_m_v,
+                } => [
+                    3.0,
+                    attempt_mobility_m2_vs,
+                    activation_energy_ev,
+                    field_coefficient_m_v,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                ],
+            })
+            .collect();
+        let flatten_species = |fields: &[Vec<f32>]| -> Vec<f32> {
+            fields
+                .iter()
+                .flat_map(|field| field.iter().copied())
+                .collect()
+        };
+        let density = flatten_species(&state.species_density_m3);
+        let previous_density = flatten_species(&step.previous_species_density_m3);
+        let source = flatten_species(&step.species_sources_m3_s);
+        let mut mesh_u = Vec::new();
+        let mut params_u = vec![0u32; 26];
+        params_u[0] = cells as u32;
+        params_u[1] = faces as u32;
+        params_u[2] = species_count as u32;
+        params_u[3] = step.duration_s.to_bits();
+        params_u[4] = mesh_u.len() as u32;
+        mesh_u.extend_from_slice(cell_face_offsets);
+        params_u[5] = mesh_u.len() as u32;
+        mesh_u.extend(cell_face_refs.iter().map(|reference| *reference as u32));
+        params_u[6] = mesh_u.len() as u32;
+        mesh_u.extend(face_cells.iter().flatten().copied());
+        params_u[7] = mesh_u.len() as u32;
+        mesh_u.extend_from_slice(&face_bc_kind);
+
+        let flatten_vec4 = |fields: &[[f32; 4]]| -> Vec<f32> {
+            fields
+                .iter()
+                .flat_map(|field| field.iter().copied())
+                .collect()
+        };
+        let face_geometry = flatten_vec4(&face_area_distance);
+        let face_boundary_params = flatten_vec4(&face_bc_params);
+        let dielectric_data = flatten_vec4(&dielectric_rows);
+        let cell_temperatures = flatten_vec4(&cell_temperature);
+        let species_parameters = flatten_vec4(&species_data);
+        let species_models: Vec<f32> = species_model_data
+            .iter()
+            .flat_map(|model| model.iter().copied())
+            .collect();
+        let mut data_f = Vec::new();
+        macro_rules! append_segment {
+            ($offset:expr, $values:expr) => {{
+                params_u[$offset] = data_f.len() as u32;
+                data_f.extend_from_slice($values);
+            }};
+        }
+        append_segment!(8, &face_geometry);
+        append_segment!(9, &face_neighbour_distance);
+        append_segment!(10, &face_boundary_params);
+        append_segment!(11, &face_bc_density);
+        append_segment!(12, &dielectric_data);
+        append_segment!(13, &fixed_charge);
+        append_segment!(14, cell_volume);
+        append_segment!(15, potential);
+        append_segment!(16, &cell_temperatures);
+        append_segment!(17, &species_parameters);
+        append_segment!(18, &density);
+        append_segment!(19, &previous_density);
+        append_segment!(20, &source);
+        append_segment!(21, &species_models);
+        append_segment!(22, &thermal_conductivity);
+        append_segment!(23, &volumetric_heat_capacity);
+        append_segment!(24, &step.previous_lattice_temperature_k);
+        append_segment!(25, &step.heat_sources_w_m3);
+
+        if mesh_u.len() > u32::MAX as usize
+            || data_f.len() > u32::MAX as usize
+            || [
+                mesh_u.len() * 4,
+                data_f.len() * 4,
+                cells * equation_stride * 4,
+            ]
+            .iter()
+            .any(|&bytes| bytes > self.device.limits().max_storage_buffer_binding_size as usize)
+        {
+            return Err(TcadError::Gpu(
+                "Сетка TCAD превышает лимит GPU storage buffer".into(),
+            ));
+        }
+
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let params_buf = self.storage_buffer("tcad-params", bytemuck_slice(&params_u));
+        let mesh_buf = self.storage_buffer("tcad-mesh-index", bytemuck_slice(&mesh_u));
+        let data_buf = self.storage_buffer("tcad-fields-and-models", bytemuck_slice(&data_f));
+        let residual_count = cells * equation_stride;
+        let residual_buf = self.create_buffer(
+            "tcad-fvm-residual",
+            &vec![0u8; residual_count * 4],
+            wgpu::BufferUsages::STORAGE,
+        );
+        self.run_kernel(
+            "tcad-unstructured-fvm-scharfetter-gummel-f32",
+            WG_TCAD_FVM_RESIDUAL_F32,
+            &[
+                (0, &params_buf),
+                (1, &mesh_buf),
+                (2, &data_buf),
+                (3, &residual_buf),
+            ],
+            3,
+            ((cells + 63) / 64) as u32,
+        );
+        let bytes = self.read_buffer_bytes(&residual_buf, residual_count * 4);
+        let raw: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            .collect();
+        if raw.iter().any(|value| !value.is_finite()) {
+            return Err(TcadError::Gpu(
+                "GPU TCAD FVM вернул не конечный невязочный вектор".into(),
+            ));
+        }
+        let mut poisson_c = vec![0.0; cells];
+        let mut continuity_particles_s = vec![vec![0.0; cells]; species_count];
+        let mut lattice_heat_w = vec![0.0; cells];
+        for cell in 0..cells {
+            let offset = cell * equation_stride;
+            poisson_c[cell] = raw[offset];
+            for species in 0..species_count {
+                continuity_particles_s[species][cell] = raw[offset + species + 1];
+            }
+            lattice_heat_w[cell] = raw[offset + species_count + 1];
+        }
+        Ok(crate::tcad::TcadResidual {
+            poisson_c,
+            continuity_particles_s,
+            lattice_heat_w,
         })
     }
 
