@@ -177,6 +177,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var electron_joule_heating = 0.0;
     var hole_joule_heating = 0.0;
     var carrier_to_lattice_relaxation = 0.0;
+    var electron_energy_enabled = false;
+    var hole_energy_enabled = false;
+    for (var species = 0u; species < species_count; species = species + 1u) {
+        let kind = u32(species_parameter(species, 2u));
+        if (species_parameter(species, 4u) > 0.0 && kind < 2u) {
+            if (kind == 0u) {
+                electron_energy_enabled = true;
+            } else {
+                hole_energy_enabled = true;
+            }
+        }
+    }
     let cell_potential = data_f[params_u[15] + cell];
     let cell_temperature = data_f[params_u[16] + cell * 4u];
     let first_face = mesh_u[params_u[4] + cell];
@@ -368,6 +380,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             residual[cell * equation_stride + species + 1u] += outward_flux * area;
             let outward_current = z * Q_E * outward_flux * area;
+            if (other == NO_CELL && (
+                boundary_kind == 1u
+                || boundary_kind == 2u
+                || boundary_kind == 3u
+                || boundary_kind == 7u
+                || boundary_kind == 8u
+                || boundary_kind == 9u
+            )) {
+                residual[params_u[33] + face * species_count + species] = outward_current;
+            }
             let face_joule_heating = 0.5 * max(
                 outward_current * (cell_potential - face_potential),
                 0.0
@@ -410,7 +432,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
     }
-
     residual[cell * equation_stride] = poisson;
     for (var species = 0u; species < species_count; species = species + 1u) {
         let index = params_u[18] + species * cells + cell;
@@ -479,6 +500,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 hole_energy += transient_energy + relaxation;
             }
         }
+    }
+    if (!electron_energy_enabled) {
+        electron_energy = data_f[params_u[16] + cell * 4u + 1u] - cell_temperature;
+    }
+    if (!hole_energy_enabled) {
+        hole_energy = data_f[params_u[16] + cell * 4u + 2u] - cell_temperature;
     }
     residual[cell * equation_stride + species_count + 1u] = thermal_transient
         + thermal_conduction

@@ -235,6 +235,8 @@ pub struct TcadResidual {
     pub hole_energy_w: Vec<f32>,
     /// One conservative occupancy residual [traps/s] per trap model and cell.
     pub trap_occupancy_particles_s: Vec<Vec<f32>>,
+    /// Net conventional current flowing out through each electrical contact [A].
+    pub terminal_currents_a: std::collections::HashMap<u32, f32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -247,7 +249,9 @@ pub struct TcadRefinementPlan {
 pub struct CoupledNewtonConfig {
     pub max_iterations: u32,
     pub residual_tolerance: f32,
-    pub update_tolerance: f32,
+    pub linear_tolerance: f32,
+    pub krylov_restart: usize,
+    pub krylov_max_iterations: usize,
     pub damping: f32,
     pub temperature_floor_k: f32,
 }
@@ -257,10 +261,25 @@ impl Default for CoupledNewtonConfig {
         Self {
             max_iterations: 40,
             residual_tolerance: 1e-5,
-            update_tolerance: 1e-6,
+            linear_tolerance: 1e-1,
+            krylov_restart: 24,
+            krylov_max_iterations: 120,
             damping: 0.7,
             temperature_floor_k: 50.0,
         }
+    }
+}
+
+pub trait TcadPreconditioner {
+    fn apply(&self, residual: &[f32], iteration: usize) -> Result<Vec<f32>, TcadError>;
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IdentityTcadPreconditioner;
+
+impl TcadPreconditioner for IdentityTcadPreconditioner {
+    fn apply(&self, residual: &[f32], _iteration: usize) -> Result<Vec<f32>, TcadError> {
+        Ok(residual.to_vec())
     }
 }
 
@@ -271,6 +290,101 @@ pub struct CoupledNewtonReport {
     pub final_residual_norm: f32,
     pub final_update_norm: f32,
     pub converged: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum CircuitVoltageSource {
+    Dc {
+        voltage_v: f32,
+    },
+    Pulse {
+        low_v: f32,
+        high_v: f32,
+        delay_s: f32,
+        rise_s: f32,
+        fall_s: f32,
+        width_s: f32,
+        period_s: f32,
+    },
+}
+
+impl CircuitVoltageSource {
+    fn voltage_at(self, time_s: f32) -> f32 {
+        match self {
+            Self::Dc { voltage_v } => voltage_v,
+            Self::Pulse {
+                low_v,
+                high_v,
+                delay_s,
+                rise_s,
+                fall_s,
+                width_s,
+                period_s,
+            } => {
+                if time_s < delay_s {
+                    return low_v;
+                }
+                let phase = (time_s - delay_s) % period_s;
+                if phase < rise_s {
+                    low_v + (high_v - low_v) * phase / rise_s
+                } else if phase < rise_s + width_s {
+                    high_v
+                } else if phase < rise_s + width_s + fall_s {
+                    high_v - (high_v - low_v) * (phase - rise_s - width_s) / fall_s
+                } else {
+                    low_v
+                }
+            }
+        }
+    }
+
+    fn validate(self) -> Result<(), TcadError> {
+        match self {
+            Self::Dc { voltage_v } if voltage_v.is_finite() => Ok(()),
+            Self::Pulse {
+                low_v,
+                high_v,
+                delay_s,
+                rise_s,
+                fall_s,
+                width_s,
+                period_s,
+            } if [low_v, high_v, delay_s, rise_s, fall_s, width_s, period_s]
+                .iter()
+                .all(|value| value.is_finite())
+                && delay_s >= 0.0
+                && rise_s > 0.0
+                && fall_s > 0.0
+                && width_s >= 0.0
+                && period_s > rise_s + width_s + fall_s =>
+            {
+                Ok(())
+            }
+            _ => Err(TcadError::InvalidModel(
+                "Некорректный источник напряжения Mixed-Mode".into(),
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+/// Thevenin source, series compliance resistor, and shunt capacitor on one TCAD contact.
+pub struct MixedModeConfig {
+    pub boundary_id: u32,
+    pub source: CircuitVoltageSource,
+    pub series_resistance_ohm: f32,
+    pub shunt_capacitance_f: f32,
+    pub previous_terminal_voltage_v: f32,
+    pub current_limit_a: Option<f32>,
+    pub time_s: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MixedModeReport {
+    pub newton: CoupledNewtonReport,
+    pub terminal_voltage_v: f32,
+    pub terminal_current_a: f32,
+    pub source_current_a: f32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -293,6 +407,167 @@ impl std::fmt::Display for TcadError {
 }
 
 impl std::error::Error for TcadError {}
+
+fn vector_dot(left: &[f32], right: &[f32]) -> f32 {
+    left.iter().zip(right).map(|(a, b)| a * b).sum()
+}
+
+fn vector_norm(vector: &[f32]) -> f32 {
+    vector_dot(vector, vector).sqrt()
+}
+
+fn fgmres<F>(
+    rhs: &[f32],
+    restart: usize,
+    max_iterations: usize,
+    relative_tolerance: f32,
+    preconditioner: &dyn TcadPreconditioner,
+    mut apply_operator: F,
+) -> Result<Vec<f32>, TcadError>
+where
+    F: FnMut(&[f32]) -> Result<Vec<f32>, TcadError>,
+{
+    if rhs.is_empty()
+        || restart == 0
+        || max_iterations == 0
+        || !relative_tolerance.is_finite()
+        || relative_tolerance <= 0.0
+        || rhs.iter().any(|value| !value.is_finite())
+    {
+        return Err(TcadError::InvalidState(
+            "Некорректные параметры FGMRES".into(),
+        ));
+    }
+    let n = rhs.len();
+    let restart = restart.min(n);
+    let rhs_norm = vector_norm(rhs);
+    if rhs_norm <= f32::MIN_POSITIVE {
+        return Ok(vec![0.0; n]);
+    }
+
+    let mut solution = vec![0.0; n];
+    let mut residual = rhs.to_vec();
+    let mut total_iterations = 0usize;
+    while total_iterations < max_iterations {
+        let beta = vector_norm(&residual);
+        if beta <= relative_tolerance * rhs_norm {
+            return Ok(solution);
+        }
+        let cycle_size = restart.min(max_iterations - total_iterations);
+        let mut basis = Vec::with_capacity(cycle_size + 1);
+        let mut preconditioned = Vec::with_capacity(cycle_size);
+        basis.push(
+            residual
+                .iter()
+                .map(|value| value / beta)
+                .collect::<Vec<_>>(),
+        );
+        let mut hessenberg = vec![0.0f32; (cycle_size + 1) * cycle_size];
+        let mut cosine = vec![0.0f32; cycle_size];
+        let mut sine = vec![0.0f32; cycle_size];
+        let mut projected_rhs = vec![0.0f32; cycle_size + 1];
+        projected_rhs[0] = beta;
+        let mut used = 0usize;
+
+        for column in 0..cycle_size {
+            let z = preconditioner.apply(&basis[column], total_iterations)?;
+            if z.len() != n || z.iter().any(|value| !value.is_finite()) {
+                return Err(TcadError::InvalidState(
+                    "FGMRES предобуславливатель вернул неверный вектор".into(),
+                ));
+            }
+            let mut work = apply_operator(&z)?;
+            if work.len() != n || work.iter().any(|value| !value.is_finite()) {
+                return Err(TcadError::Gpu(
+                    "JFNK произведение Jv вернуло неверный вектор".into(),
+                ));
+            }
+            preconditioned.push(z);
+
+            for row in 0..=column {
+                let projection = vector_dot(&work, &basis[row]);
+                hessenberg[row * cycle_size + column] = projection;
+                for (value, basis_value) in work.iter_mut().zip(&basis[row]) {
+                    *value -= projection * basis_value;
+                }
+            }
+            let next_norm = vector_norm(&work);
+            hessenberg[(column + 1) * cycle_size + column] = next_norm;
+            if next_norm > f32::MIN_POSITIVE {
+                basis.push(work.iter().map(|value| value / next_norm).collect());
+            } else {
+                basis.push(vec![0.0; n]);
+            }
+
+            for rotation in 0..column {
+                let upper = hessenberg[rotation * cycle_size + column];
+                let lower = hessenberg[(rotation + 1) * cycle_size + column];
+                hessenberg[rotation * cycle_size + column] =
+                    cosine[rotation] * upper + sine[rotation] * lower;
+                hessenberg[(rotation + 1) * cycle_size + column] =
+                    -sine[rotation] * upper + cosine[rotation] * lower;
+            }
+            let diagonal = hessenberg[column * cycle_size + column];
+            let subdiagonal = hessenberg[(column + 1) * cycle_size + column];
+            let magnitude = diagonal.hypot(subdiagonal);
+            if magnitude <= f32::MIN_POSITIVE {
+                cosine[column] = 1.0;
+                sine[column] = 0.0;
+            } else {
+                cosine[column] = diagonal / magnitude;
+                sine[column] = subdiagonal / magnitude;
+            }
+            hessenberg[column * cycle_size + column] =
+                cosine[column] * diagonal + sine[column] * subdiagonal;
+            hessenberg[(column + 1) * cycle_size + column] = 0.0;
+            let projected = projected_rhs[column];
+            projected_rhs[column] = cosine[column] * projected;
+            projected_rhs[column + 1] = -sine[column] * projected;
+            used = column + 1;
+            total_iterations += 1;
+            if projected_rhs[column + 1].abs() <= relative_tolerance * rhs_norm
+                || next_norm <= f32::MIN_POSITIVE
+                || total_iterations >= max_iterations
+            {
+                break;
+            }
+        }
+
+        let mut coefficients = projected_rhs[..used].to_vec();
+        for reverse in 0..used {
+            let row = used - reverse - 1;
+            let mut value = coefficients[row];
+            for column in row + 1..used {
+                value -= hessenberg[row * cycle_size + column] * coefficients[column];
+            }
+            let diagonal = hessenberg[row * cycle_size + row];
+            if diagonal.abs() <= f32::MIN_POSITIVE {
+                return Err(TcadError::Gpu(format!(
+                    "FGMRES Hessenberg-матрица вырождена: row={row}, rhs={value}, norm={rhs_norm}"
+                )));
+            }
+            coefficients[row] = value / diagonal;
+        }
+        for column in 0..used {
+            for (value, direction) in solution.iter_mut().zip(&preconditioned[column]) {
+                *value += coefficients[column] * direction;
+            }
+        }
+
+        let applied = apply_operator(&solution)?;
+        residual = rhs
+            .iter()
+            .zip(applied)
+            .map(|(right, left)| right - left)
+            .collect();
+        if vector_norm(&residual) <= relative_tolerance * rhs_norm {
+            return Ok(solution);
+        }
+    }
+    Err(TcadError::Gpu(format!(
+        "FGMRES не достиг допуска {relative_tolerance} за {max_iterations} итераций"
+    )))
+}
 
 impl UnstructuredMesh {
     pub fn from_faces(
@@ -1152,14 +1427,31 @@ impl TcadProblem {
         step: &TcadStep,
         config: CoupledNewtonConfig,
     ) -> Result<(TcadState, CoupledNewtonReport), TcadError> {
+        self.solve_coupled_gpu_with_preconditioner(
+            initial_state,
+            step,
+            config,
+            &IdentityTcadPreconditioner,
+        )
+    }
+
+    pub fn solve_coupled_gpu_with_preconditioner(
+        &self,
+        initial_state: &TcadState,
+        step: &TcadStep,
+        config: CoupledNewtonConfig,
+        preconditioner: &dyn TcadPreconditioner,
+    ) -> Result<(TcadState, CoupledNewtonReport), TcadError> {
         self.validate()?;
         initial_state.validate(self)?;
         step.validate(self)?;
         if config.max_iterations == 0
             || !config.residual_tolerance.is_finite()
             || config.residual_tolerance <= 0.0
-            || !config.update_tolerance.is_finite()
-            || config.update_tolerance <= 0.0
+            || !config.linear_tolerance.is_finite()
+            || config.linear_tolerance <= 0.0
+            || config.krylov_restart == 0
+            || config.krylov_max_iterations == 0
             || !config.damping.is_finite()
             || !(0.0..=1.0).contains(&config.damping)
             || config.damping == 0.0
@@ -1179,17 +1471,16 @@ impl TcadProblem {
         let unknowns = cells.checked_mul(stride).ok_or_else(|| {
             TcadError::InvalidState("Размер coupled Newton системы переполнен".into())
         })?;
-        if unknowns > 256 {
-            return Err(TcadError::Gpu(format!(
-                "GPU dense coupled Newton ограничен 256 неизвестными; получено {unknowns}"
-            )));
-        }
 
         let mut state = initial_state.clone();
         let scales = state.newton_scales(self);
         let mut state_vector = state.flatten_newton(self);
         let initial_residual = self.evaluate_residual_gpu(&state, step)?;
+        let residual_scales = initial_residual.newton_scales(self)?;
         let mut residual = initial_residual.flatten_newton(self)?;
+        for (value, scale) in residual.iter_mut().zip(&residual_scales) {
+            *value /= scale;
+        }
         let initial_norm = runtime.tcad_norm_inf_gpu_f32(&residual)?;
         let mut current_norm = initial_norm;
         let mut update_norm = 0.0;
@@ -1208,30 +1499,53 @@ impl TcadProblem {
         let convergence_target = config.residual_tolerance * initial_norm;
 
         for iteration in 1..=config.max_iterations {
-            let mut perturbed_columns = Vec::with_capacity(unknowns * unknowns);
-            let mut epsilons = Vec::with_capacity(unknowns);
-            for variable in 0..unknowns {
-                let equation = variable % stride;
-                let mut epsilon = 1e-3 * scales[variable];
-                if equation >= species_count + 4 {
-                    let value = state_vector[variable];
-                    if value + epsilon > 1.0 {
-                        epsilon = -epsilon;
-                    }
-                }
-                let perturbed_state = state.perturb_newton_value(self, variable, epsilon)?;
-                let perturbed_residual = self.evaluate_residual_gpu(&perturbed_state, step)?;
-                perturbed_columns.extend(perturbed_residual.flatten_newton(self)?);
-                epsilons.push(epsilon);
+            if current_norm <= convergence_target {
+                return Ok((
+                    state,
+                    CoupledNewtonReport {
+                        iterations: iteration - 1,
+                        initial_residual_norm: initial_norm,
+                        final_residual_norm: current_norm,
+                        final_update_norm: update_norm,
+                        converged: true,
+                    },
+                ));
             }
-            let jacobian = runtime.tcad_jacobian_fd_gpu_f32(
-                unknowns,
-                &residual,
-                &perturbed_columns,
-                &epsilons,
-            )?;
             let rhs: Vec<f32> = residual.iter().map(|value| -*value).collect();
-            let update = runtime.tcad_dense_solve_gpu_f32(unknowns, &jacobian, &rhs)?;
+            let mut apply_jacobian = |direction: &[f32]| {
+                let direction_norm = vector_norm(direction);
+                if direction_norm <= f32::MIN_POSITIVE {
+                    return Ok(vec![0.0; unknowns]);
+                }
+                let epsilon = (1e-3 / direction_norm).clamp(1e-6, 1e-2);
+                let perturbed_vector = runtime.tcad_apply_newton_update_gpu_f32(
+                    &state_vector,
+                    &scales,
+                    direction,
+                    stride,
+                    species_count,
+                    unknowns,
+                    epsilon,
+                    config.temperature_floor_k,
+                )?;
+                let perturbed_state = TcadState::from_newton_vector(self, &perturbed_vector)?;
+                let perturbed_residual = self.evaluate_residual_gpu(&perturbed_state, step)?;
+                let mut product = perturbed_residual.flatten_newton(self)?;
+                for ((value, base), scale) in
+                    product.iter_mut().zip(&residual).zip(&residual_scales)
+                {
+                    *value = (*value / scale - base) / epsilon;
+                }
+                Ok(product)
+            };
+            let update = fgmres(
+                &rhs,
+                config.krylov_restart,
+                config.krylov_max_iterations,
+                config.linear_tolerance,
+                preconditioner,
+                &mut apply_jacobian,
+            )?;
             let mut damping = config.damping;
             let mut accepted = None;
             for _ in 0..10 {
@@ -1241,12 +1555,16 @@ impl TcadProblem {
                     &update,
                     stride,
                     species_count,
+                    unknowns,
                     damping,
                     config.temperature_floor_k,
                 )?;
                 let candidate_state = TcadState::from_newton_vector(self, &candidate_vector)?;
                 let candidate_residual = self.evaluate_residual_gpu(&candidate_state, step)?;
-                let candidate_flat = candidate_residual.flatten_newton(self)?;
+                let mut candidate_flat = candidate_residual.flatten_newton(self)?;
+                for (value, scale) in candidate_flat.iter_mut().zip(&residual_scales) {
+                    *value /= scale;
+                }
                 let candidate_norm = runtime.tcad_norm_inf_gpu_f32(&candidate_flat)?;
                 if candidate_norm < current_norm || candidate_norm <= convergence_target {
                     accepted = Some((
@@ -1263,7 +1581,7 @@ impl TcadProblem {
                 accepted
             else {
                 return Err(TcadError::Gpu(format!(
-                    "GPU Newton line search не уменьшил невязку после итерации {iteration}"
+                    "GPU Newton line search не уменьшил невязку после итерации {iteration}: {current_norm} (цель {convergence_target})"
                 )));
             };
             update_norm = runtime.tcad_norm_inf_gpu_f32(&update)? * damping;
@@ -1271,7 +1589,7 @@ impl TcadProblem {
             state_vector = candidate_vector;
             residual = candidate_residual;
             current_norm = candidate_norm;
-            if current_norm <= convergence_target && update_norm <= config.update_tolerance {
+            if current_norm <= convergence_target {
                 return Ok((
                     state,
                     CoupledNewtonReport {
@@ -1292,6 +1610,291 @@ impl TcadProblem {
                 final_residual_norm: current_norm,
                 final_update_norm: update_norm,
                 converged: false,
+            },
+        ))
+    }
+
+    fn with_terminal_voltage(&self, boundary_id: u32, voltage_v: f32) -> Result<Self, TcadError> {
+        let mut problem = self.clone();
+        let boundary = problem
+            .boundaries
+            .get_mut(&boundary_id)
+            .ok_or_else(|| TcadError::InvalidModel(format!("Не задан контакт {boundary_id}")))?;
+        match boundary {
+            BoundaryCondition::OhmicContact { potential_v, .. }
+            | BoundaryCondition::SchottkyContact { potential_v, .. }
+            | BoundaryCondition::TunnelingContact { potential_v, .. } => {
+                *potential_v = voltage_v;
+            }
+            _ => {
+                return Err(TcadError::InvalidModel(format!(
+                    "Граница {boundary_id} не является электрическим контактом"
+                )));
+            }
+        }
+        Ok(problem)
+    }
+
+    fn mixed_mode_residual(
+        &self,
+        state: &TcadState,
+        step: &TcadStep,
+        config: MixedModeConfig,
+        source_voltage_v: f32,
+        terminal_voltage_v: f32,
+    ) -> Result<(Vec<f32>, f32, f32), TcadError> {
+        let problem = self.with_terminal_voltage(config.boundary_id, terminal_voltage_v)?;
+        let residual = problem.evaluate_residual_gpu(state, step)?;
+        let terminal_current = residual
+            .terminal_currents_a
+            .get(&config.boundary_id)
+            .copied()
+            .ok_or_else(|| {
+                TcadError::Gpu(format!(
+                    "GPU FVM не вернул ток контакта {}",
+                    config.boundary_id
+                ))
+            })?;
+        let runtime = crate::gpu::GpuRuntime::global()
+            .ok_or_else(|| TcadError::Gpu("GPU Mixed-Mode KCL недоступен".into()))?;
+        let (circuit_kcl, source_current) = runtime.tcad_mixed_mode_kcl_gpu_f32(
+            terminal_current,
+            source_voltage_v,
+            terminal_voltage_v,
+            config.series_resistance_ohm,
+            config.shunt_capacitance_f,
+            config.previous_terminal_voltage_v,
+            step.duration_s,
+            config.current_limit_a,
+        )?;
+        let mut flat = residual.flatten_newton(self)?;
+        flat.push(circuit_kcl);
+        Ok((flat, terminal_current, source_current))
+    }
+
+    /// Solves one contact and its Thevenin R/C network in the same GPU Newton system.
+    pub fn solve_mixed_mode_gpu(
+        &self,
+        initial_state: &TcadState,
+        step: &TcadStep,
+        newton: CoupledNewtonConfig,
+        circuit: MixedModeConfig,
+    ) -> Result<(TcadState, MixedModeReport), TcadError> {
+        self.validate()?;
+        initial_state.validate(self)?;
+        step.validate(self)?;
+        circuit.source.validate()?;
+        if newton.max_iterations == 0
+            || !newton.residual_tolerance.is_finite()
+            || newton.residual_tolerance <= 0.0
+            || !newton.linear_tolerance.is_finite()
+            || newton.linear_tolerance <= 0.0
+            || newton.krylov_restart == 0
+            || newton.krylov_max_iterations == 0
+            || !newton.damping.is_finite()
+            || !(0.0..=1.0).contains(&newton.damping)
+            || newton.damping == 0.0
+            || !newton.temperature_floor_k.is_finite()
+            || newton.temperature_floor_k <= 0.0
+            || !circuit.series_resistance_ohm.is_finite()
+            || circuit.series_resistance_ohm <= 0.0
+            || !circuit.shunt_capacitance_f.is_finite()
+            || circuit.shunt_capacitance_f < 0.0
+            || !circuit.previous_terminal_voltage_v.is_finite()
+            || !circuit.time_s.is_finite()
+            || circuit.time_s < 0.0
+            || circuit
+                .current_limit_a
+                .is_some_and(|limit| !limit.is_finite() || limit <= 0.0)
+            || (circuit.shunt_capacitance_f > 0.0 && step.duration_s <= 0.0)
+        {
+            return Err(TcadError::InvalidModel(
+                "Некорректные параметры одноконтактной Mixed-Mode цепи".into(),
+            ));
+        }
+        let source_voltage = circuit.source.voltage_at(circuit.time_s);
+        let runtime = crate::gpu::GpuRuntime::global()
+            .ok_or_else(|| TcadError::Gpu("GPU Mixed-Mode solver недоступен".into()))?;
+        let cells = self.mesh.cell_volumes_m3.len();
+        let species_count = self.species.len();
+        let field_stride = species_count + 4 + self.traps.len();
+        let field_unknowns = cells.checked_mul(field_stride).ok_or_else(|| {
+            TcadError::InvalidState("Размер Mixed-Mode системы переполнен".into())
+        })?;
+        let unknowns = field_unknowns + 1;
+        if unknowns > 256 {
+            return Err(TcadError::Gpu(format!(
+                "GPU dense Mixed-Mode Newton ограничен 256 неизвестными; получено {unknowns}"
+            )));
+        }
+        let mut state = initial_state.clone();
+        let mut terminal_voltage = circuit.previous_terminal_voltage_v;
+        let mut state_vector = state.flatten_newton(self);
+        state_vector.push(terminal_voltage);
+        let mut scales = state.newton_scales(self);
+        scales.push(terminal_voltage.abs().max(source_voltage.abs()).max(1.0));
+        let (initial_raw, mut terminal_current, mut source_current) =
+            self.mixed_mode_residual(&state, step, circuit, source_voltage, terminal_voltage)?;
+        let field_residual_scales = self
+            .with_terminal_voltage(circuit.boundary_id, terminal_voltage)?
+            .evaluate_residual_gpu(&state, step)?
+            .newton_scales(self)?;
+        let circuit_scale = initial_raw[field_unknowns]
+            .abs()
+            .max((source_voltage / circuit.series_resistance_ohm).abs())
+            .max(circuit.current_limit_a.unwrap_or(0.0))
+            .max(1e-12);
+        let mut residual_scales = field_residual_scales;
+        residual_scales.push(circuit_scale);
+        let mut residual = initial_raw;
+        for (value, scale) in residual.iter_mut().zip(&residual_scales) {
+            *value /= scale;
+        }
+        let initial_norm = runtime.tcad_norm_inf_gpu_f32(&residual)?;
+        let convergence_target = newton.residual_tolerance * initial_norm;
+        let mut current_norm = initial_norm;
+        let mut update_norm = 0.0;
+        for iteration in 1..=newton.max_iterations {
+            if current_norm <= convergence_target {
+                return Ok((
+                    state,
+                    MixedModeReport {
+                        newton: CoupledNewtonReport {
+                            iterations: iteration - 1,
+                            initial_residual_norm: initial_norm,
+                            final_residual_norm: current_norm,
+                            final_update_norm: update_norm,
+                            converged: true,
+                        },
+                        terminal_voltage_v: terminal_voltage,
+                        terminal_current_a: terminal_current,
+                        source_current_a: source_current,
+                    },
+                ));
+            }
+            let mut perturbed_columns = Vec::with_capacity(unknowns * unknowns);
+            let mut epsilons = Vec::with_capacity(unknowns);
+            for variable in 0..unknowns {
+                let epsilon = 1e-3;
+                let (perturbed_state, perturbed_voltage) = if variable < field_unknowns {
+                    let equation = variable % field_stride;
+                    let signed_epsilon = if equation >= species_count + 4
+                        && state_vector[variable] + epsilon > 1.0
+                    {
+                        -epsilon
+                    } else {
+                        epsilon
+                    };
+                    (
+                        state.perturb_newton_value(
+                            self,
+                            variable,
+                            signed_epsilon * scales[variable],
+                        )?,
+                        terminal_voltage,
+                    )
+                } else {
+                    (state.clone(), terminal_voltage + epsilon * scales[variable])
+                };
+                let (mut column, _, _) = self.mixed_mode_residual(
+                    &perturbed_state,
+                    step,
+                    circuit,
+                    source_voltage,
+                    perturbed_voltage,
+                )?;
+                for (value, scale) in column.iter_mut().zip(&residual_scales) {
+                    *value /= scale;
+                }
+                perturbed_columns.extend(column);
+                epsilons.push(epsilon);
+            }
+            let jacobian = runtime.tcad_jacobian_fd_gpu_f32(
+                unknowns,
+                &residual,
+                &perturbed_columns,
+                &epsilons,
+            )?;
+            let rhs: Vec<f32> = residual.iter().map(|value| -*value).collect();
+            let update = runtime.tcad_dense_solve_gpu_f32(unknowns, &jacobian, &rhs)?;
+            let mut damping = newton.damping;
+            let mut accepted = None;
+            for _ in 0..10 {
+                let candidate_vector = runtime.tcad_apply_newton_update_gpu_f32(
+                    &state_vector,
+                    &scales,
+                    &update,
+                    field_stride,
+                    species_count,
+                    field_unknowns,
+                    damping,
+                    newton.temperature_floor_k,
+                )?;
+                let candidate_state =
+                    TcadState::from_newton_vector(self, &candidate_vector[..field_unknowns])?;
+                let candidate_voltage = candidate_vector[field_unknowns];
+                let (mut candidate_residual, candidate_current, candidate_source) = self
+                    .mixed_mode_residual(
+                        &candidate_state,
+                        step,
+                        circuit,
+                        source_voltage,
+                        candidate_voltage,
+                    )?;
+                for (value, scale) in candidate_residual.iter_mut().zip(&residual_scales) {
+                    *value /= scale;
+                }
+                let candidate_norm = runtime.tcad_norm_inf_gpu_f32(&candidate_residual)?;
+                if candidate_norm < current_norm || candidate_norm <= convergence_target {
+                    accepted = Some((
+                        candidate_vector,
+                        candidate_state,
+                        candidate_voltage,
+                        candidate_residual,
+                        candidate_norm,
+                        candidate_current,
+                        candidate_source,
+                    ));
+                    break;
+                }
+                damping *= 0.5;
+            }
+            let Some((
+                candidate_vector,
+                candidate_state,
+                candidate_voltage,
+                candidate_residual,
+                candidate_norm,
+                candidate_current,
+                candidate_source,
+            )) = accepted
+            else {
+                return Err(TcadError::Gpu(format!(
+                    "GPU Mixed-Mode line search не уменьшил невязку после итерации {iteration}"
+                )));
+            };
+            update_norm = runtime.tcad_norm_inf_gpu_f32(&update)? * damping;
+            state = candidate_state;
+            terminal_voltage = candidate_voltage;
+            terminal_current = candidate_current;
+            source_current = candidate_source;
+            state_vector = candidate_vector;
+            residual = candidate_residual;
+            current_norm = candidate_norm;
+        }
+        Ok((
+            state,
+            MixedModeReport {
+                newton: CoupledNewtonReport {
+                    iterations: newton.max_iterations,
+                    initial_residual_norm: initial_norm,
+                    final_residual_norm: current_norm,
+                    final_update_norm: update_norm,
+                    converged: current_norm <= convergence_target,
+                },
+                terminal_voltage_v: terminal_voltage,
+                terminal_current_a: terminal_current,
+                source_current_a: source_current,
             },
         ))
     }
@@ -1476,6 +2079,117 @@ impl TcadProblem {
 }
 
 impl TcadState {
+    fn flatten_newton(&self, problem: &TcadProblem) -> Vec<f32> {
+        let cells = problem.mesh.cell_volumes_m3.len();
+        let species_count = problem.species.len();
+        let trap_count = problem.traps.len();
+        let mut values = Vec::with_capacity(cells * (species_count + 4 + trap_count));
+        for cell in 0..cells {
+            values.push(self.potential_v[cell]);
+            for species in 0..species_count {
+                values.push(self.species_density_m3[species][cell]);
+            }
+            values.push(self.lattice_temperature_k[cell]);
+            values.push(self.electron_temperature_k[cell]);
+            values.push(self.hole_temperature_k[cell]);
+            for trap in 0..trap_count {
+                values.push(self.trap_occupancy[trap][cell]);
+            }
+        }
+        values
+    }
+
+    fn newton_scales(&self, problem: &TcadProblem) -> Vec<f32> {
+        let cells = problem.mesh.cell_volumes_m3.len();
+        let species_count = problem.species.len();
+        let trap_count = problem.traps.len();
+        let mut scales = Vec::with_capacity(cells * (species_count + 4 + trap_count));
+        for cell in 0..cells {
+            scales.push(self.potential_v[cell].abs().max(1.0));
+            for species in 0..species_count {
+                scales.push(
+                    self.species_density_m3[species][cell]
+                        .max(problem.species[species].initial_density_m3[cell])
+                        .max(1.0),
+                );
+            }
+            scales.push(self.lattice_temperature_k[cell].max(1.0));
+            scales.push(self.electron_temperature_k[cell].max(1.0));
+            scales.push(self.hole_temperature_k[cell].max(1.0));
+            scales.extend(std::iter::repeat_n(1.0, trap_count));
+        }
+        scales
+    }
+
+    fn perturb_newton_value(
+        &self,
+        problem: &TcadProblem,
+        variable: usize,
+        delta: f32,
+    ) -> Result<Self, TcadError> {
+        let species_count = problem.species.len();
+        let stride = species_count + 4 + problem.traps.len();
+        let cell = variable / stride;
+        let equation = variable % stride;
+        let mut perturbed = self.clone();
+        if equation == 0 {
+            perturbed.potential_v[cell] += delta;
+        } else if equation <= species_count {
+            perturbed.species_density_m3[equation - 1][cell] += delta;
+        } else if equation == species_count + 1 {
+            perturbed.lattice_temperature_k[cell] += delta;
+        } else if equation == species_count + 2 {
+            perturbed.electron_temperature_k[cell] += delta;
+        } else if equation == species_count + 3 {
+            perturbed.hole_temperature_k[cell] += delta;
+        } else {
+            perturbed.trap_occupancy[equation - species_count - 4][cell] += delta;
+        }
+        perturbed.validate(problem)?;
+        Ok(perturbed)
+    }
+
+    fn from_newton_vector(problem: &TcadProblem, values: &[f32]) -> Result<Self, TcadError> {
+        let cells = problem.mesh.cell_volumes_m3.len();
+        let species_count = problem.species.len();
+        let trap_count = problem.traps.len();
+        let stride = species_count + 4 + trap_count;
+        if values.len() != cells * stride {
+            return Err(TcadError::InvalidState(
+                "GPU Newton update имеет неверный размер".into(),
+            ));
+        }
+        let mut state = Self {
+            potential_v: Vec::with_capacity(cells),
+            species_density_m3: vec![Vec::with_capacity(cells); species_count],
+            lattice_temperature_k: Vec::with_capacity(cells),
+            electron_temperature_k: Vec::with_capacity(cells),
+            hole_temperature_k: Vec::with_capacity(cells),
+            trap_occupancy: vec![Vec::with_capacity(cells); trap_count],
+        };
+        for cell in 0..cells {
+            let offset = cell * stride;
+            state.potential_v.push(values[offset]);
+            for species in 0..species_count {
+                state.species_density_m3[species].push(values[offset + species + 1]);
+            }
+            state
+                .lattice_temperature_k
+                .push(values[offset + species_count + 1]);
+            state
+                .electron_temperature_k
+                .push(values[offset + species_count + 2]);
+            state
+                .hole_temperature_k
+                .push(values[offset + species_count + 3]);
+            for trap in 0..trap_count {
+                state.trap_occupancy[trap].push(values[offset + species_count + 4 + trap]);
+            }
+        }
+        state.validate(problem)?;
+        Ok(state)
+    }
+
     pub fn validate(&self, problem: &TcadProblem) -> Result<(), TcadError> {
         let cells = problem.mesh.cell_volumes_m3.len();
         let scalar_fields = [
@@ -1583,9 +2297,127 @@ impl TcadStep {
     }
 }
 
+impl TcadResidual {
+    fn newton_scales(&self, problem: &TcadProblem) -> Result<Vec<f32>, TcadError> {
+        let cells = problem.mesh.cell_volumes_m3.len();
+        let mut group_scales = Vec::with_capacity(problem.species.len() + problem.traps.len() + 4);
+        let mut add_scale = |field: &[f32]| {
+            let maximum = field
+                .iter()
+                .fold(0.0f32, |scale, value| scale.max(value.abs()));
+            group_scales.push(if maximum > f32::MIN_POSITIVE {
+                maximum
+            } else {
+                1.0
+            });
+        };
+        if self.poisson_c.len() != cells
+            || self.lattice_heat_w.len() != cells
+            || self.electron_energy_w.len() != cells
+            || self.hole_energy_w.len() != cells
+            || self.continuity_particles_s.len() != problem.species.len()
+            || self.trap_occupancy_particles_s.len() != problem.traps.len()
+        {
+            return Err(TcadError::InvalidState(
+                "GPU Newton residual имеет неверную форму".into(),
+            ));
+        }
+        add_scale(&self.poisson_c);
+        for field in &self.continuity_particles_s {
+            if field.len() != cells {
+                return Err(TcadError::InvalidState(
+                    "GPU Newton residual имеет неверную форму".into(),
+                ));
+            }
+            add_scale(field);
+        }
+        add_scale(&self.lattice_heat_w);
+        add_scale(&self.electron_energy_w);
+        add_scale(&self.hole_energy_w);
+        for field in &self.trap_occupancy_particles_s {
+            if field.len() != cells {
+                return Err(TcadError::InvalidState(
+                    "GPU Newton residual имеет неверную форму".into(),
+                ));
+            }
+            add_scale(field);
+        }
+
+        let mut scales = Vec::with_capacity(cells * group_scales.len());
+        for _ in 0..cells {
+            scales.extend_from_slice(&group_scales);
+        }
+        Ok(scales)
+    }
+
+    fn flatten_newton(&self, problem: &TcadProblem) -> Result<Vec<f32>, TcadError> {
+        let cells = problem.mesh.cell_volumes_m3.len();
+        let species_count = problem.species.len();
+        let trap_count = problem.traps.len();
+        if self.poisson_c.len() != cells
+            || self.continuity_particles_s.len() != species_count
+            || self
+                .continuity_particles_s
+                .iter()
+                .any(|field| field.len() != cells)
+            || self.lattice_heat_w.len() != cells
+            || self.electron_energy_w.len() != cells
+            || self.hole_energy_w.len() != cells
+            || self.trap_occupancy_particles_s.len() != trap_count
+            || self
+                .trap_occupancy_particles_s
+                .iter()
+                .any(|field| field.len() != cells)
+        {
+            return Err(TcadError::InvalidState(
+                "GPU Newton residual имеет неверную форму".into(),
+            ));
+        }
+        let mut values = Vec::with_capacity(cells * (species_count + 4 + trap_count));
+        for cell in 0..cells {
+            values.push(self.poisson_c[cell]);
+            for species in 0..species_count {
+                values.push(self.continuity_particles_s[species][cell]);
+            }
+            values.push(self.lattice_heat_w[cell]);
+            values.push(self.electron_energy_w[cell]);
+            values.push(self.hole_energy_w[cell]);
+            for trap in 0..trap_count {
+                values.push(self.trap_occupancy_particles_s[trap][cell]);
+            }
+        }
+        if values.iter().any(|value| !value.is_finite()) {
+            return Err(TcadError::Gpu(
+                "GPU Newton residual содержит не конечные значения".into(),
+            ));
+        }
+        Ok(values)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fgmres_solves_nonsymmetric_system_without_matrix_storage() {
+        let matrix = [[4.0f32, 1.0, 0.0], [2.0, 3.0, 1.0], [0.0, 1.0, 2.0]];
+        let expected = [1.0f32, -2.0, 3.0];
+        let rhs: Vec<f32> = matrix
+            .iter()
+            .map(|row| row.iter().zip(expected).map(|(a, x)| a * x).sum())
+            .collect();
+        let solution = fgmres(&rhs, 3, 3, 1e-5, &IdentityTcadPreconditioner, |vector| {
+            Ok(matrix
+                .iter()
+                .map(|row| row.iter().zip(vector).map(|(a, x)| a * x).sum())
+                .collect())
+        })
+        .unwrap();
+        for (actual, expected) in solution.iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-4);
+        }
+    }
 
     fn square_cell_mesh() -> UnstructuredMesh {
         UnstructuredMesh::from_faces(
@@ -1914,6 +2746,7 @@ mod tests {
         if crate::gpu::GpuRuntime::global().is_none() {
             return;
         }
+
         let problem = TcadProblem {
             mesh: two_cell_mesh(),
             cell_materials: vec![
@@ -1989,6 +2822,8 @@ mod tests {
         };
 
         let residual = problem.evaluate_residual_gpu(&state, &step).unwrap();
+        assert!(residual.terminal_currents_a.contains_key(&1));
+        assert!(residual.terminal_currents_a[&1].is_finite());
         let refinement = problem.refinement_plan_gpu(&state, 0.25).unwrap();
         assert_eq!(residual.poisson_c.len(), 2);
         assert_eq!(refinement.marked_cell_indices, [0, 1]);
@@ -2318,5 +3153,122 @@ mod tests {
                     < expected_trap_residual * 1e-5
             );
         }
+    }
+
+    #[test]
+    fn coupled_newton_solves_anchored_gpu_system() {
+        if crate::gpu::GpuRuntime::global().is_none() {
+            return;
+        }
+        let problem = TcadProblem {
+            mesh: square_cell_mesh(),
+            cell_materials: vec![CellMaterial {
+                dielectric: DielectricTensor::isotropic(10.0),
+                fixed_charge_c_m3: 0.0,
+                thermal_conductivity_w_mk: 1.0,
+                volumetric_heat_capacity_j_m3k: 1.0e6,
+            }],
+            species: vec![Species {
+                name: "electron".into(),
+                kind: SpeciesKind::Electron,
+                charge_number: -1,
+                diffusion_m2_s: 1e-12,
+                quantum_effective_mass_kg: None,
+                carrier_energy_relaxation_time_s: None,
+                initial_density_m3: vec![1e6],
+                model: TransportModel::DriftDiffusion {
+                    reference_mobility_m2_vs: 1e-3,
+                    field_saturation_v_m: 1e7,
+                    doping_degradation_m3: 0.0,
+                    surface_scattering: 0.0,
+                    defect_scattering: 0.0,
+                },
+            }],
+            traps: vec![],
+            boundaries: HashMap::from([(
+                1,
+                BoundaryCondition::OhmicContact {
+                    potential_v: 0.0,
+                    species_density_m3: vec![1e6],
+                },
+            )]),
+        };
+        let state = TcadState {
+            potential_v: vec![0.1],
+            species_density_m3: vec![vec![1e6]],
+            lattice_temperature_k: vec![300.0],
+            electron_temperature_k: vec![350.0],
+            hole_temperature_k: vec![280.0],
+            trap_occupancy: vec![],
+        };
+        let step = TcadStep {
+            duration_s: 1.0,
+            previous_species_density_m3: vec![vec![1e6]],
+            species_sources_m3_s: vec![vec![0.0]],
+            previous_lattice_temperature_k: vec![320.0],
+            previous_electron_temperature_k: vec![350.0],
+            previous_hole_temperature_k: vec![280.0],
+            previous_trap_occupancy: vec![],
+            heat_sources_w_m3: vec![0.0],
+        };
+        let (solved, report) = problem
+            .solve_coupled_gpu(
+                &state,
+                &step,
+                CoupledNewtonConfig {
+                    max_iterations: 8,
+                    residual_tolerance: 5e-3,
+                    linear_tolerance: 1e-3,
+                    krylov_restart: 8,
+                    krylov_max_iterations: 40,
+                    damping: 1.0,
+                    temperature_floor_k: 50.0,
+                },
+            )
+            .unwrap();
+        assert!(report.converged, "{report:?}");
+        assert!(report.final_residual_norm <= 5e-3);
+        assert!(solved.potential_v[0].abs() < 1e-3);
+        assert!((solved.lattice_temperature_k[0] - 320.0).abs() < 0.1);
+        assert!((solved.electron_temperature_k[0] - 320.0).abs() < 0.1);
+        assert!((solved.hole_temperature_k[0] - 320.0).abs() < 0.1);
+
+        let (mixed_state, mixed_report) = problem
+            .solve_mixed_mode_gpu(
+                &state,
+                &step,
+                CoupledNewtonConfig {
+                    max_iterations: 8,
+                    residual_tolerance: 5e-3,
+                    linear_tolerance: 1e-3,
+                    krylov_restart: 8,
+                    krylov_max_iterations: 40,
+                    damping: 1.0,
+                    temperature_floor_k: 50.0,
+                },
+                MixedModeConfig {
+                    boundary_id: 1,
+                    source: CircuitVoltageSource::Pulse {
+                        low_v: 0.0,
+                        high_v: 0.2,
+                        delay_s: 0.1,
+                        rise_s: 0.01,
+                        fall_s: 0.01,
+                        width_s: 0.1,
+                        period_s: 1.0,
+                    },
+                    series_resistance_ohm: 1e3,
+                    shunt_capacitance_f: 1e-3,
+                    previous_terminal_voltage_v: 0.1,
+                    current_limit_a: Some(5e-5),
+                    time_s: 0.15,
+                },
+            )
+            .unwrap();
+        assert!(mixed_report.newton.converged, "{mixed_report:?}");
+        assert!(mixed_report.terminal_voltage_v.is_finite());
+        assert!(mixed_report.terminal_current_a.is_finite());
+        assert!(mixed_report.source_current_a.is_finite());
+        assert!(mixed_state.potential_v[0].is_finite());
     }
 }

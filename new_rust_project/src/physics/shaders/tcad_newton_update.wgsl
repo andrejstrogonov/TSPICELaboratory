@@ -14,11 +14,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let species_count = params[2];
     let damping = bitcast<f32>(params[3]);
     let temperature_floor = bitcast<f32>(params[4]);
+    let physical_count = params[5];
     let equation = index % stride;
     let old_value = state_and_scales[index];
     let scale = state_and_scales[count + index];
     var value = old_value + damping * update[index] * scale;
-    if (equation > 0u && equation <= species_count) {
+    if (index >= physical_count) {
+        candidate[index] = value;
+        return;
+    } else if (equation > 0u && equation <= species_count) {
         value = max(value, 1e-30);
     } else if (equation >= species_count + 1u && equation <= species_count + 3u) {
         value = max(value, temperature_floor);

@@ -335,6 +335,8 @@ const WG_TCAD_DENSE_SOLVE_F32: &str = include_str!("../shaders/tcad_dense_solve.
 const WG_TCAD_JACOBIAN_FD_F32: &str = include_str!("../shaders/tcad_jacobian_fd.wgsl");
 const WG_TCAD_NORM_INF_F32: &str = include_str!("../shaders/tcad_norm_inf.wgsl");
 const WG_TCAD_NEWTON_UPDATE_F32: &str = include_str!("../shaders/tcad_newton_update.wgsl");
+const WG_TCAD_MIXED_MODE_KCL_F32: &str =
+    include_str!("../shaders/tcad_mixed_mode_kcl.wgsl");
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GpuAdapterInfo {
@@ -1446,7 +1448,7 @@ impl GpuRuntime {
             ]);
         }
         let mut mesh_u = Vec::new();
-        let mut params_u = vec![0u32; 33];
+        let mut params_u = vec![0u32; 34];
         params_u[0] = cells as u32;
         params_u[1] = faces as u32;
         params_u[2] = species_count as u32;
@@ -1511,12 +1513,23 @@ impl GpuRuntime {
         append_segment!(31, &previous_trap_occupancy);
         append_segment!(32, &trap_density);
 
-        if mesh_u.len() > u32::MAX as usize
+        let residual_count = cells.checked_mul(equation_stride).ok_or_else(|| {
+            TcadError::InvalidState("Размер TCAD residual переполнен".into())
+        })?;
+        let terminal_current_count = faces.checked_mul(species_count).ok_or_else(|| {
+            TcadError::InvalidState("Размер контактных токов переполнен".into())
+        })?;
+        let output_count = residual_count
+            .checked_add(terminal_current_count)
+            .ok_or_else(|| TcadError::InvalidState("Размер GPU TCAD output переполнен".into()))?;
+        params_u[33] = residual_count as u32;
+        if residual_count > u32::MAX as usize
+            || mesh_u.len() > u32::MAX as usize
             || data_f.len() > u32::MAX as usize
             || [
                 mesh_u.len() * 4,
                 data_f.len() * 4,
-                cells * equation_stride * 4,
+                output_count * 4,
             ]
             .iter()
             .any(|&bytes| bytes > self.device.limits().max_storage_buffer_binding_size as usize)
@@ -1530,10 +1543,9 @@ impl GpuRuntime {
         let params_buf = self.storage_buffer("tcad-params", bytemuck_slice(&params_u));
         let mesh_buf = self.storage_buffer("tcad-mesh-index", bytemuck_slice(&mesh_u));
         let data_buf = self.storage_buffer("tcad-fields-and-models", bytemuck_slice(&data_f));
-        let residual_count = cells * equation_stride;
         let residual_buf = self.create_buffer(
             "tcad-fvm-residual",
-            &vec![0u8; residual_count * 4],
+            &vec![0u8; output_count * 4],
             wgpu::BufferUsages::STORAGE,
         );
         self.run_kernel(
@@ -1548,7 +1560,7 @@ impl GpuRuntime {
             3,
             ((cells + 63) / 64) as u32,
         );
-        let bytes = self.read_buffer_bytes(&residual_buf, residual_count * 4);
+        let bytes = self.read_buffer_bytes(&residual_buf, output_count * 4);
         let raw: Vec<f32> = bytes
             .chunks_exact(4)
             .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
@@ -1564,6 +1576,7 @@ impl GpuRuntime {
         let mut electron_energy_w = vec![0.0; cells];
         let mut hole_energy_w = vec![0.0; cells];
         let mut trap_occupancy_particles_s = vec![vec![0.0; cells]; trap_count];
+        let mut terminal_currents_a = std::collections::HashMap::new();
         for cell in 0..cells {
             let offset = cell * equation_stride;
             poisson_c[cell] = raw[offset];
@@ -1574,8 +1587,24 @@ impl GpuRuntime {
             electron_energy_w[cell] = raw[offset + species_count + 2];
             hole_energy_w[cell] = raw[offset + species_count + 3];
             for trap in 0..trap_count {
-                trap_occupancy_particles_s[trap][cell] =
-                    raw[offset + species_count + 4 + trap];
+                trap_occupancy_particles_s[trap][cell] = raw[offset + species_count + 4 + trap];
+            }
+        }
+        for (face_index, face) in problem.mesh.faces.iter().enumerate() {
+            if let Some(boundary_id) = face.boundary_id {
+                if matches!(
+                    problem.boundaries.get(&boundary_id),
+                    Some(
+                        BoundaryCondition::OhmicContact { .. }
+                            | BoundaryCondition::SchottkyContact { .. }
+                            | BoundaryCondition::TunnelingContact { .. }
+                    )
+                ) {
+                    let current = (0..species_count)
+                        .map(|species| raw[residual_count + face_index * species_count + species])
+                        .sum::<f32>();
+                    *terminal_currents_a.entry(boundary_id).or_insert(0.0) += current;
+                }
             }
         }
         Ok(crate::tcad::TcadResidual {
@@ -1585,6 +1614,7 @@ impl GpuRuntime {
             electron_energy_w,
             hole_energy_w,
             trap_occupancy_particles_s,
+            terminal_currents_a,
         })
     }
 
@@ -1652,13 +1682,9 @@ impl GpuRuntime {
 
         if mesh_u.len() > u32::MAX as usize
             || data_f.len() > u32::MAX as usize
-            || [
-                mesh_u.len() * 4,
-                data_f.len() * 4,
-                cells * 8,
-            ]
-            .iter()
-            .any(|&bytes| bytes > self.device.limits().max_storage_buffer_binding_size as usize)
+            || [mesh_u.len() * 4, data_f.len() * 4, cells * 8]
+                .iter()
+                .any(|&bytes| bytes > self.device.limits().max_storage_buffer_binding_size as usize)
         {
             return Err(TcadError::Gpu(
                 "Сетка превышает лимит GPU AMR storage buffer".into(),
@@ -1745,11 +1771,11 @@ impl GpuRuntime {
         let params_buf = self.storage_buffer("tcad-dense-solve-params", bytemuck_slice(&params));
         let matrix_buf = self.storage_buffer("tcad-dense-solve-matrix", matrix_bytes);
         let work_buf = self.storage_buffer("tcad-dense-solve-work", work_bytes);
-        self.run_kernel(
+        self.run_kernel_multi(
             "tcad-dense-pivoted-gaussian-elimination",
             WG_TCAD_DENSE_SOLVE_F32,
             &[(0, &params_buf), (1, &matrix_buf), (2, &work_buf)],
-            2,
+            &[1, 2],
             1,
         );
         let bytes = self.read_buffer_bytes(&work_buf, work_bytes.len());
@@ -1779,14 +1805,16 @@ impl GpuRuntime {
         epsilons: &[f32],
     ) -> Result<Vec<f32>, crate::tcad::TcadError> {
         use crate::tcad::TcadError;
-        let matrix_len = n.checked_mul(n).ok_or_else(|| {
-            TcadError::InvalidState("Размер Newton Jacobian переполнен".into())
-        })?;
+        let matrix_len = n
+            .checked_mul(n)
+            .ok_or_else(|| TcadError::InvalidState("Размер Newton Jacobian переполнен".into()))?;
         if n == 0
             || base_residual.len() != n
             || perturbed_columns.len() != matrix_len
             || epsilons.len() != n
-            || epsilons.iter().any(|epsilon| !epsilon.is_finite() || *epsilon == 0.0)
+            || epsilons
+                .iter()
+                .any(|epsilon| !epsilon.is_finite() || *epsilon == 0.0)
             || base_residual
                 .iter()
                 .chain(perturbed_columns)
@@ -1800,15 +1828,16 @@ impl GpuRuntime {
         let mut base_and_epsilon = Vec::with_capacity(n * 2);
         base_and_epsilon.extend_from_slice(base_residual);
         base_and_epsilon.extend_from_slice(epsilons);
-        let mut jacobian = vec![0.0f32; matrix_len];
+        let jacobian = vec![0.0f32; matrix_len];
         let _guard = self.lock.lock().unwrap_or_else(|error| error.into_inner());
         let params_buf = self.storage_buffer("tcad-jacobian-params", bytemuck_slice(&params));
-        let base_buf =
-            self.storage_buffer("tcad-jacobian-base-epsilon", bytemuck_slice(&base_and_epsilon));
+        let base_buf = self.storage_buffer(
+            "tcad-jacobian-base-epsilon",
+            bytemuck_slice(&base_and_epsilon),
+        );
         let perturbed_buf =
             self.storage_buffer("tcad-jacobian-columns", bytemuck_slice(perturbed_columns));
-        let jacobian_buf =
-            self.storage_buffer("tcad-jacobian-output", bytemuck_slice(&jacobian));
+        let jacobian_buf = self.storage_buffer("tcad-jacobian-output", bytemuck_slice(&jacobian));
         self.run_kernel(
             "tcad-finite-difference-jacobian",
             WG_TCAD_JACOBIAN_FD_F32,
@@ -1867,6 +1896,63 @@ impl GpuRuntime {
         Ok(norm)
     }
 
+    pub(crate) fn tcad_mixed_mode_kcl_gpu_f32(
+        &self,
+        device_current_a: f32,
+        source_voltage_v: f32,
+        terminal_voltage_v: f32,
+        resistance_ohm: f32,
+        capacitance_f: f32,
+        previous_voltage_v: f32,
+        time_step_s: f32,
+        current_limit_a: Option<f32>,
+    ) -> Result<(f32, f32), crate::tcad::TcadError> {
+        use crate::tcad::TcadError;
+        let limit = current_limit_a.unwrap_or(0.0);
+        let input = [
+            device_current_a,
+            source_voltage_v,
+            terminal_voltage_v,
+            resistance_ohm,
+            capacitance_f,
+            previous_voltage_v,
+            time_step_s,
+            limit,
+            if current_limit_a.is_some() { 1.0 } else { 0.0 },
+        ];
+        if input.iter().any(|value| !value.is_finite())
+            || resistance_ohm <= 0.0
+            || capacitance_f < 0.0
+            || limit < 0.0
+        {
+            return Err(TcadError::InvalidState(
+                "Некорректные данные для GPU Mixed-Mode KCL".into(),
+            ));
+        }
+        let output = [0.0f32; 2];
+        let _guard = self.lock.lock().unwrap_or_else(|error| error.into_inner());
+        let input_buf = self.storage_buffer("tcad-mixed-mode-input", bytemuck_slice(&input));
+        let output_buf = self.storage_buffer("tcad-mixed-mode-output", bytemuck_slice(&output));
+        self.run_kernel(
+            "tcad-mixed-mode-kcl",
+            WG_TCAD_MIXED_MODE_KCL_F32,
+            &[(0, &input_buf), (1, &output_buf)],
+            1,
+            1,
+        );
+        let bytes = self.read_buffer_bytes(&output_buf, 8);
+        let values = [
+            f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            f32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        ];
+        if values.iter().any(|value| !value.is_finite()) {
+            return Err(TcadError::Gpu(
+                "GPU Mixed-Mode KCL вернул не конечный результат".into(),
+            ));
+        }
+        Ok((values[0], values[1]))
+    }
+
     pub(crate) fn tcad_apply_newton_update_gpu_f32(
         &self,
         state: &[f32],
@@ -1874,6 +1960,7 @@ impl GpuRuntime {
         update: &[f32],
         equation_stride: usize,
         species_count: usize,
+        physical_unknown_count: usize,
         damping: f32,
         temperature_floor_k: f32,
     ) -> Result<Vec<f32>, crate::tcad::TcadError> {
@@ -1882,7 +1969,8 @@ impl GpuRuntime {
             || scales.len() != state.len()
             || update.len() != state.len()
             || equation_stride == 0
-            || state.len() % equation_stride != 0
+            || physical_unknown_count % equation_stride != 0
+            || physical_unknown_count > state.len()
             || !damping.is_finite()
             || damping <= 0.0
             || damping > 1.0
@@ -1908,11 +1996,13 @@ impl GpuRuntime {
             species_count as u32,
             damping.to_bits(),
             temperature_floor_k.to_bits(),
+            physical_unknown_count as u32,
         ];
         let mut output = vec![0.0f32; n];
         let _guard = self.lock.lock().unwrap_or_else(|error| error.into_inner());
         let params_buf = self.storage_buffer("tcad-update-params", bytemuck_slice(&params));
-        let state_buf = self.storage_buffer("tcad-update-state-scales", bytemuck_slice(&packed_state));
+        let state_buf =
+            self.storage_buffer("tcad-update-state-scales", bytemuck_slice(&packed_state));
         let update_buf = self.storage_buffer("tcad-update-delta", bytemuck_slice(update));
         let output_buf = self.storage_buffer("tcad-update-output", bytemuck_slice(&output));
         self.run_kernel(
@@ -1970,8 +2060,10 @@ impl GpuRuntime {
             num_subbands as u32,
         ];
         let params_f = [ni_cm3, nd_cm3, na_cm3];
-        let params_u_buf = self.storage_buffer("quantum-carrier-params-u", bytemuck_slice(&params_u));
-        let params_f_buf = self.storage_buffer("quantum-carrier-params-f", bytemuck_slice(&params_f));
+        let params_u_buf =
+            self.storage_buffer("quantum-carrier-params-u", bytemuck_slice(&params_u));
+        let params_f_buf =
+            self.storage_buffer("quantum-carrier-params-f", bytemuck_slice(&params_f));
         let sheet_densities_buf = self.storage_buffer(
             "quantum-carrier-sheet-densities",
             bytemuck_slice(if sheet_densities_m2.is_empty() {
@@ -2034,9 +2126,7 @@ fn estimate_vram_bytes(info: &wgpu::AdapterInfo, adapter: &wgpu::Adapter) -> u64
 
 fn bytemuck_slice<T>(slice: &[T]) -> &[u8] {
     // Безопасное представление POD-срезов без внешней зависимости bytemuck.
-    unsafe {
-        std::slice::from_raw_parts(slice.as_ptr() as *const u8, std::mem::size_of_val(slice))
-    }
+    unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, std::mem::size_of_val(slice)) }
 }
 
 fn read_vec4_f32(bytes: &[u8]) -> Vec<[f32; 4]> {
@@ -2163,7 +2253,9 @@ pub fn gpu_available() -> bool {
 
 /// Признак доступности GPU FP64-ядер (FEM/Quantum-Poisson).
 pub fn gpu_f64_available() -> bool {
-    GpuRuntime::global().map(|g| g.supports_f64()).unwrap_or(false)
+    GpuRuntime::global()
+        .map(|g| g.supports_f64())
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -2234,7 +2326,11 @@ mod tests {
                 ny: grid.ny,
                 nz: grid.nz,
                 inv_dx2: 1.0 / (grid.dx * grid.dx),
-                inv_dy2: if grid.ny > 1 { 1.0 / (grid.dy * grid.dy) } else { 0.0 },
+                inv_dy2: if grid.ny > 1 {
+                    1.0 / (grid.dy * grid.dy)
+                } else {
+                    0.0
+                },
                 inv_dz2: 1.0 / (grid.dz * grid.dz),
                 robin_alpha: grid.robin_alpha,
                 dz: grid.dz,
@@ -2251,7 +2347,11 @@ mod tests {
                 for (i, (g, c)) in gpu_out.iter().zip(cpu_out.iter()).enumerate() {
                     let inv_scale = grid.eps_r[i]
                         * (1.0 / (grid.dx * grid.dx)
-                            + if grid.ny > 1 { 1.0 / (grid.dy * grid.dy) } else { 0.0 }
+                            + if grid.ny > 1 {
+                                1.0 / (grid.dy * grid.dy)
+                            } else {
+                                0.0
+                            }
                             + 1.0 / (grid.dz * grid.dz));
                     let tol = 1e-12 * (inv_scale * x_scale * 4.0).max(1.0);
                     assert!(
@@ -2272,26 +2372,22 @@ mod tests {
                 "относительная невязка GPU CG слишком велика: {:.3e}",
                 solution.2 / rhs_scale
             );
-            let (cpu_solution, _, cpu_res) =
-                crate::quantum_poisson::solve_poisson_cg_with_apply(
-                    &grid,
-                    &rhs,
-                    &x,
-                    1e-8,
-                    200,
-                    |a, b| grid.apply_stencil(a, b),
-                )
-                .expect("cpu stencil cg");
+            let (cpu_solution, _, cpu_res) = crate::quantum_poisson::solve_poisson_cg_with_apply(
+                &grid,
+                &rhs,
+                &x,
+                1e-8,
+                200,
+                |a, b| grid.apply_stencil(a, b),
+            )
+            .expect("cpu stencil cg");
             assert!(cpu_res <= 1e-5 * rhs_scale);
             let sol_scale = cpu_solution
                 .iter()
                 .fold(0.0_f64, |m, &v| m.max(v.abs()))
                 .max(1.0);
             for (g, c) in solution.0.iter().zip(cpu_solution.iter()) {
-                assert!(
-                    (g - c).abs() <= 1e-6 * sol_scale,
-                    "gpu_sol={g} cpu_sol={c}"
-                );
+                assert!((g - c).abs() <= 1e-6 * sol_scale, "gpu_sol={g} cpu_sol={c}");
             }
         }
     }
@@ -2318,8 +2414,7 @@ mod tests {
         };
         let sheet_densities = [2.0e16, 2.5e16, 3.0e16, 3.5e16];
         let wavefunctions = [
-            1.0e5, 2.0e5, 3.0e5, 1.5e5, 2.5e5, 3.5e5, 1.2e5, 2.2e5, 3.2e5, 1.8e5,
-            2.8e5, 3.8e5,
+            1.0e5, 2.0e5, 3.0e5, 1.5e5, 2.5e5, 3.5e5, 1.2e5, 2.2e5, 3.2e5, 1.8e5, 2.8e5, 3.8e5,
         ];
         let hole_equilibrium = [1.0e20; 6];
         let (density, charge) = gpu
@@ -2344,9 +2439,7 @@ mod tests {
             n_m3 = n_m3.max(1.0);
             let expected_density = n_m3 * 1e-6;
             let ni_m3 = 1.0e16;
-            let p_m3 = ((ni_m3 * ni_m3) / n_m3)
-                .min(hole_equilibrium[id])
-                .max(1.0);
+            let p_m3 = ((ni_m3 * ni_m3) / n_m3).min(hole_equilibrium[id]).max(1.0);
             let expected_charge = 1.602_176_634e-19 * (p_m3 - n_m3);
             assert!((density[id] - expected_density).abs() <= expected_density * 1e-12);
             assert!((charge[id] - expected_charge).abs() <= expected_charge.abs() * 1e-12);
