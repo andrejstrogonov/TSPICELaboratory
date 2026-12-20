@@ -189,7 +189,7 @@ impl SystemScanReport {
                     "GPU: {}{}{}{}\n",
                     gpu.info.summary(),
                     if gpu.active { " [активна]" } else { "" },
-                    if gpu.info.is_rtx40 { " [RTX 40]" } else { "" },
+                    if gpu.info.is_rtx40 { " [RTX 40]" } else if gpu.info.is_rtx30 { " [RTX 30]" } else { "" },
                     if gpu.cuda_capable { " [CUDA]" } else { "" }
                 ));
             }

@@ -29,6 +29,7 @@ use tspice_solver::neural_gnn::{
     GraphMeshEncoder, GnnConfig, GnnWarmStart, IvJacobian, OperatingPoint, PhysicsInformedLoss,
     PinnLossReport, QualityGateReport, SemiconductorGnn,
 };
+use tspice_solver::compute_control::{build_compute_control, ComputeControlReport};
 use tspice_solver::system_scan::{scan_system, SystemScanReport};
 use tspice_solver::lattice::{
     generate_lattice_for_kind, load_lattice_parquet, save_lattice_parquet, LatticeParams,
@@ -468,6 +469,7 @@ pub struct TspiceWorkbenchApp {
 
     // Полное сканирование компьютера
     system_report: Option<SystemScanReport>,
+    compute_control: Option<ComputeControlReport>,
     system_scan_auto_attempted: bool,
     system_scan_log: Vec<String>,
 
@@ -569,6 +571,7 @@ impl Default for TspiceWorkbenchApp {
             defect_grid_n: 32,
             defect_seed: 0x5EED_2026,
             system_report: None,
+            compute_control: None,
             system_scan_auto_attempted: false,
             system_scan_log: Vec::new(),
             neural_kind: SurrogateKind::Poisson,
@@ -2768,6 +2771,7 @@ impl TspiceWorkbenchApp {
 
     fn system_scan_action(&mut self) {
         let report = scan_system();
+        let control = build_compute_control(&report);
         let summary = report.summary();
         self.system_scan_log.push(format!(
             "Сканирование #{}, ОС {}: {} GPU, CUDA {} (устройств {})",
@@ -2781,13 +2785,15 @@ impl TspiceWorkbenchApp {
             self.system_scan_log.remove(0);
         }
         let status = format!(
-            "Сканирование ПК: {} ядер CPU, {:.2} ГБ ОЗУ, {} GPU, CUDA {}",
+            "Сканирование ПК: {} ядер CPU, {:.2} ГБ ОЗУ, {} GPU, CUDA {} · профиль: {}",
             report.cpu.logical_cores,
             report.memory.total_gb(),
             report.gpus.len(),
-            if report.cuda.runtime_present { "доступна" } else { "недоступна" }
+            if report.cuda.runtime_present { "доступна" } else { "недоступна" },
+            control.profile_label()
         );
         self.system_report = Some(report);
+        self.compute_control = Some(control);
         self.system_scan_auto_attempted = true;
         self.status = status;
         self.error = None;
@@ -3161,13 +3167,17 @@ impl TspiceWorkbenchApp {
     }
 
     fn system_scan_tab_ui(&mut self, ui: &mut egui::Ui) {
-        if self.system_report.is_none() && !self.system_scan_auto_attempted {
+        if (self.system_report.is_none() || self.compute_control.is_none())
+            && !self.system_scan_auto_attempted
+        {
             self.system_scan_auto_attempted = true;
             self.system_scan_action();
         }
         let report = self.system_report.clone();
+        let control = self.compute_control.clone();
         let log = self.system_scan_log.clone();
         let mut do_scan = false;
+        let mut apply_policy = false;
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(320.0);
@@ -3179,6 +3189,12 @@ impl TspiceWorkbenchApp {
                     ui.label(RichText::new(GpuRuntime::status_summary()).small());
                     if ui.button("Сканировать заново").clicked() {
                         do_scan = true;
+                    }
+                    if let Some(control) = &control {
+                        ui.label(RichText::new(control.profile_label()).small());
+                        if ui.small_button("Применить рекомендации").clicked() {
+                            apply_policy = true;
+                        }
                     }
                     ui.separator();
                     ui.label(RichText::new("Журнал сканирований").strong());
@@ -3293,10 +3309,11 @@ impl TspiceWorkbenchApp {
                         );
                         ui.label(
                             RichText::new(format!(
-                                "    тип {} · vendor {:#x} · device {:#x} · RTX 40: {} · CUDA-capable: {}",
+                                "    тип {} · vendor {:#x} · device {:#x} · RTX 30: {} · RTX 40: {} · CUDA-capable: {}",
                                 gpu.info.device_type,
                                 gpu.info.vendor,
                                 gpu.info.device,
+                                if gpu.info.is_rtx30 { "да" } else { "нет" },
                                 if gpu.info.is_rtx40 { "да" } else { "нет" },
                                 if gpu.cuda_capable { "да" } else { "нет" }
                             ))
@@ -3338,6 +3355,78 @@ impl TspiceWorkbenchApp {
                         ui.label(RichText::new(format!("CUDA ошибка: {err}")).color(egui::Color32::YELLOW));
                     }
                     ui.separator();
+                    ui.heading("Рекомендации по расчётам");
+                    if let Some(control) = &control {
+                        ui.label(
+                            RichText::new(control.profile_label())
+                                .strong()
+                                .color(egui::Color32::from_rgb(130, 220, 150)),
+                        );
+                        ui.label(format!(
+                            "GPU: {}",
+                            control.assessment.gpu_label()
+                        ));
+                        if let Some(gen) = control.assessment.nvidia_generation {
+                            ui.label(RichText::new(format!(
+                                "Поколение: {} · серия RTX {} · compute capability: {} · драйвер: {}",
+                                gen.label(),
+                                control
+                                    .assessment
+                                    .nvidia_series
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_else(|| "—".into()),
+                                control
+                                    .assessment
+                                    .compute_capability
+                                    .as_deref()
+                                    .unwrap_or("н/д"),
+                                control
+                                    .assessment
+                                    .driver_version
+                                    .as_deref()
+                                    .unwrap_or("н/д")
+                            ))
+                            .small());
+                        }
+                        for warning in &control.warnings {
+                            ui.label(RichText::new(format!("⚠ {warning}"))
+                                .small()
+                                .color(egui::Color32::YELLOW));
+                        }
+                        for rec in &control.recommendations {
+                            let color = if rec.use_gpu {
+                                egui::Color32::from_rgb(120, 230, 150)
+                            } else {
+                                egui::Color32::from_rgb(190, 195, 205)
+                            };
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} — {}",
+                                        rec.title,
+                                        rec.backend.label()
+                                    ))
+                                    .strong()
+                                    .color(color),
+                                );
+                                if let Some(factor) = rec.estimated_speedup_factor {
+                                    ui.label(
+                                        RichText::new(format!("≈{factor:.1}× к CPU (оценка)"))
+                                            .small(),
+                                    );
+                                }
+                            });
+                            ui.label(RichText::new(&rec.reason).small());
+                            ui.label(
+                                RichText::new(format!("    фолбэк: {}", rec.fallback))
+                                    .small()
+                                    .color(egui::Color32::GRAY),
+                            );
+                        }
+                    } else {
+                        ui.label("Нет данных для рекомендаций — выполните сканирование.");
+                    }
+                    ui.separator();
                     egui::CollapsingHeader::new("JSON отчёта")
                         .default_open(false)
                         .show(ui, |ui| {
@@ -3352,6 +3441,16 @@ impl TspiceWorkbenchApp {
                 });
             });
         });
+        if apply_policy {
+            if let Some(control) = &self.compute_control {
+                self.gpu_enabled = !control.gpu_calculations().is_empty();
+                self.status = format!(
+                    "Применены рекомендации: GPU {} · {}",
+                    if self.gpu_enabled { "включён" } else { "выключен" },
+                    control.profile_label()
+                );
+            }
+        }
         if do_scan {
             self.system_scan_action();
         }
@@ -4702,6 +4801,12 @@ mod tests {
         let report = app.system_report.clone().expect("scan report");
         assert!(report.cpu.logical_cores >= 1);
         assert!(report.memory.total_bytes > 0);
+        let control = app.compute_control.clone().expect("compute control");
+        assert_eq!(
+            control.recommendations.len(),
+            tspice_solver::compute_control::CalculationKind::ALL.len()
+        );
+        assert!(control.summary().contains("Профиль:"));
         assert!(!app.system_scan_log.is_empty());
         let json = report.to_json_string();
         assert!(json.contains("\"cpu\""));

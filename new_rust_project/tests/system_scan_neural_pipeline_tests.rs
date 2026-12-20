@@ -6,7 +6,38 @@ use tspice_solver::neural_gnn::{
     check_iv_quality_gates, compute_iv_jacobian, prepare_warm_start, GraphMeshEncoder, GraphTargets,
     GnnConfig, OperatingPoint, PhysicsInformedLoss, SemiconductorGnn,
 };
+use tspice_solver::compute_control::{control_for_system, CalculationKind};
 use tspice_solver::system_scan::scan_system;
+
+#[test]
+fn compute_control_recommends_backends_for_current_machine() {
+    let control = control_for_system();
+    assert_eq!(
+        control.recommendations.len(),
+        CalculationKind::ALL.len()
+    );
+    assert!(control.summary().contains("Профиль:"));
+    assert!(control
+        .recommendations
+        .iter()
+        .all(|r| !r.reason.is_empty() && !r.fallback.is_empty()));
+    let json = control.to_json_string();
+    assert!(json.contains("\"profile\""));
+    assert!(json.contains("\"recommendations\""));
+    for kind in CalculationKind::ALL {
+        assert!(control.recommendation(kind).is_some());
+    }
+    // Правило согласованности: FP64-задачи не должны уходить на GPU без shader-f64.
+    if !control.assessment.active_gpu_fp64 {
+        for kind in [
+            CalculationKind::FemThermal,
+            CalculationKind::FemElectrostatics,
+            CalculationKind::QuantumPoisson,
+        ] {
+            assert!(!control.should_use_gpu(kind));
+        }
+    }
+}
 
 #[test]
 fn system_scan_reports_consistent_resources_and_json() {

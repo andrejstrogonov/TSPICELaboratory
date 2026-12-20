@@ -231,9 +231,30 @@ pub struct GpuAdapterInfo {
     pub vram_bytes: u64,
     pub supports_f64: bool,
     pub is_rtx40: bool,
+    pub is_rtx30: bool,
 }
 
 impl GpuAdapterInfo {
+    /// Определяет серию NVIDIA RTX по имени адаптера (30/40 и т.д.).
+    pub fn nvidia_series(&self) -> Option<u32> {
+        let lower = self.name.to_ascii_lowercase();
+        for series in [50u32, 40, 30, 20, 16] {
+            if lower.contains(&format!("rtx {series}")) || lower.contains(&format!("rtx{series}")) {
+                return Some(series);
+            }
+        }
+        None
+    }
+
+    pub fn is_nvidia(&self) -> bool {
+        let lower = self.name.to_ascii_lowercase();
+        lower.contains("nvidia")
+            || lower.contains("geforce")
+            || lower.contains("rtx")
+            || lower.contains("quadro")
+            || lower.contains("tesla")
+    }
+
     pub fn summary(&self) -> String {
         format!(
             "{} · {} · {} · VRAM {:.1} ГБ{}",
@@ -255,6 +276,8 @@ impl GpuAdapterInfo {
             "vram_bytes": self.vram_bytes,
             "supports_f64": self.supports_f64,
             "is_rtx40": self.is_rtx40,
+            "is_rtx30": self.is_rtx30,
+            "nvidia_series": self.nvidia_series(),
         })
     }
 
@@ -269,6 +292,7 @@ impl GpuAdapterInfo {
                 vram_bytes: estimate_vram_bytes(&info, &adapter),
                 supports_f64: adapter.features().contains(wgpu::Features::SHADER_F64),
                 is_rtx40: lower.contains("rtx 40") || lower.contains("rtx40"),
+                is_rtx30: lower.contains("rtx 30") || lower.contains("rtx30"),
                 name: info.name,
                 backend: format!("{:?}", info.backend),
                 device_type: format!("{:?}", info.device_type),
@@ -400,6 +424,7 @@ impl GpuRuntime {
         let vram_bytes = estimate_vram_bytes(&info, &adapter);
         let lower = info.name.to_ascii_lowercase();
         let is_rtx40 = lower.contains("rtx 40") || lower.contains("rtx40");
+        let is_rtx30 = lower.contains("rtx 30") || lower.contains("rtx30");
         Some(GpuRuntime {
             info: GpuAdapterInfo {
                 name: info.name,
@@ -410,6 +435,7 @@ impl GpuRuntime {
                 vram_bytes,
                 supports_f64,
                 is_rtx40,
+                is_rtx30,
             },
             device,
             queue,
@@ -419,6 +445,12 @@ impl GpuRuntime {
 
     pub fn info(&self) -> &GpuAdapterInfo {
         &self.info
+    }
+
+    pub fn is_nvidia_30_or_40(&self) -> bool {
+        self.info.is_rtx30
+            || self.info.is_rtx40
+            || matches!(self.info.nvidia_series(), Some(30 | 40))
     }
 
     pub fn supports_f64(&self) -> bool {

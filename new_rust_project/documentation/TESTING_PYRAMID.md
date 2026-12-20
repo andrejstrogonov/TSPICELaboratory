@@ -14,7 +14,7 @@ cargo test --offline -p tspice_solver --lib
 cargo test --offline -p tspice_ui --lib
 ```
 
-Покрытие (`tspice_solver`, 53 теста):
+Покрытие (`tspice_solver`, 57 тестов):
 
 - `gpu` — доступность wgpu-адаптера, совпадение GPU/CPU ядер поля решётки, плотности
   дефектов, FP64 CSR matvec и 5/7-точечного шаблона; CG на GPU против CPU.
@@ -26,6 +26,9 @@ cargo test --offline -p tspice_ui --lib
 - `defects` — аррениусовские тренды, модели выхода годных, плотность дислокаций,
   термобюджет, GPU/CPU карта дефектов, классификация дефектов по пластине.
 - `system_scan` — тесты положительных ресурсов CPU/памяти и корректности JSON.
+- `compute_control` — рекомендации вычислительного маршрута: распознавание NVIDIA
+  RTX 30 (Ampere, 8.6) и RTX 40 (Ada, 8.9), профили GPU-first/FP32-гибрид/CPU-only,
+  согласованность FP64-рекомендаций с shader-f64 и JSON/сводка.
 - `neural` — U-Net на Rust: соответствие спецификаций Python-схеме, детерминизм
   синтетики, формы forward/backward, проверка градиента конечной разностью,
   обучение с падением loss и held-out метриками, чекпоинты, 3D warm start.
@@ -57,9 +60,10 @@ cargo test --offline -p tspice_lab --test geometry_catalog_tests \
   отклонение повреждённого файла.
 - `tests/defects_pipeline_tests.rs` (4) — расчёт дефектов для всех семейств, физические
   тренды, пространственные карты (случайная и по снимку решётки), backend GPU/CPU.
-- `tests/system_scan_neural_pipeline_tests.rs` (3) — сканирование ресурсов и JSON,
-  полный цикл Rust U-Net (датасет → обучение → held-out оценка → чекпоинт → warm start),
-  GNN-конвейер (граф → forward → PINN → якобиан → warm start → гейт ВАХ).
+- `tests/system_scan_neural_pipeline_tests.rs` (4) — сканирование ресурсов и JSON,
+  рекомендации управляющего модуля по оборудованию, полный цикл Rust U-Net
+  (датасет → обучение → held-out оценка → чекпоинт → warm start), GNN-конвейер
+  (граф → forward → PINN → якобиан → warm start → гейт ВАХ).
 - `tests/tspice_solver_tests.rs` (22) — существующие интеграционные тесты конвейера
   A-0..A-6 (PDE, память, FEM, quantum, технологические модели, SQLite).
 
@@ -85,6 +89,6 @@ export PATH="$HOME/.cargo/bin:$PATH"
 cargo test --offline --workspace
 ```
 
-Ожидаемый результат: 100 тестов, 0 ошибок (53 unit `tspice_solver` + 7 unit `tspice_ui` +
+Ожидаемый результат: 105 тестов, 0 ошибок (57 unit `tspice_solver` + 7 unit `tspice_ui` +
 22 интеграционных существующих + 5 geometry + 3 lattice/Parquet + 4 defects +
-3 system_scan/neural + 3 E2E).
+4 system_scan/neural/control + 3 E2E).
