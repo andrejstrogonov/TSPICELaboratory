@@ -17,7 +17,7 @@ pub use tspice_domain::{domain, geometry, io, parquet};
 pub use tspice_neural_gpu::{neural, neural_gnn};
 pub use tspice_physics::{
     compute_control, defects, extraction, fem, gpu, gradient_comparison, hybrid_runtime, lattice,
-    memory_state, quantum_poisson, reduced_pde, system_scan, verification,
+    memory_state, memory_transport, quantum_poisson, reduced_pde, system_scan, verification,
 };
 pub use tspice_tech::tech;
 
@@ -25,23 +25,22 @@ pub use tspice_tech::tech;
 pub mod python_bridge;
 
 // Рекспорт ключевых типов домена и фасада для удобства потребителей.
+pub use compute_control::{
+    build_compute_control, classify_nvidia_generation, control_for_system, plan_quantum_execution,
+    CalculationKind, CalculationRecommendation, ComputeControlReport, HardwareAssessment,
+    NvidiaGeneration, QuantumExecutionPlan, RecommendedBackend,
+};
+pub use defects::{calculate_defects, compute_defect_map, DefectMap, DefectParams, DefectReport};
 pub use domain::{CurveResult, Device, DeviceKind, DomainError, FieldResult, SweepConfig};
 pub use engine::{
     extract_compact_model, generate_memory_verilog_a, measurement_to_idvg_sweeps,
-    solve_memory_characteristics, solve_pde_characteristics, solve_quantum_charge_distribution,
-    solve_quasistatic_electric_field, solve_steady_thermal,
+    solve_memory_characteristics, solve_memory_transport_fields, solve_pde_characteristics,
+    solve_quantum_charge_distribution, solve_quantum_fields, solve_quasistatic_electric_field,
+    solve_steady_thermal, QuantumFieldSet,
 };
-pub use io::{load_cad_device_model, load_measurement, load_stl, Measurement, StlMesh};
 pub use geometry::{all_geometries, geometry_for_kind, DeviceGeometry, GeometryLayer, LatticeSpec};
+pub use io::{load_cad_device_model, load_measurement, load_stl, Measurement, StlMesh};
 pub use lattice::{generate_lattice, generate_lattice_for_kind, LatticeParams, LatticeSnapshot};
-pub use defects::{calculate_defects, compute_defect_map, DefectMap, DefectParams, DefectReport};
-pub use parquet::{parquet_file_info, read_parquet, write_parquet, ParquetFileInfo, ParquetTable};
-pub use system_scan::{scan_system, CpuInfo, CudaStatus, GpuScanEntry, MemoryInfo, SystemScanReport};
-pub use compute_control::{
-    build_compute_control, classify_nvidia_generation, control_for_system,
-    plan_quantum_execution, CalculationKind, CalculationRecommendation, ComputeControlReport,
-    HardwareAssessment, NvidiaGeneration, QuantumExecutionPlan, RecommendedBackend,
-};
 pub use neural::{
     all_model_specs, create_test_example, evaluate, generate_test_examples, load_checkpoint,
     model_spec, predict_field_warm_start, save_checkpoint, train_model, CheckpointMetadata,
@@ -49,7 +48,11 @@ pub use neural::{
     UnetModel, WarmStartFields, WarmStartParams,
 };
 pub use neural_gnn::{
-    check_iv_quality_gates, compute_iv_jacobian, prepare_warm_start, GraphData, GraphMeshEncoder,
-    GnnConfig, GnnOutput, GnnWarmStart, IvJacobian, OperatingPoint, PhysicsInformedLoss,
+    check_iv_quality_gates, compute_iv_jacobian, prepare_warm_start, GnnConfig, GnnOutput,
+    GnnWarmStart, GraphData, GraphMeshEncoder, IvJacobian, OperatingPoint, PhysicsInformedLoss,
     QualityGateReport, SemiconductorGnn,
+};
+pub use parquet::{parquet_file_info, read_parquet, write_parquet, ParquetFileInfo, ParquetTable};
+pub use system_scan::{
+    scan_system, CpuInfo, CudaStatus, GpuScanEntry, MemoryInfo, SystemScanReport,
 };

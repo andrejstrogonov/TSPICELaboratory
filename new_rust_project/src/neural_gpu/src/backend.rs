@@ -1,6 +1,6 @@
 use std::sync::OnceLock;
 
-use burn::backend::{Autodiff, Wgpu, wgpu::WgpuDevice};
+use burn::backend::{wgpu::WgpuDevice, Autodiff, Wgpu};
 use burn::tensor::Tensor;
 
 pub type GnnBackend = Wgpu<f32, i32>;

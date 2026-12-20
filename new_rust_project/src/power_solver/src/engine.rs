@@ -56,7 +56,8 @@ impl DeviceParameterConversions for Device {
 
     fn to_reduced_pde(&self) -> crate::reduced_pde::DeviceParameters {
         crate::reduced_pde::DeviceParameters {
-            device_type: reduced_pde_family(self.kind).unwrap_or(crate::reduced_pde::DeviceType::PlanarMosfet),
+            device_type: reduced_pde_family(self.kind)
+                .unwrap_or(crate::reduced_pde::DeviceType::PlanarMosfet),
             epsilon_ox: self.epsilon_r_ox,
             epsilon_semi: self.epsilon_r,
             electron_mobility_cm2_vs: self.electron_mobility_cm2_vs,
@@ -72,9 +73,12 @@ impl DeviceParameterConversions for Device {
     }
 
     fn to_memory(&self) -> crate::memory_state::MemoryDeviceParameters {
+        let defaults = crate::memory_state::MemoryDeviceParameters::default();
         crate::memory_state::MemoryDeviceParameters {
             device_type: match self.kind {
-                crate::domain::DeviceKind::Memtransistor => crate::memory_state::MemoryDeviceType::Memtransistor,
+                crate::domain::DeviceKind::Memtransistor => {
+                    crate::memory_state::MemoryDeviceType::Memtransistor
+                }
                 _ => crate::memory_state::MemoryDeviceType::Memristor,
             },
             temperature_k: self.temperature_k,
@@ -93,6 +97,41 @@ impl DeviceParameterConversions for Device {
             initial_state: self.initial_state,
             state_relaxation_ms: self.state_relaxation_ms,
             gate_coupling: self.gate_coupling,
+            vacancy_concentration_cm3: self
+                .geometry
+                .get("vacancy_concentration_cm3")
+                .copied()
+                .unwrap_or(defaults.vacancy_concentration_cm3),
+            vacancy_site_density_cm3: self
+                .geometry
+                .get("vacancy_site_density_cm3")
+                .copied()
+                .unwrap_or(defaults.vacancy_site_density_cm3),
+            hopping_activation_ev: self
+                .geometry
+                .get("hopping_activation_ev")
+                .copied()
+                .unwrap_or(defaults.hopping_activation_ev),
+            hopping_distance_nm: self
+                .geometry
+                .get("hopping_distance_nm")
+                .copied()
+                .unwrap_or(defaults.hopping_distance_nm),
+            localization_length_nm: self
+                .geometry
+                .get("localization_length_nm")
+                .copied()
+                .unwrap_or(defaults.localization_length_nm),
+            hopping_attempt_frequency_hz: self
+                .geometry
+                .get("hopping_attempt_frequency_hz")
+                .copied()
+                .unwrap_or(defaults.hopping_attempt_frequency_hz),
+            vacancy_charge_number: self
+                .geometry
+                .get("vacancy_charge_number")
+                .copied()
+                .unwrap_or(defaults.vacancy_charge_number),
         }
     }
 
@@ -115,8 +154,8 @@ impl DeviceParameterConversions for Device {
 }
 
 fn quantum_family(kind: crate::domain::DeviceKind) -> crate::quantum_poisson::DeviceFamily {
-    use crate::quantum_poisson::DeviceFamily as QF;
     use crate::domain::DeviceKind as K;
+    use crate::quantum_poisson::DeviceFamily as QF;
     match kind {
         K::PlanarMosfet => QF::PlanarMosfet,
         K::FdSoi => QF::FdSoi,
@@ -132,8 +171,8 @@ fn quantum_family(kind: crate::domain::DeviceKind) -> crate::quantum_poisson::De
 }
 
 fn reduced_pde_family(kind: crate::domain::DeviceKind) -> Option<crate::reduced_pde::DeviceType> {
-    use crate::reduced_pde::DeviceType as RT;
     use crate::domain::DeviceKind as K;
+    use crate::reduced_pde::DeviceType as RT;
     Some(match kind {
         K::PlanarMosfet => RT::PlanarMosfet,
         K::FdSoi => RT::FdSoi,
@@ -148,8 +187,8 @@ fn reduced_pde_family(kind: crate::domain::DeviceKind) -> Option<crate::reduced_
 }
 
 fn extraction_family(kind: crate::domain::DeviceKind) -> Option<crate::extraction::DeviceType> {
-    use crate::extraction::DeviceType as ET;
     use crate::domain::DeviceKind as K;
+    use crate::extraction::DeviceType as ET;
     match kind {
         K::PlanarMosfet => Some(ET::PlanarMosfet),
         K::FdSoi => Some(ET::FdSoi),
@@ -167,8 +206,14 @@ fn extraction_family(kind: crate::domain::DeviceKind) -> Option<crate::extractio
 // Высокоуровневые функции запуска решателей
 // -----------------------------------------------------------------------------
 
-/// A-2 · Самосогласованный Quantum-Poisson (замена solve_quantum_charge_distribution из Python).
-pub fn solve_quantum_charge_distribution(
+#[derive(Debug, Clone)]
+pub struct QuantumFieldSet {
+    pub electron_density: FieldResult,
+    pub potential: FieldResult,
+    pub electric_field: FieldResult,
+}
+
+fn solve_quantum(
     device: &Device,
     gate_voltage: f64,
     drain_voltage: f64,
@@ -176,7 +221,14 @@ pub fn solve_quantum_charge_distribution(
     grid_shape: (usize, usize, usize),
     effective_mass_ratio: f64,
     use_gpu: bool,
-) -> Result<FieldResult, DomainError> {
+) -> Result<
+    (
+        crate::quantum_poisson::QuantumFieldSolution,
+        String,
+        HashMap<String, f64>,
+    ),
+    DomainError,
+> {
     if !device.kind.supports_quantum() {
         return Err(DomainError::Unsupported(format!(
             "Quantum-Poisson не применим к семейству {}",
@@ -185,7 +237,9 @@ pub fn solve_quantum_charge_distribution(
     }
     let (nx, ny, nz) = grid_shape;
     if nx * ny * nz > 300_000 {
-        return Err(DomainError::Validation("Слишком крупная сетка Quantum-Poisson (лимит 300k узлов)".into()));
+        return Err(DomainError::Validation(
+            "Слишком крупная сетка Quantum-Poisson (лимит 300k узлов)".into(),
+        ));
     }
     let mode = if dimension.eq_ignore_ascii_case("3d") {
         crate::quantum_poisson::QuantumGridMode::Mode3D { nx, ny, nz }
@@ -214,27 +268,135 @@ pub fn solve_quantum_charge_distribution(
         crate::quantum_poisson::solve_quantum_charge_distribution(&params, &cfg, accelerator_ref)
             .map_err(|e| DomainError::Unsupported(e.to_string()))?;
 
-    let (sx, sy, sz) = solution.shape;
     let max_den = solution.values.iter().cloned().fold(0.0, f64::max);
     let mut metrics = HashMap::new();
-    metrics.insert("QUANTUM_ITERATIONS".into(), solution.convergence_history.len() as f64);
+    metrics.insert(
+        "QUANTUM_ITERATIONS".into(),
+        solution.convergence_history.len() as f64,
+    );
     metrics.insert("MAX_ELECTRON_DENSITY_CM3".into(), max_den);
-    metrics.insert("CONVERGED".into(), if solution.converged { 1.0 } else { 0.0 });
+    metrics.insert(
+        "CONVERGED".into(),
+        if solution.converged { 1.0 } else { 0.0 },
+    );
 
     let backend = match solution.backend {
         crate::quantum_poisson::ComputeBackend::CudaFp64 => match &accelerator {
-            Some(acc) => format!("GPU wgpu FP64 ({} · charge + stencil-CG)", acc.adapter_name()),
+            Some(acc) => format!(
+                "GPU wgpu FP64 ({} · charge + stencil-CG)",
+                acc.adapter_name()
+            ),
             None => "GPU FP64 (charge + stencil-CG)".into(),
         },
         crate::quantum_poisson::ComputeBackend::CpuFallback => "CPU (Rust Newton-CG)".into(),
     };
 
+    Ok((solution, backend, metrics))
+}
+
+/// A-2 · Самосогласованный Quantum-Poisson: карта концентрации электронов.
+pub fn solve_quantum_charge_distribution(
+    device: &Device,
+    gate_voltage: f64,
+    drain_voltage: f64,
+    dimension: &str,
+    grid_shape: (usize, usize, usize),
+    effective_mass_ratio: f64,
+    use_gpu: bool,
+) -> Result<FieldResult, DomainError> {
+    let (solution, backend, metrics) = solve_quantum(
+        device,
+        gate_voltage,
+        drain_voltage,
+        dimension,
+        grid_shape,
+        effective_mass_ratio,
+        use_gpu,
+    )?;
+    let (nx, ny, nz) = solution.shape;
     Ok(FieldResult {
         values: solution.values,
-        shape: [sx, sy, sz],
+        shape: [nx, ny, nz],
         backend,
         metrics,
-        description: "Самосогласованный Quantum-Poisson (подзоны Шрёдингера + Fermi–Dirac)".into(),
+        description: "Самосогласованная плотность электронов Quantum-Poisson".into(),
+    })
+}
+
+/// A-2 · Электростатические поля из того же самосогласованного Quantum-Poisson решения.
+pub fn solve_quantum_fields(
+    device: &Device,
+    gate_voltage: f64,
+    drain_voltage: f64,
+    dimension: &str,
+    grid_shape: (usize, usize, usize),
+    effective_mass_ratio: f64,
+    use_gpu: bool,
+) -> Result<QuantumFieldSet, DomainError> {
+    let (solution, backend, metrics) = solve_quantum(
+        device,
+        gate_voltage,
+        drain_voltage,
+        dimension,
+        grid_shape,
+        effective_mass_ratio,
+        use_gpu,
+    )?;
+    let (nx, ny, nz) = solution.shape;
+    let shape = [nx, ny, nz];
+    let dx = device.length_um * 1e-6 / (nx.saturating_sub(1).max(1) as f64);
+    let dy = if ny > 1 {
+        device.effective_width_um() * 1e-6 / (ny - 1) as f64
+    } else {
+        1.0
+    };
+    let dz = device.body_thickness_nm * 1e-9 / (nz.saturating_sub(1).max(1) as f64);
+    let gpu = crate::gpu::GpuRuntime::global().ok_or_else(|| {
+        DomainError::Unsupported(
+            "GPU недоступен: вычисление электрического поля Quantum-Poisson на CPU отключено"
+                .into(),
+        )
+    })?;
+    let electric_field = gpu
+        .electric_field_magnitude_f32(
+            &solution.potential_v,
+            shape,
+            [dx, dy, dz],
+        )
+        .ok_or_else(|| {
+            DomainError::Unsupported(
+                "GPU не смог вычислить модуль градиента Quantum-Poisson".into(),
+            )
+        })?;
+    let max_field = electric_field.iter().copied().fold(0.0, f64::max);
+    let mut potential_metrics = metrics.clone();
+    potential_metrics.insert("MAX_ELECTRIC_FIELD_V_M".into(), max_field);
+    let base_description = "Самосогласованный Quantum-Poisson (подзоны Шрёдингера + Fermi–Dirac)";
+    Ok(QuantumFieldSet {
+        electron_density: FieldResult {
+            values: solution.values,
+            shape,
+            backend: backend.clone(),
+            metrics: metrics.clone(),
+            description: "Плотность электронов n(x,y,z) [см⁻³]".into(),
+        },
+        potential: FieldResult {
+            values: solution.potential_v,
+            shape,
+            backend: backend.clone(),
+            metrics: potential_metrics.clone(),
+            description: format!("{base_description}: потенциал φ(x,y,z) [В]"),
+        },
+        electric_field: FieldResult {
+            values: electric_field,
+            shape,
+            backend: format!(
+                "GPU wgpu FP32 ({} · ∇φ)",
+                gpu.info().name
+            ),
+            metrics: potential_metrics,
+            description: "Модуль поля |E| = |∇φ| [В/м]".into(),
+        },
     })
 }
 
@@ -319,6 +481,22 @@ pub fn solve_memory_characteristics(
     Ok((curves, result.summary_metrics, result.backend))
 }
 
+/// Coupled hopping-current and vacancy-migration fields for a memory device.
+pub fn solve_memory_transport_fields(
+    device: &Device,
+    config: &crate::memory_transport::MemoryTransportConfig,
+) -> Result<crate::memory_transport::MemoryTransportSolution, DomainError> {
+    if !device.kind.is_memory() {
+        return Err(DomainError::Unsupported(format!(
+            "Hopping и миграция дефектов применимы только к memristor/memtransistor, а не к {}",
+            device.kind
+        )));
+    }
+    let params = device.to_memory();
+    crate::memory_transport::solve_memory_transport(&params, config)
+        .map_err(|error| DomainError::Validation(error.to_string()))
+}
+
 /// A-1 · Стационарный тепловой FEM-расчёт (FR-EXT-08).
 pub fn solve_steady_thermal(
     device: &Device,
@@ -394,7 +572,15 @@ pub fn solve_quasistatic_electric_field(
             .cloned()
             .fold(0.0, f64::max),
     );
-    metrics.insert("EMAX_V_M".into(), result.electric_field_mag.values.iter().cloned().fold(0.0, f64::max));
+    metrics.insert(
+        "EMAX_V_M".into(),
+        result
+            .electric_field_mag
+            .values
+            .iter()
+            .cloned()
+            .fold(0.0, f64::max),
+    );
 
     Ok((
         FieldResult {
@@ -437,9 +623,7 @@ pub fn extract_compact_model(
 }
 
 /// A-6 · Генерация Verilog-A для мемристивных моделей (FR-EXT-06).
-pub fn generate_memory_verilog_a(
-    device: &Device,
-) -> Result<String, DomainError> {
+pub fn generate_memory_verilog_a(device: &Device) -> Result<String, DomainError> {
     crate::verification::generate_memory_verilog_a_for_device(device)
 }
 
@@ -451,7 +635,9 @@ fn gpu_backend_label(kind: &str) -> String {
     }
 }
 
-pub fn measurement_to_idvg_sweeps(measurements: &[crate::io::Measurement]) -> Vec<crate::extraction::IvSweep> {
+pub fn measurement_to_idvg_sweeps(
+    measurements: &[crate::io::Measurement],
+) -> Vec<crate::extraction::IvSweep> {
     measurements
         .iter()
         .filter(|m| m.kind == "idvg" || m.kind == "idvd")
@@ -468,4 +654,76 @@ pub fn measurement_to_idvg_sweeps(measurements: &[crate::io::Measurement]) -> Ve
             instance_width_um: None,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quantum_fields_return_density_potential_and_finite_electric_field() {
+        if crate::gpu::GpuRuntime::global().is_none() {
+            return;
+        }
+        let device = Device::new(
+            "quantum field test",
+            crate::domain::DeviceKind::PlanarMosfet,
+        );
+        let fields = solve_quantum_fields(&device, 0.8, 0.05, "2d", (12, 1, 10), 0.916, false)
+            .expect("Quantum-Poisson field calculation should succeed");
+
+        assert_eq!(fields.electron_density.shape, [12, 1, 10]);
+        assert_eq!(fields.potential.shape, [12, 1, 10]);
+        assert_eq!(fields.electric_field.shape, [12, 1, 10]);
+        assert!(fields
+            .electron_density
+            .values
+            .iter()
+            .all(|value| value.is_finite()));
+        assert!(fields
+            .potential
+            .values
+            .iter()
+            .all(|value| value.is_finite()));
+        assert!(fields
+            .electric_field
+            .values
+            .iter()
+            .all(|value| value.is_finite() && *value >= 0.0));
+        assert!(fields
+            .electric_field
+            .values
+            .iter()
+            .any(|value| *value > 0.0));
+    }
+
+    #[test]
+    fn memory_transport_is_exposed_only_for_memory_devices() {
+        let mos = Device::new("MOS field test", crate::domain::DeviceKind::PlanarMosfet);
+        let config = crate::memory_transport::MemoryTransportConfig {
+            grid_shape: [5, 3, 5],
+            duration_s: 0.0,
+            ..Default::default()
+        };
+        assert!(solve_memory_transport_fields(&mos, &config).is_err());
+        if crate::gpu::GpuRuntime::global().is_none() {
+            return;
+        }
+        let device = Device::new("memristor field test", crate::domain::DeviceKind::Memristor);
+        let solution = solve_memory_transport_fields(&device, &config)
+            .expect("memristor transport field calculation should succeed");
+        assert_eq!(solution.shape, [5, 3, 5]);
+        assert!(solution
+            .hopping_current_density_a_m2
+            .iter()
+            .all(|value| value.is_finite()));
+
+        let transistor = Device::new(
+            "memtransistor field test",
+            crate::domain::DeviceKind::Memtransistor,
+        );
+        let transistor_solution = solve_memory_transport_fields(&transistor, &config)
+            .expect("memtransistor transport field calculation should succeed");
+        assert_eq!(transistor_solution.shape, [5, 3, 5]);
+    }
 }

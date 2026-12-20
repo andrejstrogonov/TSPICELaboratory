@@ -258,6 +258,78 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+const WG_ELECTRIC_FIELD_F32: &str = r#"
+@group(0) @binding(0) var<storage, read> potential: array<f32>;
+@group(0) @binding(1) var<storage, read> params_f: array<f32>;
+@group(0) @binding(2) var<storage, read> params_u: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+
+fn index(ix: u32, iy: u32, iz: u32, ny: u32, nz: u32) -> u32 {
+    return (ix * ny + iy) * nz + iz;
+}
+
+fn derivative(ix: u32, iy: u32, iz: u32, axis: u32) -> f32 {
+    let nx = params_u[0];
+    let ny = params_u[1];
+    let nz = params_u[2];
+    var count = nx;
+    var coordinate = ix;
+    var spacing = params_f[0];
+    if (axis == 1u) {
+        count = ny;
+        coordinate = iy;
+        spacing = params_f[1];
+    } else if (axis == 2u) {
+        count = nz;
+        coordinate = iz;
+        spacing = params_f[2];
+    }
+    if (count <= 1u) { return 0.0; }
+    var lo = coordinate;
+    var hi = coordinate;
+    var distance = spacing;
+    if (coordinate == 0u) {
+        hi = 1u;
+    } else if (coordinate + 1u == count) {
+        lo = coordinate - 1u;
+    } else {
+        lo = coordinate - 1u;
+        hi = coordinate + 1u;
+        distance = 2.0 * spacing;
+    }
+    var lo_index = index(lo, iy, iz, ny, nz);
+    var hi_index = index(hi, iy, iz, ny, nz);
+    if (axis == 1u) {
+        lo_index = index(ix, lo, iz, ny, nz);
+        hi_index = index(ix, hi, iz, ny, nz);
+    } else if (axis == 2u) {
+        lo_index = index(ix, iy, lo, ny, nz);
+        hi_index = index(ix, iy, hi, ny, nz);
+    }
+    return (potential[hi_index] - potential[lo_index]) / distance;
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let id = gid.x;
+    let nx = params_u[0];
+    let ny = params_u[1];
+    let nz = params_u[2];
+    if (id >= nx * ny * nz) { return; }
+    let ix = id / (ny * nz);
+    let rem = id % (ny * nz);
+    let iy = rem / nz;
+    let iz = rem % nz;
+    let ex = derivative(ix, iy, iz, 0u);
+    let ey = derivative(ix, iy, iz, 1u);
+    let ez = derivative(ix, iy, iz, 2u);
+    out[id] = sqrt(ex * ex + ey * ey + ez * ez);
+}
+"#;
+
+const WG_MEMORY_PROFILE_F32: &str = include_str!("../shaders/memory_transport.wgsl");
+const WG_MEMORY_EXPAND_F32: &str = include_str!("../shaders/memory_expand.wgsl");
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct GpuAdapterInfo {
     pub name: String,
@@ -380,6 +452,13 @@ pub struct StencilDesc<'a> {
     pub dirichlet_mask: &'a [bool],
     pub dirichlet_values: &'a [f64],
     pub robin_mask: &'a [bool],
+}
+
+pub(crate) struct GpuMemoryTransportResult {
+    pub profile_a: Vec<[f32; 4]>,
+    pub profile_b: Vec<[f32; 4]>,
+    pub volume_a: Vec<[f32; 4]>,
+    pub volume_b: Vec<[f32; 4]>,
 }
 
 pub struct GpuRuntime {
@@ -567,6 +646,23 @@ impl GpuRuntime {
         writable_binding: u32,
         workgroups: u32,
     ) {
+        self.run_kernel_multi(
+            label,
+            shader,
+            bindings,
+            &[writable_binding],
+            workgroups,
+        );
+    }
+
+    fn run_kernel_multi(
+        &self,
+        label: &str,
+        shader: &str,
+        bindings: &[(u32, &wgpu::Buffer)],
+        writable_bindings: &[u32],
+        workgroups: u32,
+    ) {
         let module = self
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -580,7 +676,7 @@ impl GpuRuntime {
                 visibility: wgpu::ShaderStages::COMPUTE,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Storage {
-                        read_only: *binding != writable_binding,
+                        read_only: !writable_bindings.contains(binding),
                     },
                     has_dynamic_offset: false,
                     min_binding_size: None,
@@ -898,6 +994,186 @@ impl GpuRuntime {
         )
     }
 
+    /// Расчёт модуля градиента потенциала на GPU, с точками второго порядка внутри сетки.
+    pub fn electric_field_magnitude_f32(
+        &self,
+        potential_v: &[f64],
+        shape: [usize; 3],
+        spacing_m: [f64; 3],
+    ) -> Option<Vec<f64>> {
+        let [nx, ny, nz] = shape;
+        let total = nx.checked_mul(ny)?.checked_mul(nz)?;
+        if total == 0
+            || potential_v.len() != total
+            || shape.iter().any(|&axis| axis > u32::MAX as usize)
+            || spacing_m.iter().any(|&spacing| !spacing.is_finite() || spacing <= 0.0)
+        {
+            return None;
+        }
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let potential: Vec<f32> = potential_v.iter().map(|&value| value as f32).collect();
+        if potential.iter().any(|value| !value.is_finite()) {
+            return None;
+        }
+        let params_f: [f32; 4] = [
+            spacing_m[0] as f32,
+            spacing_m[1] as f32,
+            spacing_m[2] as f32,
+            0.0,
+        ];
+        let params_u: [u32; 4] = [nx as u32, ny as u32, nz as u32, 0];
+        let potential_buf = self.storage_buffer("electric-potential", bytemuck_slice(&potential));
+        let params_f_buf = self.storage_buffer("electric-params-f", bytemuck_slice(&params_f));
+        let params_u_buf = self.storage_buffer("electric-params-u", bytemuck_slice(&params_u));
+        let out_buf = self.create_buffer(
+            "electric-field-out",
+            &vec![0u8; total * 4],
+            wgpu::BufferUsages::STORAGE,
+        );
+        self.run_kernel(
+            "electric-field-magnitude-f32",
+            WG_ELECTRIC_FIELD_F32,
+            &[
+                (0, &potential_buf),
+                (1, &params_f_buf),
+                (2, &params_u_buf),
+                (3, &out_buf),
+            ],
+            3,
+            ((total + 63) / 64) as u32,
+        );
+        let bytes = self.read_buffer_bytes(&out_buf, total * 4);
+        Some(
+            bytes
+                .chunks_exact(4)
+                .map(|chunk| {
+                    f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn memory_transport_f32(
+        &self,
+        params: &crate::memory_state::MemoryDeviceParameters,
+        config: &crate::memory_transport::MemoryTransportConfig,
+    ) -> Result<GpuMemoryTransportResult, String> {
+        let shape = config.grid_shape;
+        let [nx, ny, nz] = shape;
+        let path_axis = match params.device_type {
+            crate::memory_state::MemoryDeviceType::Memristor => 2,
+            crate::memory_state::MemoryDeviceType::Memtransistor => 0,
+        };
+        let path_nodes = shape[path_axis];
+        let total = nx
+            .checked_mul(ny)
+            .and_then(|nodes| nodes.checked_mul(nz))
+            .ok_or_else(|| "Размер GPU-сетки переполнен".to_string())?;
+        if path_nodes > u32::MAX as usize
+            || config.time_steps > u32::MAX as usize
+            || shape.iter().any(|&axis| axis > u32::MAX as usize)
+        {
+            return Err("Размеры GPU-сетки превышают пределы wgpu".into());
+        }
+        let params_f: [f32; 16] = [
+            config.applied_voltage_v as f32,
+            config.gate_voltage_v as f32,
+            match params.device_type {
+                crate::memory_state::MemoryDeviceType::Memristor => params.active_layer_nm * 1e-9,
+                crate::memory_state::MemoryDeviceType::Memtransistor => params.length_um * 1e-6,
+            } as f32,
+            config.duration_s as f32,
+            params.temperature_k as f32,
+            params.ion_mobility_cm2_vs as f32,
+            params.activation_energy_ev as f32,
+            params.vacancy_charge_number as f32,
+            params.vacancy_concentration_cm3 as f32,
+            params.vacancy_site_density_cm3 as f32,
+            params.hopping_activation_ev as f32,
+            params.hopping_distance_nm as f32,
+            params.localization_length_nm as f32,
+            params.hopping_attempt_frequency_hz as f32,
+            params.gate_coupling as f32,
+            params.initial_state as f32,
+        ];
+        if params_f.iter().any(|value| !value.is_finite()) {
+            return Err("Параметры memory transport не представимы в GPU FP32".into());
+        }
+        let params_u = [
+            path_nodes as u32,
+            config.time_steps as u32,
+            u32::from(params.device_type == crate::memory_state::MemoryDeviceType::Memtransistor),
+            0,
+        ];
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let params_f_buf = self.storage_buffer("memory-params-f", bytemuck_slice(&params_f));
+        let params_u_buf = self.storage_buffer("memory-params-u", bytemuck_slice(&params_u));
+        let profile_size = path_nodes * 16;
+        let profile_a_buf = self.create_buffer(
+            "memory-profile-a",
+            &vec![0u8; profile_size],
+            wgpu::BufferUsages::STORAGE,
+        );
+        let profile_b_buf = self.create_buffer(
+            "memory-profile-b",
+            &vec![0u8; profile_size],
+            wgpu::BufferUsages::STORAGE,
+        );
+        self.run_kernel_multi(
+            "memory-hopping-vacancy-transport-f32",
+            WG_MEMORY_PROFILE_F32,
+            &[
+                (0, &params_f_buf),
+                (1, &params_u_buf),
+                (2, &profile_a_buf),
+                (3, &profile_b_buf),
+            ],
+            &[2, 3],
+            1,
+        );
+        let profile_a = read_vec4_f32(&self.read_buffer_bytes(&profile_a_buf, profile_size));
+        let profile_b = read_vec4_f32(&self.read_buffer_bytes(&profile_b_buf, profile_size));
+        if profile_b.first().map(|value| value[3] < 0.0).unwrap_or(true) {
+            return Err("Для устойчивой миграции GPU-схеме требуется более 100000 шагов".into());
+        }
+
+        let expand_params = [nx as u32, ny as u32, nz as u32, path_axis as u32];
+        let expand_params_buf =
+            self.storage_buffer("memory-expand-params", bytemuck_slice(&expand_params));
+        let volume_size = total * 16;
+        let volume_a_buf = self.create_buffer(
+            "memory-volume-a",
+            &vec![0u8; volume_size],
+            wgpu::BufferUsages::STORAGE,
+        );
+        let volume_b_buf = self.create_buffer(
+            "memory-volume-b",
+            &vec![0u8; volume_size],
+            wgpu::BufferUsages::STORAGE,
+        );
+        self.run_kernel_multi(
+            "memory-profile-to-volume-f32",
+            WG_MEMORY_EXPAND_F32,
+            &[
+                (0, &profile_a_buf),
+                (1, &profile_b_buf),
+                (2, &expand_params_buf),
+                (3, &volume_a_buf),
+                (4, &volume_b_buf),
+            ],
+            &[3, 4],
+            ((total + 63) / 64) as u32,
+        );
+        let volume_a = read_vec4_f32(&self.read_buffer_bytes(&volume_a_buf, volume_size));
+        let volume_b = read_vec4_f32(&self.read_buffer_bytes(&volume_b_buf, volume_size));
+        Ok(GpuMemoryTransportResult {
+            profile_a,
+            profile_b,
+            volume_a,
+            volume_b,
+        })
+    }
+
     pub fn quantum_carrier_density_f64(
         &self,
         grid: &crate::quantum_poisson::PoissonStencilSystem,
@@ -995,6 +1271,23 @@ fn bytemuck_slice<T>(slice: &[T]) -> &[u8] {
     unsafe {
         std::slice::from_raw_parts(slice.as_ptr() as *const u8, std::mem::size_of_val(slice))
     }
+}
+
+fn read_vec4_f32(bytes: &[u8]) -> Vec<[f32; 4]> {
+    bytes
+        .chunks_exact(16)
+        .map(|chunk| {
+            std::array::from_fn(|index| {
+                let offset = index * 4;
+                f32::from_le_bytes([
+                    chunk[offset],
+                    chunk[offset + 1],
+                    chunk[offset + 2],
+                    chunk[offset + 3],
+                ])
+            })
+        })
+        .collect()
 }
 
 /// Реализация контракта `QuantumGpuAccelerator` на wgpu FP64-ядрах.

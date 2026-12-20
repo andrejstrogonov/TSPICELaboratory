@@ -13,11 +13,18 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use tspice_solver::compute_control::{
+    build_compute_control, ComputeControlReport, QuantumExecutionPlan,
+};
 use tspice_solver::defects::{self, DefectMap, DefectParams, DefectReport};
 use tspice_solver::domain::{CurveResult, Device, DeviceKind, FieldResult, SweepConfig};
 use tspice_solver::engine;
 use tspice_solver::geometry::{geometry_for_kind, DeviceGeometry};
 use tspice_solver::gpu::GpuRuntime;
+use tspice_solver::lattice::{
+    generate_lattice_for_kind, load_lattice_parquet, save_lattice_parquet, LatticeParams,
+    LatticeSnapshot,
+};
 use tspice_solver::neural::{
     evaluate as evaluate_neural, generate_test_examples, load_checkpoint, predict_field_warm_start,
     save_checkpoint, train_model as train_unet_model, CheckpointMetadata, EvalMetrics,
@@ -26,18 +33,11 @@ use tspice_solver::neural::{
 };
 use tspice_solver::neural_gnn::{
     check_iv_quality_gates, compute_iv_jacobian, prepare_warm_start as prepare_gnn_warm_start,
-    GraphMeshEncoder, GnnConfig, GnnWarmStart, IvJacobian, OperatingPoint, PhysicsInformedLoss,
+    GnnConfig, GnnWarmStart, GraphMeshEncoder, IvJacobian, OperatingPoint, PhysicsInformedLoss,
     PinnLossReport, QualityGateReport, SemiconductorGnn,
 };
-use tspice_solver::compute_control::{
-    build_compute_control, ComputeControlReport, QuantumExecutionPlan,
-};
-use tspice_solver::system_scan::{scan_system, SystemScanReport};
-use tspice_solver::lattice::{
-    generate_lattice_for_kind, load_lattice_parquet, save_lattice_parquet, LatticeParams,
-    LatticeSnapshot,
-};
 use tspice_solver::parquet::{parquet_file_info, ParquetFileInfo};
+use tspice_solver::system_scan::{scan_system, SystemScanReport};
 use tspice_solver::tech::{
     self, Artifact, Batch, BatchInput, Job, JobLog, Material, MaterialInput, Operation,
     OperationInput, PdkBundle, PdkLayer, PdkLayerInput, PdkTarget, Route, RouteInput,
@@ -737,20 +737,167 @@ impl TspiceWorkbenchApp {
 
     fn run_memory(&mut self) -> Result<(), String> {
         let device = self.validated_device()?;
-        let (curves, metrics, backend) =
+        let (mut curves, metrics, backend) =
             engine::solve_memory_characteristics(&device).map_err(|e| e.to_string())?;
-        self.metrics = metrics.into_iter().collect();
+        let field_config = tspice_solver::memory_transport::MemoryTransportConfig {
+            grid_shape: [self.grid.0.max(3), self.grid.1.max(3), self.grid.2.max(3)],
+            applied_voltage_v: if device.kind == DeviceKind::Memristor {
+                device.set_voltage_v
+            } else {
+                self.vd
+            },
+            gate_voltage_v: self.vg,
+            ..Default::default()
+        };
+        let transport = engine::solve_memory_transport_fields(&device, &field_config)
+            .map_err(|e| e.to_string())?;
+        let mut combined_metrics: BTreeMap<String, f64> = metrics.into_iter().collect();
+        combined_metrics.extend(
+            transport
+                .metrics
+                .iter()
+                .map(|(key, value)| (key.clone(), *value)),
+        );
+        self.metrics = combined_metrics;
+        let path_axis = if device.kind == DeviceKind::Memristor {
+            2
+        } else {
+            0
+        };
+        let path_len = transport.shape[path_axis];
+        let [nx, ny, nz] = transport.shape;
+        let sample_idx = |i: usize| match path_axis {
+            2 => ((nx / 2) * ny + ny / 2) * nz + i,
+            _ => (i * ny + ny / 2) * nz + nz / 2,
+        };
+        let x_scale_nm = if device.kind == DeviceKind::Memristor {
+            device.active_layer_nm
+        } else {
+            device.length_um * 1e3
+        };
+        let x: Vec<f64> = (0..path_len)
+            .map(|i| i as f64 * x_scale_nm / (path_len - 1) as f64)
+            .collect();
+        let profiles = [
+            (
+                "memory_potential_profile",
+                "Потенциал φ",
+                "В",
+                &transport.potential_v,
+            ),
+            (
+                "memory_efield_profile",
+                "|E|",
+                "В/м",
+                &transport.electric_field_v_m,
+            ),
+            (
+                "vacancy_concentration_profile",
+                "Концентрация вакансий",
+                "см⁻³",
+                &transport.vacancy_concentration_cm3,
+            ),
+            (
+                "hopping_current_profile",
+                "Плотность hopping-тока",
+                "А/м²",
+                &transport.hopping_current_density_a_m2,
+            ),
+            (
+                "hopping_conductivity_profile",
+                "Hopping-проводимость",
+                "См/м",
+                &transport.conductivity_s_m,
+            ),
+            (
+                "vacancy_flux_profile",
+                "Поток вакансий",
+                "м⁻²·с⁻¹",
+                &transport.vacancy_flux_m2_s,
+            ),
+        ];
+        for (kind, label, unit, values) in profiles {
+            curves.push(CurveResult {
+                kind: kind.into(),
+                label: label.into(),
+                x_name: "Координата пути [нм]".into(),
+                y_name: unit.into(),
+                x: x.clone(),
+                y: (0..path_len).map(|i| values[sample_idx(i)]).collect(),
+            });
+        }
+        let field_specs = [
+            (
+                "memory_potential",
+                "Потенциал",
+                "В",
+                &transport.potential_v,
+                false,
+            ),
+            (
+                "memory_efield",
+                "Электрическое поле",
+                "В/м",
+                &transport.electric_field_v_m,
+                true,
+            ),
+            (
+                "vacancy_concentration",
+                "Концентрация вакансий",
+                "см⁻³",
+                &transport.vacancy_concentration_cm3,
+                true,
+            ),
+            (
+                "hopping_current_density",
+                "Hopping-ток",
+                "А/м²",
+                &transport.hopping_current_density_a_m2,
+                false,
+            ),
+            (
+                "hopping_conductivity",
+                "Hopping-проводимость",
+                "См/м",
+                &transport.conductivity_s_m,
+                true,
+            ),
+            (
+                "vacancy_flux",
+                "Поток вакансий",
+                "м⁻²·с⁻¹",
+                &transport.vacancy_flux_m2_s,
+                false,
+            ),
+        ];
+        self.lab_fields = field_specs
+            .into_iter()
+            .flat_map(|(kind, label, unit, values, log_scale)| {
+                let result = tspice_solver::FieldResult {
+                    values: values.clone(),
+                    shape: transport.shape,
+                    backend: transport.backend.clone(),
+                    metrics: transport.metrics.clone(),
+                    description: label.into(),
+                };
+                LabFieldVolume::from_result(kind, label, unit, &result, log_scale)
+            })
+            .collect();
+        self.lab_field_index = 0;
         self.plots = curves;
-        self.last_backend = backend;
+        self.last_backend = format!("{backend} · {}", transport.backend);
         self.output_text.clear();
         Ok(())
     }
 
     fn run_thermal(&mut self) -> Result<(), String> {
         let device = self.validated_device()?;
-        let (field, metrics) = engine::solve_steady_thermal(&device, self.vd, self.id_a, [
-            self.grid.0, self.grid.1, self.grid.2,
-        ])
+        let (field, metrics) = engine::solve_steady_thermal(
+            &device,
+            self.vd,
+            self.id_a,
+            [self.grid.0, self.grid.1, self.grid.2],
+        )
         .map_err(|e| e.to_string())?;
         self.metrics = metrics.into_iter().collect();
         let z_profile = field.values.clone();
@@ -762,13 +909,7 @@ impl TspiceWorkbenchApp {
             x: (0..z_profile.len()).map(|i| i as f64).collect(),
             y: z_profile,
         }];
-        self.lab_fields = LabFieldVolume::from_result(
-            "thermal",
-            "Температура",
-            "K",
-            &field,
-            false,
-        )
+        self.lab_fields = LabFieldVolume::from_result("thermal", "Температура", "K", &field, false)
         .into_iter()
         .collect();
         self.lab_field_index = 0;
@@ -788,8 +929,14 @@ impl TspiceWorkbenchApp {
         )
         .map_err(|e| e.to_string())?;
         let mut metrics = pot.metrics.clone();
-        metrics.insert("EMAX_V_M".into(), efield.values.iter().cloned().fold(0.0, f64::max));
-        metrics.insert("BMAX_T".into(), bfield.values.iter().cloned().fold(0.0, f64::max));
+        metrics.insert(
+            "EMAX_V_M".into(),
+            efield.values.iter().cloned().fold(0.0, f64::max),
+        );
+        metrics.insert(
+            "BMAX_T".into(),
+            bfield.values.iter().cloned().fold(0.0, f64::max),
+        );
         self.metrics = metrics.into_iter().collect();
         self.lab_fields = [
             LabFieldVolume::from_result("potential", "Потенциал φ", "В", &pot, false),
@@ -834,18 +981,18 @@ impl TspiceWorkbenchApp {
         if self.compute_control.is_none() {
             self.system_scan_action();
         }
-        let control = self
-            .compute_control
-            .clone()
-            .ok_or_else(|| "Не удалось определить ресурсы компьютера для выбора схемы расчёта".to_string())?;
+        let control = self.compute_control.clone().ok_or_else(|| {
+            "Не удалось определить ресурсы компьютера для выбора схемы расчёта".to_string()
+        })?;
         let mut plan = control.plan_quantum(device.kind, self.grid);
         // Автосхема сама выбирает GPU/CPU; ручной переключатель GPU может только запретить GPU.
         if plan.use_gpu && !self.gpu_enabled {
             plan.use_gpu = false;
             plan.backend_label = "CPU Rust Newton-CG";
-            plan.reason.push_str(" GPU отключена пользователем — принудительно CPU-схема.");
+            plan.reason
+                .push_str(" GPU отключена пользователем — принудительно CPU-схема.");
         }
-        let field = engine::solve_quantum_charge_distribution(
+        let fields = engine::solve_quantum_fields(
             &device,
             self.vg,
             self.vd,
@@ -855,11 +1002,14 @@ impl TspiceWorkbenchApp {
             plan.use_gpu,
         )
         .map_err(|e| e.to_string())?;
+        let field = &fields.electron_density;
         let gpu_used = field.backend.to_ascii_lowercase().contains("gpu");
         if plan.use_gpu && !gpu_used {
             plan.use_gpu = false;
             plan.backend_label = "CPU Rust Newton-CG";
-            plan.reason.push_str(" GPU-решатель перешёл на CPU; фактический backend указан в результатах.");
+            plan.reason.push_str(
+                " GPU-решатель перешёл на CPU; фактический backend указан в результатах.",
+            );
         }
         let mut metrics: BTreeMap<String, f64> = field
             .metrics
@@ -867,22 +1017,44 @@ impl TspiceWorkbenchApp {
             .map(|(key, value)| (key.clone(), *value))
             .collect();
         metrics.insert("QUANTUM_NODES".into(), plan.total_nodes as f64);
-        metrics.insert("QUANTUM_MODE_3D".into(), if plan.is_3d() { 1.0 } else { 0.0 });
+        metrics.insert(
+            "QUANTUM_MODE_3D".into(),
+            if plan.is_3d() { 1.0 } else { 0.0 },
+        );
         metrics.insert("QUANTUM_AUTO_GPU".into(), if gpu_used { 1.0 } else { 0.0 });
         self.metrics = metrics;
-        self.lab_fields = LabFieldVolume::from_result(
+        self.lab_fields = [
+            LabFieldVolume::from_result(
             "quantum_electron_density",
             "Плотность электронов n",
             "см⁻³",
-            &field,
+                &fields.electron_density,
             true,
-        )
+            ),
+            LabFieldVolume::from_result(
+                "quantum_potential",
+                "Потенциал φ",
+                "В",
+                &fields.potential,
+                false,
+            ),
+            LabFieldVolume::from_result(
+                "quantum_electric_field",
+                "Поле |E|",
+                "В/м",
+                &fields.electric_field,
+                true,
+            ),
+        ]
         .into_iter()
+        .flatten()
         .collect();
         self.lab_field_index = 0;
         let (nx, ny, nz) = (field.shape[0], field.shape[1], field.shape[2]);
         let (midx, midy) = (nx / 2, ny / 2);
-        let z_profile: Vec<f64> = (0..nz).map(|k| field.values[(midx * ny + midy) * nz + k]).collect();
+        let z_profile: Vec<f64> = (0..nz)
+            .map(|k| field.values[(midx * ny + midy) * nz + k])
+            .collect();
         self.plots = vec![CurveResult {
             kind: "carrier_density".into(),
             label: "n(z) — плотность электронов".into(),
@@ -948,7 +1120,9 @@ impl TspiceWorkbenchApp {
             Ok(m) => {
                 self.status = format!(
                     "Импортировано: {} (kind={}, точек={})",
-                    m.label, m.kind, m.x.len()
+                    m.label,
+                    m.kind,
+                    m.x.len()
                 );
                 self.error = None;
             }
@@ -1012,10 +1186,7 @@ impl TspiceWorkbenchApp {
             }
             _ => {}
         }
-        self.graph_summary = store
-            .graph()
-            .map(|g| g.summary())
-            .unwrap_or_default();
+        self.graph_summary = store.graph().map(|g| g.summary()).unwrap_or_default();
         if self.batch_form.route_id == 0 {
             if let Some(first) = self.routes.first() {
                 self.batch_form.route_id = first.id;
@@ -1277,7 +1448,11 @@ impl TspiceWorkbenchApp {
             .show(ui, |ui| {
                 num_field(ui, "epsilon_r", &mut self.device.epsilon_r);
                 num_field(ui, "epsilon_r_ox", &mut self.device.epsilon_r_ox);
-                num_field(ui, "μn [см²/В·с]", &mut self.device.electron_mobility_cm2_vs);
+                num_field(
+                    ui,
+                    "μn [см²/В·с]",
+                    &mut self.device.electron_mobility_cm2_vs,
+                );
                 num_field(ui, "μp [см²/В·с]", &mut self.device.hole_mobility_cm2_vs);
                 num_field(ui, "Eg [эВ]", &mut self.device.bandgap_ev);
                 num_field(ui, "N [см⁻³]", &mut self.device.doping_cm3);
@@ -1327,7 +1502,10 @@ impl TspiceWorkbenchApp {
                 .small(),
             );
         }
-        egui::Grid::new("op_grid").num_columns(2).spacing(egui::vec2(8.0, 4.0)).show(ui, |ui| {
+        egui::Grid::new("op_grid")
+            .num_columns(2)
+            .spacing(egui::vec2(8.0, 4.0))
+            .show(ui, |ui| {
             num_field(ui, "Vg [В]", &mut self.vg);
             num_field(ui, "Vd [В]", &mut self.vd);
             num_field(ui, "Id [А]", &mut self.id_a);
@@ -1368,7 +1546,8 @@ impl TspiceWorkbenchApp {
                     ui.separator();
                     let geometry = geometry_for_kind(self.device.kind);
                     geometry_preview_ui(ui, &geometry);
-                    if ui.small_button("Применить геометрию к прибору").clicked() {
+                    if ui.small_button("Применить геометрию к прибору").clicked()
+                    {
                         self.device = geometry.apply_to_device(&self.device);
                         self.status = format!(
                             "Геометрия {} применена: тело {:.1} нм, слоёв {}",
@@ -1482,7 +1661,9 @@ impl TspiceWorkbenchApp {
                     .spacing(egui::vec2(8.0, 4.0))
                     .show(ui, |ui| {
                         ui.label("Название");
-                        ui.add(egui::TextEdit::singleline(&mut self.op_form.name).desired_width(360.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.op_form.name).desired_width(360.0),
+                        );
                         ui.end_row();
                         ui.label("Группа");
                         egui::ComboBox::from_id_source("op_category_combo")
@@ -1520,15 +1701,24 @@ impl TspiceWorkbenchApp {
                         egui::ComboBox::from_id_source("op_material_combo")
                             .selected_text(mat_label)
                             .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.op_form.material_id, None, "— без материала —");
+                                ui.selectable_value(
+                                    &mut self.op_form.material_id,
+                                    None,
+                                    "— без материала —",
+                                );
                                 for m in &self.materials {
                                     ui.selectable_value(
                                         &mut self.op_form.material_id,
                                         Some(m.id),
                                         format!(
                                             "#{} {} [{}] εr={:.1}, Eg={:.2}, μn={:.0}, k={:.0}",
-                                            m.id, m.name, m.kind, m.epsilon_r, m.bandgap_ev,
-                                            m.electron_mobility_cm2_vs, m.thermal_conductivity_w_mk
+                                            m.id,
+                                            m.name,
+                                            m.kind,
+                                            m.epsilon_r,
+                                            m.bandgap_ev,
+                                            m.electron_mobility_cm2_vs,
+                                            m.thermal_conductivity_w_mk
                                         ),
                                     );
                                 }
@@ -1539,7 +1729,10 @@ impl TspiceWorkbenchApp {
                         num_field(ui, "Доза [см⁻²]", &mut self.op_form.dose_cm2);
                         num_field(ui, "Энергия [кэВ]", &mut self.op_form.energy_kev);
                         ui.label("Примечания");
-                        ui.add(egui::TextEdit::singleline(&mut self.op_form.notes).desired_width(360.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.op_form.notes)
+                                .desired_width(360.0),
+                        );
                         ui.end_row();
                     });
                 ui.horizontal(|ui| {
@@ -1603,7 +1796,10 @@ impl TspiceWorkbenchApp {
                     .spacing(egui::vec2(8.0, 4.0))
                     .show(ui, |ui| {
                         ui.label("Название");
-                        ui.add(egui::TextEdit::singleline(&mut self.route_form.name).desired_width(360.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.route_form.name)
+                                .desired_width(360.0),
+                        );
                         ui.end_row();
                         ui.label("Подложка");
                         let current_label = self
@@ -1655,10 +1851,17 @@ impl TspiceWorkbenchApp {
                             });
                         ui.end_row();
                         ui.label("Пластин в партии");
-                        ui.add(egui::DragValue::new(&mut self.route_form.wafer_count).speed(1).clamp_range(1..=1000));
+                        ui.add(
+                            egui::DragValue::new(&mut self.route_form.wafer_count)
+                                .speed(1)
+                                .clamp_range(1..=1000),
+                        );
                         ui.end_row();
                         ui.label("Описание");
-                        ui.add(egui::TextEdit::singleline(&mut self.route_form.description).desired_width(360.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.route_form.description)
+                                .desired_width(360.0),
+                        );
                         ui.end_row();
                     });
 
@@ -1667,14 +1870,18 @@ impl TspiceWorkbenchApp {
                 let mut remove_at: Option<usize> = None;
                 let mut move_up: Option<usize> = None;
                 let mut move_down: Option<usize> = None;
-                egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(200.0)
+                    .show(ui, |ui| {
                     for (idx, op_id) in self.route_form.operation_ids.iter().enumerate() {
                         let label = self
                             .operations
                             .iter()
                             .find(|o| o.id == *op_id)
                             .map(|o| format!("{}. {} [{}]", idx + 1, o.name, o.kind))
-                            .unwrap_or_else(|| format!("{}. удалённая операция #{op_id}", idx + 1));
+                                .unwrap_or_else(|| {
+                                    format!("{}. удалённая операция #{op_id}", idx + 1)
+                                });
                         ui.horizontal(|ui| {
                             ui.label(label);
                             if ui.small_button("↑").clicked() && idx > 0 {
@@ -1786,7 +1993,10 @@ impl TspiceWorkbenchApp {
                     .spacing(egui::vec2(8.0, 4.0))
                     .show(ui, |ui| {
                         ui.label("Lot / номер партии");
-                        ui.add(egui::TextEdit::singleline(&mut self.batch_form.lot).desired_width(300.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.batch_form.lot)
+                                .desired_width(300.0),
+                        );
                         ui.end_row();
                         ui.label("Маршрут");
                         let route_label = self
@@ -1804,17 +2014,27 @@ impl TspiceWorkbenchApp {
                                         route.id,
                                         format!(
                                             "#{} {} · {:.0} мм · {}",
-                                            route.id, route.name, route.diameter_mm, route.device_kind
+                                            route.id,
+                                            route.name,
+                                            route.diameter_mm,
+                                            route.device_kind
                                         ),
                                     );
                                 }
                             });
                         ui.end_row();
                         ui.label("Пластин");
-                        ui.add(egui::DragValue::new(&mut self.batch_form.wafer_count).speed(1).clamp_range(1..=1000));
+                        ui.add(
+                            egui::DragValue::new(&mut self.batch_form.wafer_count)
+                                .speed(1)
+                                .clamp_range(1..=1000),
+                        );
                         ui.end_row();
                         ui.label("Подложка");
-                        ui.add(egui::TextEdit::singleline(&mut self.batch_form.substrate).desired_width(300.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.batch_form.substrate)
+                                .desired_width(300.0),
+                        );
                         ui.end_row();
                     });
                 ui.horizontal(|ui| {
@@ -1876,7 +2096,8 @@ impl TspiceWorkbenchApp {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for job in &self.jobs {
                         let selected = self.selected_job == Some(job.id);
-                        let text = format!("#{} {} · {}", job.id, job.name, job.status.to_uppercase());
+                        let text =
+                            format!("#{} {} · {}", job.id, job.name, job.status.to_uppercase());
                         let label = RichText::new(text).color(Self::status_color(&job.status));
                         if ui.selectable_label(selected, label).clicked() {
                             to_select = Some(job.id);
@@ -1889,7 +2110,10 @@ impl TspiceWorkbenchApp {
                 if let Some(job_id) = self.selected_job {
                     if let Some(job) = self.jobs.iter().find(|j| j.id == job_id) {
                         ui.heading(format!("Джоба #{} — {}", job.id, job.name));
-                        ui.label(format!("Партия: #{} · Маршрут: #{}", job.batch_id, job.route_id));
+                        ui.label(format!(
+                            "Партия: #{} · Маршрут: #{}",
+                            job.batch_id, job.route_id
+                        ));
                         ui.label(
                             RichText::new(format!("Статус: {}", job.status.to_uppercase()))
                                 .color(Self::status_color(&job.status)),
@@ -1900,10 +2124,15 @@ impl TspiceWorkbenchApp {
                     }
                     ui.separator();
                     ui.label("Лог джобы");
-                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(220.0)
+                        .show(ui, |ui| {
                         let mut log_text = String::new();
                         for line in &self.job_logs {
-                            log_text.push_str(&format!("[{}] {:<5} {}\n", line.ts, line.level, line.message));
+                                log_text.push_str(&format!(
+                                    "[{}] {:<5} {}\n",
+                                    line.ts, line.level, line.message
+                                ));
                         }
                         let mut view = log_text;
                         ui.add(
@@ -1934,7 +2163,9 @@ impl TspiceWorkbenchApp {
                         .unwrap_or_default();
                     if !content.is_empty() {
                         let mut view = content;
-                        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(260.0)
+                            .show(ui, |ui| {
                             ui.add(
                                 egui::TextEdit::multiline(&mut view)
                                     .code_editor()
@@ -2029,7 +2260,9 @@ impl TspiceWorkbenchApp {
         };
         let materials = store.list_materials().unwrap_or_default();
         let presets = store.list_substrate_presets().unwrap_or_default();
-        match tech::simulate_wafer_with_presets(&route, &batch, &steps, &params, &materials, &presets) {
+        match tech::simulate_wafer_with_presets(
+            &route, &batch, &steps, &params, &materials, &presets,
+        ) {
             Ok(wafer) => {
                 let element = wafer.element.clone();
                 self.status = format!(
@@ -2077,7 +2310,12 @@ impl TspiceWorkbenchApp {
             let selected_batch = self
                 .calc_batch_id
                 .and_then(|id| self.batches.iter().find(|b| b.id == id))
-                .map(|b| format!("#{} {} ({} мм × {})", b.id, b.lot, b.diameter_mm, b.wafer_count))
+                .map(|b| {
+                    format!(
+                        "#{} {} ({} мм × {})",
+                        b.id, b.lot, b.diameter_mm, b.wafer_count
+                    )
+                })
                 .unwrap_or_else(|| "авто".into());
             egui::ComboBox::from_id_source("calc_batch")
                 .selected_text(selected_batch)
@@ -2087,20 +2325,40 @@ impl TspiceWorkbenchApp {
                         ui.selectable_value(
                             &mut self.calc_batch_id,
                             Some(b.id),
-                            format!("#{} {} ({} мм × {})", b.id, b.lot, b.diameter_mm, b.wafer_count),
+                            format!(
+                                "#{} {} ({} мм × {})",
+                                b.id, b.lot, b.diameter_mm, b.wafer_count
+                            ),
                         );
                     }
                 });
         });
         ui.horizontal_wrapped(|ui| {
             ui.label("Кристалл, мм:");
-            ui.add(egui::DragValue::new(&mut self.calc_die_w).speed(0.05).clamp_range(0.05..=100.0));
+            ui.add(
+                egui::DragValue::new(&mut self.calc_die_w)
+                    .speed(0.05)
+                    .clamp_range(0.05..=100.0),
+            );
             ui.label("×");
-            ui.add(egui::DragValue::new(&mut self.calc_die_h).speed(0.05).clamp_range(0.05..=100.0));
+            ui.add(
+                egui::DragValue::new(&mut self.calc_die_h)
+                    .speed(0.05)
+                    .clamp_range(0.05..=100.0),
+            );
             ui.label("Edge exclusion, мм:");
-            ui.add(egui::DragValue::new(&mut self.calc_edge).speed(0.1).clamp_range(0.0..=50.0));
+            ui.add(
+                egui::DragValue::new(&mut self.calc_edge)
+                    .speed(0.1)
+                    .clamp_range(0.0..=50.0),
+            );
             ui.label("Дефектность, см⁻²:");
-            ui.add(egui::DragValue::new(&mut self.calc_defects).speed(0.005).clamp_range(0.0..=10.0).max_decimals(4));
+            ui.add(
+                egui::DragValue::new(&mut self.calc_defects)
+                    .speed(0.005)
+                    .clamp_range(0.0..=10.0)
+                    .max_decimals(4),
+            );
             if ui.button("Рассчитать").clicked() {
                 self.run_calc();
             }
@@ -2135,7 +2393,10 @@ impl TspiceWorkbenchApp {
                         ui.label("Проверка годных (CP)");
                         ui.label(format!(
                             "годных {} / негодных {} → выход {:.2}% (Пуассон: {:.2}%)",
-                            wafer.map_good, wafer.map_failed, wafer.yield_pct, wafer.poisson_yield_pct
+                            wafer.map_good,
+                            wafer.map_failed,
+                            wafer.yield_pct,
+                            wafer.poisson_yield_pct
                         ));
                         ui.end_row();
                         ui.label("Партия: годных / всего");
@@ -2147,11 +2408,17 @@ impl TspiceWorkbenchApp {
                         ui.label("Толщина оксида");
                         ui.label(format!(
                             "средняя {:.3} нм, мин {:.3}, макс {:.3}, неоднородность {:.2}%",
-                            wafer.mean_tox_nm, wafer.min_tox_nm, wafer.max_tox_nm, wafer.uniformity_pct
+                            wafer.mean_tox_nm,
+                            wafer.min_tox_nm,
+                            wafer.max_tox_nm,
+                            wafer.uniformity_pct
                         ));
                         ui.end_row();
                         for z in &wafer.zones {
-                            ui.label(format!("Зона {} ({:.1}–{:.1} мм)", z.label, z.radius_from_mm, z.radius_to_mm));
+                            ui.label(format!(
+                                "Зона {} ({:.1}–{:.1} мм)",
+                                z.label, z.radius_from_mm, z.radius_to_mm
+                            ));
                             ui.label(format!("Tox средняя {:.3} нм", z.mean_tox_nm));
                             ui.end_row();
                         }
@@ -2165,7 +2432,10 @@ impl TspiceWorkbenchApp {
                         ));
                         ui.end_row();
                         ui.label("Thermal budget");
-                        ui.label(format!("{:.3} мин при 1000 °C", wafer.thermal_budget_min_1000c));
+                        ui.label(format!(
+                            "{:.3} мин при 1000 °C",
+                            wafer.thermal_budget_min_1000c
+                        ));
                         ui.end_row();
                     });
 
@@ -2205,7 +2475,10 @@ impl TspiceWorkbenchApp {
                         ui.label(format!("{:.1} нм", element.junction_depth_nm));
                         ui.end_row();
                         ui.label("Thermal budget");
-                        ui.label(format!("{:.3} мин при 1000 °C", element.total_thermal_budget_min_1000c));
+                        ui.label(format!(
+                            "{:.3} мин при 1000 °C",
+                            element.total_thermal_budget_min_1000c
+                        ));
                         ui.end_row();
                         ui.label("Подложка после backgrinding");
                         ui.label(format!("{:.1} мкм", element.final_substrate_thickness_um));
@@ -2298,7 +2571,12 @@ impl TspiceWorkbenchApp {
                         let selected = self.selected_material == Some(m.id);
                         let text = format!(
                             "#{} {} [{}] εr={:.1} Eg={:.2} k={:.0}",
-                            m.id, m.name, m.slug, m.epsilon_r, m.bandgap_ev, m.thermal_conductivity_w_mk
+                            m.id,
+                            m.name,
+                            m.slug,
+                            m.epsilon_r,
+                            m.bandgap_ev,
+                            m.thermal_conductivity_w_mk
                         );
                         if ui.selectable_label(selected, text).clicked() {
                             to_select = Some(m.id);
@@ -2318,28 +2596,53 @@ impl TspiceWorkbenchApp {
                     .spacing(egui::vec2(8.0, 4.0))
                     .show(ui, |ui| {
                         ui.label("Slug");
-                        ui.add(egui::TextEdit::singleline(&mut self.material_form.slug).desired_width(320.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.material_form.slug)
+                                .desired_width(320.0),
+                        );
                         ui.end_row();
                         ui.label("Название");
-                        ui.add(egui::TextEdit::singleline(&mut self.material_form.name).desired_width(320.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.material_form.name)
+                                .desired_width(320.0),
+                        );
                         ui.end_row();
                         ui.label("Тип");
                         egui::ComboBox::from_id_source("material_kind_combo")
                             .selected_text(self.material_form.kind.clone())
                             .show_ui(ui, |ui| {
                                 for k in MATERIAL_KINDS {
-                                    ui.selectable_value(&mut self.material_form.kind, k.to_string(), k);
+                                    ui.selectable_value(
+                                        &mut self.material_form.kind,
+                                        k.to_string(),
+                                        k,
+                                    );
                                 }
                             });
                         ui.end_row();
                         num_field(ui, "Eg [эВ]", &mut self.material_form.bandgap_ev);
                         num_field(ui, "εr", &mut self.material_form.epsilon_r);
-                        num_field(ui, "μn [см²/В·с]", &mut self.material_form.electron_mobility_cm2_vs);
-                        num_field(ui, "μp [см²/В·с]", &mut self.material_form.hole_mobility_cm2_vs);
-                        num_field(ui, "k тепл. [Вт/м·К]", &mut self.material_form.thermal_conductivity_w_mk);
+                        num_field(
+                            ui,
+                            "μn [см²/В·с]",
+                            &mut self.material_form.electron_mobility_cm2_vs,
+                        );
+                        num_field(
+                            ui,
+                            "μp [см²/В·с]",
+                            &mut self.material_form.hole_mobility_cm2_vs,
+                        );
+                        num_field(
+                            ui,
+                            "k тепл. [Вт/м·К]",
+                            &mut self.material_form.thermal_conductivity_w_mk,
+                        );
                         num_field(ui, "CTE [ppm/К]", &mut self.material_form.cte_ppm_k);
                         ui.label("Примечания");
-                        ui.add(egui::TextEdit::singleline(&mut self.material_form.notes).desired_width(320.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.material_form.notes)
+                                .desired_width(320.0),
+                        );
                         ui.end_row();
                     });
                 ui.horizontal(|ui| {
@@ -2429,7 +2732,9 @@ impl TspiceWorkbenchApp {
         };
         let materials = store.list_materials().unwrap_or_default();
         let presets = store.list_substrate_presets().unwrap_or_default();
-        let element = match tech::simulate_element_with_presets(&route, &batch, &steps, &materials, &presets) {
+        let element =
+            match tech::simulate_element_with_presets(&route, &batch, &steps, &materials, &presets)
+            {
             Ok(e) => e,
             Err(e) => {
                 self.error = Some(e.to_string());
@@ -2446,11 +2751,7 @@ impl TspiceWorkbenchApp {
                         return;
                     }
                 };
-                self.status = format!(
-                    "{} → {}",
-                    tech::pdk_summary(&bundle),
-                    dir
-                );
+                self.status = format!("{} → {}", tech::pdk_summary(&bundle), dir);
                 self.pdk_dir = dir;
                 self.pdk_selected_file = Some(0);
                 self.pdk_bundle = Some(bundle);
@@ -2513,7 +2814,9 @@ impl TspiceWorkbenchApp {
         let result = if update {
             match self.selected_preset.clone() {
                 Some(id) => store.update_substrate_preset(&id, &input),
-                None => Err(tech::TechError::Validation("Пресет подложки не выбран".into())),
+                None => Err(tech::TechError::Validation(
+                    "Пресет подложки не выбран".into(),
+                )),
             }
         } else {
             store.create_substrate_preset(&input)
@@ -2560,7 +2863,11 @@ impl TspiceWorkbenchApp {
                         let selected = self.selected_preset.as_deref() == Some(p.id.as_str());
                         let text = format!(
                             "{} · {} мм · {} шт · {} · {} · {}",
-                            p.id, p.diameter_mm, p.wafer_count, p.device_kind, p.material_slug,
+                            p.id,
+                            p.diameter_mm,
+                            p.wafer_count,
+                            p.device_kind,
+                            p.material_slug,
                             if p.is_silicon { "Si" } else { "non-Si" }
                         );
                         if ui.selectable_label(selected, text).clicked() {
@@ -2581,14 +2888,23 @@ impl TspiceWorkbenchApp {
                     .spacing(egui::vec2(8.0, 4.0))
                     .show(ui, |ui| {
                         ui.label("ID");
-                        ui.add(egui::TextEdit::singleline(&mut self.preset_form.id).desired_width(320.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.preset_form.id)
+                                .desired_width(320.0),
+                        );
                         ui.end_row();
                         ui.label("Название");
-                        ui.add(egui::TextEdit::singleline(&mut self.preset_form.label).desired_width(320.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.preset_form.label)
+                                .desired_width(320.0),
+                        );
                         ui.end_row();
                         num_field(ui, "Диаметр [мм]", &mut self.preset_form.diameter_mm);
                         ui.label("Пластин в партии");
-                        ui.add(egui::DragValue::new(&mut self.preset_form.wafer_count).clamp_range(1..=1000));
+                        ui.add(
+                            egui::DragValue::new(&mut self.preset_form.wafer_count)
+                                .clamp_range(1..=1000),
+                        );
                         ui.end_row();
                         ui.label("Семейство прибора");
                         egui::ComboBox::from_id_source("preset_device_kind_combo")
@@ -2605,7 +2921,10 @@ impl TspiceWorkbenchApp {
                             });
                         ui.end_row();
                         ui.label("Технологический узел");
-                        ui.add(egui::TextEdit::singleline(&mut self.preset_form.tech_node).desired_width(320.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.preset_form.tech_node)
+                                .desired_width(320.0),
+                        );
                         ui.end_row();
                         ui.label("Материал (slug)");
                         egui::ComboBox::from_id_source("preset_material_combo")
@@ -2664,8 +2983,15 @@ impl TspiceWorkbenchApp {
                         let selected = self.selected_layer == Some(l.id);
                         let text = format!(
                             "#{} {} {} GDS {}/{} · {} · t={:.0} нм, ε={:.1}, Rs={:.3}",
-                            l.id, l.name, l.purpose, l.gds, l.datatype, l.color,
-                            l.thickness_nm, l.eps, l.sheet_ohm
+                            l.id,
+                            l.name,
+                            l.purpose,
+                            l.gds,
+                            l.datatype,
+                            l.color,
+                            l.thickness_nm,
+                            l.eps,
+                            l.sheet_ohm
                         );
                         if ui.selectable_label(selected, text).clicked() {
                             to_select = Some(l.id);
@@ -2685,10 +3011,16 @@ impl TspiceWorkbenchApp {
                     .spacing(egui::vec2(8.0, 4.0))
                     .show(ui, |ui| {
                         ui.label("Имя (GDS layer)");
-                        ui.add(egui::TextEdit::singleline(&mut self.layer_form.name).desired_width(320.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.layer_form.name)
+                                .desired_width(320.0),
+                        );
                         ui.end_row();
                         ui.label("Purpose");
-                        ui.add(egui::TextEdit::singleline(&mut self.layer_form.purpose).desired_width(320.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.layer_form.purpose)
+                                .desired_width(320.0),
+                        );
                         ui.end_row();
                         ui.label("GDS number");
                         ui.add(egui::DragValue::new(&mut self.layer_form.gds));
@@ -2697,7 +3029,10 @@ impl TspiceWorkbenchApp {
                         ui.add(egui::DragValue::new(&mut self.layer_form.datatype));
                         ui.end_row();
                         ui.label("Цвет (display.drf)");
-                        ui.add(egui::TextEdit::singleline(&mut self.layer_form.color).desired_width(320.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.layer_form.color)
+                                .desired_width(320.0),
+                        );
                         ui.end_row();
                         num_field(ui, "Толщина [нм]", &mut self.layer_form.thickness_nm);
                         num_field(ui, "εr", &mut self.layer_form.eps);
@@ -2745,7 +3080,10 @@ impl TspiceWorkbenchApp {
                         ui.selectable_value(
                             &mut self.pdk_route_id,
                             Some(r.id),
-                            format!("#{} {} ({} мм, {})", r.id, r.name, r.diameter_mm, r.device_kind),
+                            format!(
+                                "#{} {} ({} мм, {})",
+                                r.id, r.name, r.diameter_mm, r.device_kind
+                            ),
                         );
                     }
                 });
@@ -2776,7 +3114,10 @@ impl TspiceWorkbenchApp {
                     for (idx, f) in bundle.files.iter().enumerate() {
                         let selected = self.pdk_selected_file == Some(idx);
                         if ui
-                            .selectable_label(selected, format!("{} ({} байт)", f.path, f.content.len()))
+                            .selectable_label(
+                                selected,
+                                format!("{} ({} байт)", f.path, f.content.len()),
+                            )
                             .clicked()
                         {
                             self.pdk_selected_file = Some(idx);
@@ -2785,7 +3126,10 @@ impl TspiceWorkbenchApp {
                 });
                 ui.separator();
                 ui.vertical(|ui| {
-                    let idx = self.pdk_selected_file.unwrap_or(0).min(bundle.files.len() - 1);
+                    let idx = self
+                        .pdk_selected_file
+                        .unwrap_or(0)
+                        .min(bundle.files.len() - 1);
                     let f = &bundle.files[idx];
                     ui.label(format!("Файл: {}", f.path));
                     egui::ScrollArea::both().max_height(520.0).show(ui, |ui| {
@@ -2812,7 +3156,10 @@ impl TspiceWorkbenchApp {
                 self.open_store();
             }
             if self.store.is_some() {
-                ui.label(RichText::new("● SQLite подключена").color(egui::Color32::from_rgb(60, 170, 90)));
+                ui.label(
+                    RichText::new("● SQLite подключена")
+                        .color(egui::Color32::from_rgb(60, 170, 90)),
+                );
             } else {
                 ui.label(RichText::new("○ БД не открыта").color(egui::Color32::GRAY));
             }
@@ -2885,7 +3232,8 @@ impl TspiceWorkbenchApp {
                     snap.backend
                 );
                 self.parquet_log.push(msg.clone());
-                self.lattice_kind = DeviceKind::from_str_id(&snap.device_kind).unwrap_or(self.lattice_kind);
+                self.lattice_kind =
+                    DeviceKind::from_str_id(&snap.device_kind).unwrap_or(self.lattice_kind);
                 self.lattice_snapshot = Some(snap);
                 self.parquet_info = info;
                 self.status = msg;
@@ -2931,9 +3279,7 @@ impl TspiceWorkbenchApp {
         );
         self.status = format!(
             "Карта дефектов: {} точек, {} горячих зон, backend: {}",
-            map.defect_count,
-            map.hot_spots,
-            map.backend
+            map.defect_count, map.hot_spots, map.backend
         );
         self.defect_map = Some(map);
         self.error = None;
@@ -2952,8 +3298,7 @@ impl TspiceWorkbenchApp {
         );
         self.status = format!(
             "Карта дефектов по решётке: {} дефектов, backend: {}",
-            map.defect_count,
-            map.backend
+            map.defect_count, map.backend
         );
         self.defect_map = Some(map);
         self.error = None;
@@ -2968,7 +3313,11 @@ impl TspiceWorkbenchApp {
             self.system_scan_log.len() + 1,
             report.os,
             report.gpus.len(),
-            if report.cuda.runtime_present { "есть" } else { "нет" },
+            if report.cuda.runtime_present {
+                "есть"
+            } else {
+                "нет"
+            },
             report.cuda.device_count
         ));
         if self.system_scan_log.len() > 64 {
@@ -2979,7 +3328,11 @@ impl TspiceWorkbenchApp {
             report.cpu.logical_cores,
             report.memory.total_gb(),
             report.gpus.len(),
-            if report.cuda.runtime_present { "доступна" } else { "недоступна" },
+            if report.cuda.runtime_present {
+                "доступна"
+            } else {
+                "недоступна"
+            },
             control.profile_label()
         );
         self.system_report = Some(report);
@@ -3040,7 +3393,10 @@ impl TspiceWorkbenchApp {
             return;
         };
         if dataset.kind != self.neural_kind {
-            self.error = Some("Тип датасета не совпадает с выбранной моделью — сгенерируйте синтетику заново".into());
+            self.error = Some(
+                "Тип датасета не совпадает с выбранной моделью — сгенерируйте синтетику заново"
+                    .into(),
+            );
             return;
         }
         let config = TrainingConfig {
@@ -3112,9 +3468,15 @@ impl TspiceWorkbenchApp {
                 let summary: Vec<String> = stats
                     .iter()
                     .enumerate()
-                    .map(|(i, (mean, min, max))| format!("канал {i}: mean {mean:.4}, [{min:.4}; {max:.4}]"))
+                    .map(|(i, (mean, min, max))| {
+                        format!("канал {i}: mean {mean:.4}, [{min:.4}; {max:.4}]")
+                    })
                     .collect();
-                self.neural_log(format!("Инференс U-Net: {:?}, {}", pred.shape(), summary.join("; ")));
+                self.neural_log(format!(
+                    "Инференс U-Net: {:?}, {}",
+                    pred.shape(),
+                    summary.join("; ")
+                ));
                 self.neural_prediction = Some(pred);
                 self.status = "Инференс U-Net выполнен (Rust native)".into();
             }
@@ -3213,9 +3575,15 @@ impl TspiceWorkbenchApp {
         let nx = 32usize;
         let ny = 8usize;
         let nz = 32usize;
-        let x_axis: Vec<f64> = (0..nx).map(|i| i as f64 / (nx - 1) as f64 * 50e-9).collect();
-        let y_axis: Vec<f64> = (0..ny).map(|i| i as f64 / (ny - 1) as f64 * 20e-9).collect();
-        let z_axis: Vec<f64> = (0..nz).map(|i| i as f64 / (nz - 1) as f64 * 25e-9).collect();
+        let x_axis: Vec<f64> = (0..nx)
+            .map(|i| i as f64 / (nx - 1) as f64 * 50e-9)
+            .collect();
+        let y_axis: Vec<f64> = (0..ny)
+            .map(|i| i as f64 / (ny - 1) as f64 * 20e-9)
+            .collect();
+        let z_axis: Vec<f64> = (0..nz)
+            .map(|i| i as f64 / (nz - 1) as f64 * 25e-9)
+            .collect();
         let result = predict_field_warm_start(
             model,
             (&x_axis, &y_axis, &z_axis),
@@ -3296,14 +3664,7 @@ impl TspiceWorkbenchApp {
                 let out = model.forward(&graph)?;
                 let loss = PhysicsInformedLoss::default().evaluate(&out, &graph)?;
                 let jacobian = compute_iv_jacobian(
-                    &model,
-                    &graph,
-                    self.vg,
-                    self.vd,
-                    0.0,
-                    300.0,
-                    "finfet",
-                    1.2,
+                    &model, &graph, self.vg, self.vd, 0.0, 300.0, "finfet", 1.2,
                 )?;
                 let warm_start = prepare_gnn_warm_start(&model, &graph)?;
                 let mut vg_grid = Vec::with_capacity(25);
@@ -3344,7 +3705,11 @@ impl TspiceWorkbenchApp {
                     state.edge_count,
                     state.integrals[0],
                     state.loss.total,
-                    if state.gate.passed { "пройден" } else { "не пройден" }
+                    if state.gate.passed {
+                        "пройден"
+                    } else {
+                        "не пройден"
+                    }
                 ));
                 self.gnn_demo = Some(state);
                 self.status = "GNN-суррогат (Rust) выполнен: PINN + якобиан + гейт качества".into();
@@ -3636,7 +4001,11 @@ impl TspiceWorkbenchApp {
                 self.gpu_enabled = !control.gpu_calculations().is_empty();
                 self.status = format!(
                     "Применены рекомендации: GPU {} · {}",
-                    if self.gpu_enabled { "включён" } else { "выключен" },
+                    if self.gpu_enabled {
+                        "включён"
+                    } else {
+                        "выключен"
+                    },
                     control.profile_label()
                 );
             }
@@ -4130,13 +4499,28 @@ impl TspiceWorkbenchApp {
                 .striped(true)
                 .show(ui, |ui| {
                     for (label, value) in [
-                        ("Средняя деформация", format!("{:.4e}", snap.metrics.mean_strain)),
-                        ("Макс. |деформация|", format!("{:.4e}", snap.metrics.max_abs_strain)),
-                        ("Средняя энергия [эВ]", format!("{:.4e}", snap.metrics.mean_energy)),
-                        ("Макс. энергия [эВ]", format!("{:.4e}", snap.metrics.max_energy)),
+                        (
+                            "Средняя деформация",
+                            format!("{:.4e}", snap.metrics.mean_strain),
+                        ),
+                        (
+                            "Макс. |деформация|",
+                            format!("{:.4e}", snap.metrics.max_abs_strain),
+                        ),
+                        (
+                            "Средняя энергия [эВ]",
+                            format!("{:.4e}", snap.metrics.mean_energy),
+                        ),
+                        (
+                            "Макс. энергия [эВ]",
+                            format!("{:.4e}", snap.metrics.max_energy),
+                        ),
                         ("Вакансии", snap.metrics.vacancy_count.to_string()),
                         ("Междоузельные", snap.metrics.interstitial_count.to_string()),
-                        ("Среднее расстояние до дефекта [нм]", format!("{:.3}", snap.metrics.mean_nearest_defect_nm)),
+                        (
+                            "Среднее расстояние до дефекта [нм]",
+                            format!("{:.3}", snap.metrics.mean_nearest_defect_nm),
+                        ),
                     ] {
                         ui.label(label);
                         ui.monospace(value);
@@ -4183,7 +4567,9 @@ impl TspiceWorkbenchApp {
                     ui.end_row();
                     for page in &info.pages {
                         let label = if page.column == self.lattice_column {
-                            RichText::new(&page.column).color(egui::Color32::YELLOW).strong()
+                            RichText::new(&page.column)
+                                .color(egui::Color32::YELLOW)
+                                .strong()
                         } else {
                             RichText::new(&page.column)
                         };
@@ -4201,7 +4587,11 @@ impl TspiceWorkbenchApp {
                 for (k, v) in &info.metadata {
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(k);
-                        let short = if v.len() > 160 { format!("{}…", &v[..160]) } else { v.clone() };
+                        let short = if v.len() > 160 {
+                            format!("{}…", &v[..160])
+                        } else {
+                            v.clone()
+                        };
                         ui.monospace(short);
                     });
                 }
@@ -4240,18 +4630,66 @@ impl TspiceWorkbenchApp {
                         .num_columns(2)
                         .spacing(egui::vec2(8.0, 4.0))
                         .show(ui, |ui| {
-                            num_field(ui, "T процесса [K]", &mut self.defect_params.process_temperature_k);
-                            num_field(ui, "T эксплуатации [K]", &mut self.defect_params.operating_temperature_k);
-                            num_field(ui, "E_f вакансии [эВ]", &mut self.defect_params.vacancy_formation_ev);
-                            num_field(ui, "E_f междоузельной [эВ]", &mut self.defect_params.interstitial_formation_ev);
-                            num_field(ui, "Термобюджет [мин @1000°C]", &mut self.defect_params.thermal_budget_min);
-                            num_field(ui, "Рассогласование решётки [%]", &mut self.defect_params.lattice_mismatch_pct);
-                            num_field(ui, "Механический стресс [МПа]", &mut self.defect_params.stress_mpa);
-                            num_field(ui, "Плотность дефектов [см⁻²]", &mut self.defect_params.process_defect_density_cm2);
-                            num_field(ui, "Доля killer-дефектов", &mut self.defect_params.killer_fraction);
-                            num_field(ui, "Площадь кристалла [см²]", &mut self.defect_params.die_area_cm2);
-                            num_field(ui, "Кластеризация α", &mut self.defect_params.clustering_alpha);
-                            num_field(ui, "Мин. размер [нм]", &mut self.defect_params.min_feature_nm);
+                            num_field(
+                                ui,
+                                "T процесса [K]",
+                                &mut self.defect_params.process_temperature_k,
+                            );
+                            num_field(
+                                ui,
+                                "T эксплуатации [K]",
+                                &mut self.defect_params.operating_temperature_k,
+                            );
+                            num_field(
+                                ui,
+                                "E_f вакансии [эВ]",
+                                &mut self.defect_params.vacancy_formation_ev,
+                            );
+                            num_field(
+                                ui,
+                                "E_f междоузельной [эВ]",
+                                &mut self.defect_params.interstitial_formation_ev,
+                            );
+                            num_field(
+                                ui,
+                                "Термобюджет [мин @1000°C]",
+                                &mut self.defect_params.thermal_budget_min,
+                            );
+                            num_field(
+                                ui,
+                                "Рассогласование решётки [%]",
+                                &mut self.defect_params.lattice_mismatch_pct,
+                            );
+                            num_field(
+                                ui,
+                                "Механический стресс [МПа]",
+                                &mut self.defect_params.stress_mpa,
+                            );
+                            num_field(
+                                ui,
+                                "Плотность дефектов [см⁻²]",
+                                &mut self.defect_params.process_defect_density_cm2,
+                            );
+                            num_field(
+                                ui,
+                                "Доля killer-дефектов",
+                                &mut self.defect_params.killer_fraction,
+                            );
+                            num_field(
+                                ui,
+                                "Площадь кристалла [см²]",
+                                &mut self.defect_params.die_area_cm2,
+                            );
+                            num_field(
+                                ui,
+                                "Кластеризация α",
+                                &mut self.defect_params.clustering_alpha,
+                            );
+                            num_field(
+                                ui,
+                                "Мин. размер [нм]",
+                                &mut self.defect_params.min_feature_nm,
+                            );
                         });
                     if ui.button("Рассчитать дефекты").clicked() {
                         do_calc = true;
@@ -4263,19 +4701,31 @@ impl TspiceWorkbenchApp {
                         .spacing(egui::vec2(8.0, 4.0))
                         .show(ui, |ui| {
                             ui.label("Количество дефектов");
-                            ui.add(egui::DragValue::new(&mut self.defect_map_count).clamp_range(1..=5000));
+                            ui.add(
+                                egui::DragValue::new(&mut self.defect_map_count)
+                                    .clamp_range(1..=5000),
+                            );
                             ui.end_row();
                             ui.label("Кластеров");
-                            ui.add(egui::DragValue::new(&mut self.defect_cluster_count).clamp_range(1..=64));
+                            ui.add(
+                                egui::DragValue::new(&mut self.defect_cluster_count)
+                                    .clamp_range(1..=64),
+                            );
                             ui.end_row();
                             ui.label("Доля кластеризованных");
                             ui.add(egui::Slider::new(&mut self.defect_clustering, 0.0..=1.0));
                             ui.end_row();
                             ui.label("Ширина ядра σ");
-                            ui.add(egui::DragValue::new(&mut self.defect_sigma).speed(0.01).clamp_range(0.02..=0.5));
+                            ui.add(
+                                egui::DragValue::new(&mut self.defect_sigma)
+                                    .speed(0.01)
+                                    .clamp_range(0.02..=0.5),
+                            );
                             ui.end_row();
                             ui.label("Сетка карты");
-                            ui.add(egui::DragValue::new(&mut self.defect_grid_n).clamp_range(8..=128));
+                            ui.add(
+                                egui::DragValue::new(&mut self.defect_grid_n).clamp_range(8..=128),
+                            );
                             ui.end_row();
                             ui.label("Seed");
                             ui.add(egui::DragValue::new(&mut self.defect_seed));
@@ -4320,21 +4770,57 @@ impl TspiceWorkbenchApp {
                 .striped(true)
                 .show(ui, |ui| {
                     for (label, value) in [
-                        ("Узлов решётки [см⁻³]", format!("{:.3e}", report.lattice_sites_cm3)),
-                        ("Вакансии (процесс) [см⁻³]", format!("{:.3e}", report.vacancy_conc_process_cm3)),
-                        ("Междоузельные (процесс) [см⁻³]", format!("{:.3e}", report.interstitial_conc_process_cm3)),
-                        ("Пары Френкеля [см⁻³]", format!("{:.3e}", report.frenkel_pairs_process_cm3)),
-                        ("Вакансии (эксплуатация) [см⁻³]", format!("{:.3e}", report.vacancy_conc_operating_cm3)),
-                        ("Диффузионная длина [нм]", format!("{:.3}", report.diffusion_length_nm)),
-                        ("Плотность дислокаций [см⁻²]", format!("{:.3e}", report.dislocation_density_cm2)),
-                        ("Вероятность дефектов упаковки", format!("{:.3e}", report.stacking_fault_probability)),
-                        ("Критический размер дефекта [нм]", format!("{:.2}", report.critical_defect_size_nm)),
-                        ("Killer-дефекты [см⁻²]", format!("{:.3e}", report.killer_defect_density_cm2)),
+                        (
+                            "Узлов решётки [см⁻³]",
+                            format!("{:.3e}", report.lattice_sites_cm3),
+                        ),
+                        (
+                            "Вакансии (процесс) [см⁻³]",
+                            format!("{:.3e}", report.vacancy_conc_process_cm3),
+                        ),
+                        (
+                            "Междоузельные (процесс) [см⁻³]",
+                            format!("{:.3e}", report.interstitial_conc_process_cm3),
+                        ),
+                        (
+                            "Пары Френкеля [см⁻³]",
+                            format!("{:.3e}", report.frenkel_pairs_process_cm3),
+                        ),
+                        (
+                            "Вакансии (эксплуатация) [см⁻³]",
+                            format!("{:.3e}", report.vacancy_conc_operating_cm3),
+                        ),
+                        (
+                            "Диффузионная длина [нм]",
+                            format!("{:.3}", report.diffusion_length_nm),
+                        ),
+                        (
+                            "Плотность дислокаций [см⁻²]",
+                            format!("{:.3e}", report.dislocation_density_cm2),
+                        ),
+                        (
+                            "Вероятность дефектов упаковки",
+                            format!("{:.3e}", report.stacking_fault_probability),
+                        ),
+                        (
+                            "Критический размер дефекта [нм]",
+                            format!("{:.2}", report.critical_defect_size_nm),
+                        ),
+                        (
+                            "Killer-дефекты [см⁻²]",
+                            format!("{:.3e}", report.killer_defect_density_cm2),
+                        ),
                         ("Yield Poisson", format!("{:.4}", report.yield_poisson)),
                         ("Yield Murphy", format!("{:.4}", report.yield_murphy)),
                         ("Yield Seeds", format!("{:.4}", report.yield_seeds)),
-                        ("Yield Negative Binomial", format!("{:.4}", report.yield_negative_binomial)),
-                        ("Yield Defect-Limited", format!("{:.4}", report.yield_defect_limited)),
+                        (
+                            "Yield Negative Binomial",
+                            format!("{:.4}", report.yield_negative_binomial),
+                        ),
+                        (
+                            "Yield Defect-Limited",
+                            format!("{:.4}", report.yield_defect_limited),
+                        ),
                     ] {
                         ui.label(label);
                         ui.monospace(value);
@@ -4389,9 +4875,7 @@ fn layer_role_color(role: &str) -> egui::Color32 {
         "gate_dielectric" | "barrier" => egui::Color32::from_rgb(250, 220, 80),
         "source_drain" | "source" | "drain" => egui::Color32::from_rgb(80, 210, 120),
         "electrode" | "contact" => egui::Color32::from_rgb(220, 225, 235),
-        "spacer" | "passivation" | "reservoir" | "pocket" => {
-            egui::Color32::from_rgb(170, 120, 230)
-        }
+        "spacer" | "passivation" | "reservoir" | "pocket" => egui::Color32::from_rgb(170, 120, 230),
         _ => egui::Color32::from_rgb(160, 170, 185),
     }
 }
@@ -4554,8 +5038,7 @@ fn lab_layer_footprints(
             "gaa_nanowire" => (parameter("wire_diameter_nm", device_width_nm * 0.2), 1, 0.0),
             _ => (device_width_nm, 1, 0.0),
         };
-        let channel_length =
-            parameter("channel_length_nm", device_length_nm).min(device_length_nm);
+        let channel_length = parameter("channel_length_nm", device_length_nm).min(device_length_nm);
         return (0..count)
             .map(|index| {
                 let center_y = (index as f32 - (count - 1) as f32 * 0.5) * pitch_nm;
@@ -4588,8 +5071,10 @@ fn lab_layer_footprints(
         } else {
             device_width_nm
         };
-        let gate_length =
-            parameter("gate_length_nm", parameter("channel_length_nm", device_length_nm))
+        let gate_length = parameter(
+            "gate_length_nm",
+            parameter("channel_length_nm", device_length_nm),
+        )
                 .min(device_length_nm);
         return vec![bounds(0.0, gate_length, 0.0, gate_width)];
     }
@@ -4833,10 +5318,8 @@ fn lab_3d_field_ui(
                         meshes.push((depth / cells as f32, mesh));
                     }
                 } else {
-                    let xy_stride = ((((nx - 1) * (ny - 1)) as f32 / 1200.0)
-                        .sqrt()
-                        .ceil() as usize)
-                        .max(1);
+                    let xy_stride =
+                        ((((nx - 1) * (ny - 1)) as f32 / 1200.0).sqrt().ceil() as usize).max(1);
                     for plane in 1..=3 {
                         let iz = (plane * (nz - 1) / 4).max(1).min(nz - 2);
                         let mut mesh = egui::Mesh::default();
@@ -4875,10 +5358,8 @@ fn lab_3d_field_ui(
                     }
 
                     let iy = ny / 2;
-                    let xz_stride = ((((nx - 1) * (nz - 1)) as f32 / 2400.0)
-                        .sqrt()
-                        .ceil() as usize)
-                        .max(1);
+                    let xz_stride =
+                        ((((nx - 1) * (nz - 1)) as f32 / 2400.0).sqrt().ceil() as usize).max(1);
                     let mut mesh = egui::Mesh::default();
                     let mut depth = 0.0;
                     let mut cells = 0;
@@ -5014,7 +5495,10 @@ fn lab_3d_field_ui(
     let mut x = rect.left() + 12.0;
     let legend_y = rect.bottom() - 44.0;
     for layer in display.layers.iter().take(8) {
-        let label = format!("{} · {} ({:.1} нм)", layer.name, layer.material, layer.thickness_nm);
+        let label = format!(
+            "{} · {} ({:.1} нм)",
+            layer.name, layer.material, layer.thickness_nm
+        );
         let width = 10.0 + label.len() as f32 * 5.8;
         if x + width > rect.right() - 12.0 {
             break;
@@ -5172,7 +5656,12 @@ mod lab_geometry_tests {
             &mut mesh,
             projector,
             &field,
-            [[-0.5, 0.0, -0.5], [0.5, 0.0, -0.5], [0.5, 0.0, 0.5], [-0.5, 0.0, 0.5]],
+            [
+                [-0.5, 0.0, -0.5],
+                [0.5, 0.0, -0.5],
+                [0.5, 0.0, 0.5],
+                [-0.5, 0.0, 0.5],
+            ],
             [1.0, 2.0, 4.0, 3.0],
             3.0,
             220,
@@ -5212,25 +5701,36 @@ fn heat_color(t: f32) -> egui::Color32 {
     let lerp = |a: f32, b: f32, k: f32| (a + (b - a) * k).round() as u8;
     if t < 0.25 {
         let k = t / 0.25;
-        egui::Color32::from_rgb(lerp(24.0, 0.0, k), lerp(40.0, 180.0, k), lerp(140.0, 255.0, k))
+        egui::Color32::from_rgb(
+            lerp(24.0, 0.0, k),
+            lerp(40.0, 180.0, k),
+            lerp(140.0, 255.0, k),
+        )
     } else if t < 0.5 {
         let k = (t - 0.25) / 0.25;
-        egui::Color32::from_rgb(lerp(0.0, 40.0, k), lerp(180.0, 230.0, k), lerp(255.0, 100.0, k))
+        egui::Color32::from_rgb(
+            lerp(0.0, 40.0, k),
+            lerp(180.0, 230.0, k),
+            lerp(255.0, 100.0, k),
+        )
     } else if t < 0.75 {
         let k = (t - 0.5) / 0.25;
-        egui::Color32::from_rgb(lerp(40.0, 255.0, k), lerp(230.0, 200.0, k), lerp(100.0, 20.0, k))
+        egui::Color32::from_rgb(
+            lerp(40.0, 255.0, k),
+            lerp(230.0, 200.0, k),
+            lerp(100.0, 20.0, k),
+        )
     } else {
         let k = (t - 0.75) / 0.25;
-        egui::Color32::from_rgb(lerp(255.0, 255.0, k), lerp(200.0, 40.0, k), lerp(20.0, 40.0, k))
+        egui::Color32::from_rgb(
+            lerp(255.0, 255.0, k),
+            lerp(200.0, 40.0, k),
+            lerp(20.0, 40.0, k),
+        )
     }
 }
 
-fn lattice_canvas_ui(
-    ui: &mut egui::Ui,
-    snap: &LatticeSnapshot,
-    column: &str,
-    rotation_deg: f32,
-) {
+fn lattice_canvas_ui(ui: &mut egui::Ui, snap: &LatticeSnapshot, column: &str, rotation_deg: f32) {
     let Some(values) = snap.selected_column(column) else {
         return;
     };
@@ -5306,7 +5806,11 @@ fn lattice_canvas_ui(
         let q = project(&snap.coords_nm[i]);
         let pos = egui::pos2(origin.x + q[0] * scale, origin.y + q[1] * scale);
         if site_type == 1 {
-            painter.circle_stroke(pos, 4.0, egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(255, 80, 200)));
+            painter.circle_stroke(
+                pos,
+                4.0,
+                egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(255, 80, 200)),
+            );
         } else {
             let s = 4.0;
             let color = if site_type == 2 {
@@ -5314,8 +5818,14 @@ fn lattice_canvas_ui(
             } else {
                 egui::Color32::from_rgb(120, 255, 120)
             };
-            painter.line_segment([pos - egui::vec2(s, s), pos + egui::vec2(s, s)], egui::Stroke::new(1.5_f32, color));
-            painter.line_segment([pos - egui::vec2(s, -s), pos + egui::vec2(s, -s)], egui::Stroke::new(1.5_f32, color));
+            painter.line_segment(
+                [pos - egui::vec2(s, s), pos + egui::vec2(s, s)],
+                egui::Stroke::new(1.5_f32, color),
+            );
+            painter.line_segment(
+                [pos - egui::vec2(s, -s), pos + egui::vec2(s, -s)],
+                egui::Stroke::new(1.5_f32, color),
+            );
         }
     }
     // Легенда-градиент.
@@ -5329,7 +5839,10 @@ fn lattice_canvas_ui(
         let x0 = bar_rect.left() + bar_rect.width() * t;
         let x1 = bar_rect.left() + bar_rect.width() * (s + 1) as f32 / steps as f32;
         painter.rect_filled(
-            egui::Rect::from_min_max(egui::pos2(x0, bar_rect.top()), egui::pos2(x1 + 1.0, bar_rect.bottom())),
+            egui::Rect::from_min_max(
+                egui::pos2(x0, bar_rect.top()),
+                egui::pos2(x1 + 1.0, bar_rect.bottom()),
+            ),
             0.0,
             heat_color(t),
         );
@@ -5355,7 +5868,11 @@ fn lattice_canvas_ui(
             "{} узлов · {} дефектов{} · поворот {:.0}°",
             snap.metrics.total_sites,
             snap.metrics.defect_count,
-            if stride > 1 { format!(" · шаг {stride}") } else { String::new() },
+            if stride > 1 {
+                format!(" · шаг {stride}")
+            } else {
+                String::new()
+            },
             rotation_deg
         ),
         egui::FontId::proportional(11.0),
@@ -5416,7 +5933,10 @@ fn yield_bars_ui(ui: &mut egui::Ui, report: &DefectReport) {
         ("Defect-limited", report.yield_defect_limited),
     ];
     let row_h = 24.0;
-    let desired = egui::vec2(ui.available_width().max(320.0), row_h * items.len() as f32 + 10.0);
+    let desired = egui::vec2(
+        ui.available_width().max(320.0),
+        row_h * items.len() as f32 + 10.0,
+    );
     let (response, painter) = ui.allocate_painter(desired, egui::Sense::hover());
     let rect = response.rect;
     painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(12, 16, 26));
@@ -5476,7 +5996,10 @@ fn defect_map_canvas_ui(ui: &mut egui::Ui, map: &DefectMap) {
             let d = map.density[gy * map.width + gx];
             let x0 = rect.left() + gx as f32 * cell_w;
             let y0 = rect.bottom() - (gy as f32 + 1.0) * cell_h;
-            let cell = egui::Rect::from_min_size(egui::pos2(x0, y0), egui::vec2(cell_w + 0.5, cell_h + 0.5));
+            let cell = egui::Rect::from_min_size(
+                egui::pos2(x0, y0),
+                egui::vec2(cell_w + 0.5, cell_h + 0.5),
+            );
             painter.rect_filled(cell, 0.0, heat_color(d / max_d));
         }
     }
@@ -5486,9 +6009,17 @@ fn defect_map_canvas_ui(ui: &mut egui::Ui, map: &DefectMap) {
             rect.bottom() - point[1].clamp(0.0, 1.0) * rect.height(),
         );
         let radius = 1.2 + point[2].clamp(0.0, 2.5) * 0.8;
-        painter.circle_filled(pos, radius, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 190));
+        painter.circle_filled(
+            pos,
+            radius,
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 190),
+        );
     }
-    painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.0_f32, egui::Color32::DARK_GRAY));
+    painter.rect_stroke(
+        rect,
+        4.0,
+        egui::Stroke::new(1.0_f32, egui::Color32::DARK_GRAY),
+    );
 }
 
 fn tensor_heatmap_ui(
@@ -5524,13 +6055,20 @@ fn tensor_heatmap_ui(
                 let v = tensor.get(sample, channel, y, x);
                 let t = (v - min_v) / span;
                 let cell = egui::Rect::from_min_size(
-                    egui::pos2(rect.left() + x as f32 * cell_w, rect.top() + y as f32 * cell_h),
+                    egui::pos2(
+                        rect.left() + x as f32 * cell_w,
+                        rect.top() + y as f32 * cell_h,
+                    ),
                     egui::vec2(cell_w + 0.5, cell_h + 0.5),
                 );
                 painter.rect_filled(cell, 0.0, heat_color(t));
             }
         }
-        painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.0_f32, egui::Color32::DARK_GRAY));
+        painter.rect_stroke(
+            rect,
+            4.0,
+            egui::Stroke::new(1.0_f32, egui::Color32::DARK_GRAY),
+        );
         painter.text(
             egui::pos2(rect.left() + 4.0, rect.bottom() - 4.0),
             egui::Align2::LEFT_BOTTOM,
@@ -5582,13 +6120,20 @@ fn warm_slice_ui(ui: &mut egui::Ui, warm: &WarmStartFields, channel: usize, size
             for iz in 0..nz {
                 let t = ((value_at(ix, iz) - min_v) / span) as f32;
                 let cell = egui::Rect::from_min_size(
-                    egui::pos2(rect.left() + ix as f32 * cell_w, rect.top() + iz as f32 * cell_h),
+                    egui::pos2(
+                        rect.left() + ix as f32 * cell_w,
+                        rect.top() + iz as f32 * cell_h,
+                    ),
                     egui::vec2(cell_w + 0.5, cell_h + 0.5),
                 );
                 painter.rect_filled(cell, 0.0, heat_color(t));
             }
         }
-        painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.0_f32, egui::Color32::DARK_GRAY));
+        painter.rect_stroke(
+            rect,
+            4.0,
+            egui::Stroke::new(1.0_f32, egui::Color32::DARK_GRAY),
+        );
     });
 }
 
@@ -5690,10 +6235,8 @@ mod tests {
         app.lattice_kind = DeviceKind::Hemt;
         app.lattice_params.repeats = [3, 2, 2];
         app.lattice_params.defect_density = 0.08;
-        let path = std::env::temp_dir().join(format!(
-            "tspice_ui_lattice_{}.parquet",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("tspice_ui_lattice_{}.parquet", std::process::id()));
         app.parquet_path = path.to_string_lossy().into_owned();
 
         app.generate_lattice_action();
@@ -5828,7 +6371,13 @@ mod tests {
             "{}",
             app.last_backend
         );
-        assert!(app.metrics.get("QUANTUM_ITERATIONS").copied().unwrap_or(0.0) > 0.0);
+        assert!(
+            app.metrics
+                .get("QUANTUM_ITERATIONS")
+                .copied()
+                .unwrap_or(0.0)
+                > 0.0
+        );
         assert_eq!(
             app.metrics.get("QUANTUM_AUTO_GPU"),
             Some(&(if plan.use_gpu { 1.0 } else { 0.0 }))
@@ -5836,7 +6385,9 @@ mod tests {
         assert_eq!(app.metrics.get("QUANTUM_MODE_3D"), Some(&0.0));
         assert!(!app.plots.is_empty());
         let density = &app.lab_fields[0].values;
-        assert!(density.iter().all(|value| value.is_finite() && *value > 0.0));
+        assert!(density
+            .iter()
+            .all(|value| value.is_finite() && *value > 0.0));
         if plan.use_gpu {
             assert!(app.lab_fields[0].backend.contains("GPU"));
         }

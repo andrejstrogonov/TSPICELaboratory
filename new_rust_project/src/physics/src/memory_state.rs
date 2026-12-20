@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::f64::consts::PI;
 
 /// Постоянная Больцмана [эВ/К]
-const KB_EV_PER_K: f64 = 8.617_333_262_145e-5;
+pub(crate) const KB_EV_PER_K: f64 = 8.617_333_262_145e-5;
 /// Диэлектрическая постоянная вакуума [Ф/м]
 const EPS0_F_PER_M: f64 = 8.854_187_812_8e-12;
 /// Опорная комнатная температура [К]
@@ -25,12 +25,18 @@ impl std::fmt::Display for MemoryStateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UnsupportedDeviceType(dev) => {
-                write!(f, "Семейство '{}' не поддерживается state-моделью памяти", dev)
+                write!(
+                    f,
+                    "Семейство '{}' не поддерживается state-моделью памяти",
+                    dev
+                )
             }
             Self::InvalidResistanceRange { r_on, r_off } => {
                 write!(f, "ValueError: R_on ({}) >= R_off ({})", r_on, r_off)
             }
-            Self::InvalidSweepConfig(msg) => write!(f, "Некорректная конфигурация развёртки: {}", msg),
+            Self::InvalidSweepConfig(msg) => {
+                write!(f, "Некорректная конфигурация развёртки: {}", msg)
+            }
             Self::InvalidParameter(msg) => write!(f, "Некорректный параметр прибора: {}", msg),
         }
     }
@@ -98,6 +104,20 @@ pub struct MemoryDeviceParameters {
     pub state_relaxation_ms: f64,
     /// Коэффициент связи затвора gate_coupling (для мемтранзистора)
     pub gate_coupling: f64,
+    /// Предельная концентрация подвижных вакансий [см⁻³]
+    pub vacancy_concentration_cm3: f64,
+    /// Плотность узлов, доступных вакансиям [см⁻³]
+    pub vacancy_site_density_cm3: f64,
+    /// Энергия активации электронного hopping-переноса [эВ]
+    pub hopping_activation_ev: f64,
+    /// Длина одного hopping-перехода [нм]
+    pub hopping_distance_nm: f64,
+    /// Длина локализации электрона [нм]
+    pub localization_length_nm: f64,
+    /// Частота попыток перехода [с⁻¹]
+    pub hopping_attempt_frequency_hz: f64,
+    /// Эффективный заряд кислородной вакансии в единицах элементарного заряда
+    pub vacancy_charge_number: f64,
 }
 
 impl Default for MemoryDeviceParameters {
@@ -120,6 +140,13 @@ impl Default for MemoryDeviceParameters {
             initial_state: 0.5,
             state_relaxation_ms: 100.0,
             gate_coupling: 2.0,
+            vacancy_concentration_cm3: 1e20,
+            vacancy_site_density_cm3: 5e22,
+            hopping_activation_ev: 0.22,
+            hopping_distance_nm: 0.25,
+            localization_length_nm: 0.20,
+            hopping_attempt_frequency_hz: 1e13,
+            vacancy_charge_number: 2.0,
         }
     }
 }
@@ -146,6 +173,31 @@ impl MemoryDeviceParameters {
         if self.temperature_k <= 0.0 {
             return Err(MemoryStateError::InvalidParameter(
                 "temperature_k должен быть > 0".into(),
+            ));
+        }
+        if !self.vacancy_concentration_cm3.is_finite()
+            || !self.vacancy_site_density_cm3.is_finite()
+            || self.vacancy_concentration_cm3 <= 0.0
+            || self.vacancy_site_density_cm3 < self.vacancy_concentration_cm3
+        {
+            return Err(MemoryStateError::InvalidParameter(
+                "концентрация вакансий должна быть положительной и не превышать плотность узлов"
+                    .into(),
+            ));
+        }
+        if !self.hopping_activation_ev.is_finite()
+            || self.hopping_activation_ev <= 0.0
+            || !self.hopping_distance_nm.is_finite()
+            || self.hopping_distance_nm <= 0.0
+            || !self.localization_length_nm.is_finite()
+            || self.localization_length_nm <= 0.0
+            || !self.hopping_attempt_frequency_hz.is_finite()
+            || self.hopping_attempt_frequency_hz <= 0.0
+            || !self.vacancy_charge_number.is_finite()
+            || self.vacancy_charge_number <= 0.0
+        {
+            return Err(MemoryStateError::InvalidParameter(
+                "параметры hopping-переноса и заряд вакансии должны быть положительными".into(),
             ));
         }
         if !(0.0..=1.0).contains(&self.initial_state) {
@@ -328,11 +380,8 @@ pub fn solve_memory_characteristics(
     let mu_v_m2_vs = params.ion_mobility_cm2_vs * 1e-4;
 
     // Замкнутый профиль возбуждения V(t)
-    let voltage_loop = build_closed_voltage_loop(
-        config.v_min,
-        config.v_max,
-        config.points_per_sweep,
-    );
+    let voltage_loop =
+        build_closed_voltage_loop(config.v_min, config.v_max, config.points_per_sweep);
     let dv_step = (config.v_max - config.v_min) / ((config.points_per_sweep - 1) as f64);
 
     let default_rates = match params.device_type {
@@ -397,7 +446,10 @@ pub fn solve_memory_characteristics(
                 }
 
                 let r_min = resistance_ohm.iter().copied().fold(f64::INFINITY, f64::min);
-                let r_max = resistance_ohm.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let r_max = resistance_ohm
+                    .iter()
+                    .copied()
+                    .fold(f64::NEG_INFINITY, f64::max);
                 let i_max = current_a.iter().map(|v| v.abs()).fold(0.0, f64::max);
                 let x_min = state_x.iter().copied().fold(f64::INFINITY, f64::min);
                 let x_max = state_x.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -450,7 +502,8 @@ pub fn solve_memory_characteristics(
             let c_ox = EPS0_F_PER_M * params.epsilon_r / tox_m;
             let mu_n_m2_vs = params.electron_mobility_cm2_vs * 1e-4;
             let beta = mu_n_m2_vs * c_ox * (params.width_um / params.length_um);
-            let memory_gain = 1.0 + 0.15 * (params.high_resistance_ohm / params.low_resistance_ohm).log10();
+            let memory_gain =
+                1.0 + 0.15 * (params.high_resistance_ohm / params.low_resistance_ohm).log10();
             let tau_ret_s = params.state_relaxation_ms * 1e-3;
             let drift_scale = (mu_v_m2_vs / (active_layer_m * active_layer_m)) * mu_t;
 
@@ -508,7 +561,10 @@ pub fn solve_memory_characteristics(
                 }
 
                 let r_min = resistance_ohm.iter().copied().fold(f64::INFINITY, f64::min);
-                let r_max = resistance_ohm.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let r_max = resistance_ohm
+                    .iter()
+                    .copied()
+                    .fold(f64::NEG_INFINITY, f64::max);
                 let i_min = current_a.iter().copied().fold(f64::INFINITY, f64::min);
                 let i_max = current_a.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                 let x_min = state_x.iter().copied().fold(f64::INFINITY, f64::min);
@@ -566,7 +622,10 @@ pub fn solve_memory_characteristics(
                 summary_metrics.insert("MEMRISTOR_R_ON_OHM".into(), first.r_min_ohm);
                 summary_metrics.insert("MEMRISTOR_R_OFF_OHM".into(), first.r_max_ohm);
                 summary_metrics.insert("MEMRISTOR_ON_OFF_RATIO".into(), first.on_off_ratio);
-                summary_metrics.insert("MEMRISTOR_HYSTERESIS_AREA_A_V".into(), first.hysteresis_area_a_v);
+                summary_metrics.insert(
+                    "MEMRISTOR_HYSTERESIS_AREA_A_V".into(),
+                    first.hysteresis_area_a_v,
+                );
                 summary_metrics.insert("MEMRISTOR_I_MAX_A".into(), first.i_max_a);
                 summary_metrics.insert("MEMORY_STATE_SWING".into(), first.memory_state_swing);
             }
@@ -578,7 +637,10 @@ pub fn solve_memory_characteristics(
                 summary_metrics.insert("MEMTRANSISTOR_ION_A".into(), first.i_max_a);
                 summary_metrics.insert("MEMTRANSISTOR_IOFF_A".into(), i_min);
                 summary_metrics.insert("MEMTRANSISTOR_ON_OFF_RATIO".into(), first.on_off_ratio);
-                summary_metrics.insert("MEMTRANSISTOR_HYSTERESIS_AREA_A_V".into(), first.hysteresis_area_a_v);
+                summary_metrics.insert(
+                    "MEMTRANSISTOR_HYSTERESIS_AREA_A_V".into(),
+                    first.hysteresis_area_a_v,
+                );
                 summary_metrics.insert("MEMORY_STATE_SWING".into(), first.memory_state_swing);
                 if let Some(tau) = first.retention_time_s {
                     summary_metrics.insert("RETENTION_TIME_S".into(), tau);
@@ -610,7 +672,8 @@ mod tests {
     fn test_memristor_hysteresis_loop() {
         let params = MemoryDeviceParameters::default();
         let config = MemorySweepConfig::default();
-        let res = solve_memory_characteristics(&params, &config).expect("Расчёт должен завершиться");
+        let res =
+            solve_memory_characteristics(&params, &config).expect("Расчёт должен завершиться");
 
         assert_eq!(res.curves.len(), 6); // 3 скорости * (IV + R(t))
         assert!(res.summary_metrics["MEMRISTOR_HYSTERESIS_AREA_A_V"] > 0.0);
@@ -622,7 +685,8 @@ mod tests {
         let mut params = MemoryDeviceParameters::default();
         params.device_type = MemoryDeviceType::Memtransistor;
         let config = MemorySweepConfig::default();
-        let res = solve_memory_characteristics(&params, &config).expect("Расчёт должен завершиться");
+        let res =
+            solve_memory_characteristics(&params, &config).expect("Расчёт должен завершиться");
 
         assert_eq!(res.curves.len(), 6);
         assert!(res.summary_metrics["MEMTRANSISTOR_ON_OFF_RATIO"] > 1.0);
@@ -635,6 +699,9 @@ mod tests {
         params.low_resistance_ohm = 1e5;
         params.high_resistance_ohm = 100.0;
         let err = solve_memory_characteristics(&params, &MemorySweepConfig::default()).unwrap_err();
-        assert!(matches!(err, MemoryStateError::InvalidResistanceRange { .. }));
+        assert!(matches!(
+            err,
+            MemoryStateError::InvalidResistanceRange { .. }
+        ));
     }
 }

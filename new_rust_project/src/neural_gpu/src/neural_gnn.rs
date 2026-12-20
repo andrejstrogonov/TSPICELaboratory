@@ -90,7 +90,11 @@ impl OperatingPoint {
             is_sat,
         ];
         for family in DEVICE_FAMILIES {
-            out.push(if self.device_family == family { 1.0 } else { 0.0 });
+            out.push(if self.device_family == family {
+                1.0
+            } else {
+                0.0
+            });
         }
         out
     }
@@ -303,10 +307,12 @@ impl GraphMeshEncoder {
             let eps_ij = 0.5 * (eps_r[*src] + eps_r[*dst]) * EPS_0;
             let conductance = eps_ij * dist; // eps_ij * A_ij / d_ij, A_ij = d^2
             edge_attr[e * EDGE_FEATURE_DIM] = 0.0; // заполним после нормировки
-            edge_attr[e * EDGE_FEATURE_DIM + 1] =
-                ((conductance.max(1e-30)).log10() / 20.0) as f32;
+            edge_attr[e * EDGE_FEATURE_DIM + 1] = ((conductance.max(1e-30)).log10() / 20.0) as f32;
         }
-        let dist_max = distances.iter().fold(0.0f64, |acc, &d| acc.max(d)).max(1e-12);
+        let dist_max = distances
+            .iter()
+            .fold(0.0f64, |acc, &d| acc.max(d))
+            .max(1e-12);
         for (e, dist) in distances.iter().enumerate() {
             edge_attr[e * EDGE_FEATURE_DIM] = (dist / dist_max) as f32;
         }
@@ -359,7 +365,10 @@ impl GraphMeshEncoder {
             edge_index,
             edge_attr,
             edge_dim: EDGE_FEATURE_DIM,
-            pos: coords.iter().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect(),
+            pos: coords
+                .iter()
+                .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+                .collect(),
             eps_r: eps_r.iter().map(|&v| v as f32).collect(),
             net_doping: (0..n).map(|i| (nd_plus[i] - na_minus[i]) as f32).collect(),
             node_volume,
@@ -397,7 +406,10 @@ struct Rng {
 impl Rng {
     fn new(seed: u64) -> Self {
         Self {
-            state: seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) | 1,
+            state: seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407)
+                | 1,
         }
     }
 
@@ -550,11 +562,7 @@ fn dropout_batch(x: &mut [f32], rng: &mut Rng, p: f32) {
     }
 }
 
-fn gpu_linear(
-    layer: &Linear,
-    input: GpuTensor<2>,
-    device: &WgpuDevice,
-) -> GpuTensor<2> {
+fn gpu_linear(layer: &Linear, input: GpuTensor<2>, device: &WgpuDevice) -> GpuTensor<2> {
     let (weights, bias) = layer.gpu_params.get_or_init(|| {
         let mut transposed = vec![0.0; layer.weight.len()];
         for out_idx in 0..layer.out_dim {
@@ -597,14 +605,8 @@ fn gpu_layer_norm(
     let centered = input - mean;
     let variance = (centered.clone() * centered.clone()).mean_dim(1);
     let normalized = centered / (variance + eps).sqrt();
-    let gamma = GpuTensor::<2>::from_data(
-        TensorData::new(gamma.to_vec(), [1, dim]),
-        device,
-    );
-    let beta = GpuTensor::<2>::from_data(
-        TensorData::new(beta.to_vec(), [1, dim]),
-        device,
-    );
+    let gamma = GpuTensor::<2>::from_data(TensorData::new(gamma.to_vec(), [1, dim]), device);
+    let beta = GpuTensor::<2>::from_data(TensorData::new(beta.to_vec(), [1, dim]), device);
     normalized * gamma + beta
 }
 
@@ -633,8 +635,7 @@ fn gpu_dropout(
             }
         })
         .collect();
-    input
-        * GpuTensor::<2>::from_data(TensorData::new(mask, [rows, cols]), device)
+    input * GpuTensor::<2>::from_data(TensorData::new(mask, [rows, cols]), device)
 }
 
 // ============================================================================
@@ -876,14 +877,10 @@ impl SemiconductorGnn {
         let h_dim = self.config.hidden_dim;
         let global_dim = self.config.global_in_dim;
         let act = self.config.activation;
-        let nodes = GpuTensor::<2>::from_data(
-            TensorData::new(data.x.clone(), [n, data.node_dim]),
-            &device,
-        );
-        let global = GpuTensor::<2>::from_data(
-            TensorData::new(data.u.clone(), [1, global_dim]),
-            &device,
-        );
+        let nodes =
+            GpuTensor::<2>::from_data(TensorData::new(data.x.clone(), [n, data.node_dim]), &device);
+        let global =
+            GpuTensor::<2>::from_data(TensorData::new(data.u.clone(), [1, global_dim]), &device);
         let global_nodes = global.clone().repeat_dim(0, n);
 
         let mut h = gpu_linear(
@@ -911,26 +908,24 @@ impl SemiconductorGnn {
                     .edge_index
                     .iter()
                     .map(|edge| {
-                        i32::try_from(edge[0])
-                            .map_err(|_| "GNN source node index exceeds GPU index range".to_string())
+                        i32::try_from(edge[0]).map_err(|_| {
+                            "GNN source node index exceeds GPU index range".to_string()
+                        })
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 let dst_indices = data
                     .edge_index
                     .iter()
                     .map(|edge| {
-                        i32::try_from(edge[1])
-                            .map_err(|_| "GNN destination node index exceeds GPU index range".to_string())
+                        i32::try_from(edge[1]).map_err(|_| {
+                            "GNN destination node index exceeds GPU index range".to_string()
+                        })
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                let src = GpuIndexTensor::from_data(
-                    TensorData::new(src_indices, [edge_count]),
-                    &device,
-                );
-                let dst = GpuIndexTensor::from_data(
-                    TensorData::new(dst_indices, [edge_count]),
-                    &device,
-                );
+                let src =
+                    GpuIndexTensor::from_data(TensorData::new(src_indices, [edge_count]), &device);
+                let dst =
+                    GpuIndexTensor::from_data(TensorData::new(dst_indices, [edge_count]), &device);
                 let edge_attr = GpuTensor::<2>::from_data(
                     TensorData::new(data.edge_attr.clone(), [edge_count, data.edge_dim]),
                     &device,
@@ -960,14 +955,8 @@ impl SemiconductorGnn {
                     IndexingUpdateOp::Add,
                 )
             };
-            let aggregate = gpu_dropout(
-                aggregate,
-                &mut dropout_rng,
-                self.config.dropout,
-                &device,
-            );
-            let update_input =
-                GpuTensor::cat(vec![h.clone(), aggregate, global_nodes.clone()], 1);
+            let aggregate = gpu_dropout(aggregate, &mut dropout_rng, self.config.dropout, &device);
+            let update_input = GpuTensor::cat(vec![h.clone(), aggregate, global_nodes.clone()], 1);
             let update = gpu_linear(
                 &layer.upd2,
                 gpu_activation(gpu_linear(&layer.upd1, update_input, &device), act),
@@ -1001,14 +990,10 @@ impl SemiconductorGnn {
         let pooled_attention =
             (h.clone() * attention.clone()).sum_dim(0) / (attention.sum_dim(0) + 1e-8);
         let graph_repr = GpuTensor::cat(vec![pooled_attention, h.mean_dim(0), global], 1);
-        let integral_hidden = gpu_activation(
-            gpu_linear(&self.integral_1, graph_repr, &device),
-            act,
-        );
-        let integral_hidden = gpu_activation(
-            gpu_linear(&self.integral_2, integral_hidden, &device),
-            act,
-        );
+        let integral_hidden =
+            gpu_activation(gpu_linear(&self.integral_1, graph_repr, &device), act);
+        let integral_hidden =
+            gpu_activation(gpu_linear(&self.integral_2, integral_hidden, &device), act);
         let integrals = gpu_linear(&self.integral_3, integral_hidden, &device)
             .into_data()
             .to_vec::<f32>()
@@ -1065,8 +1050,9 @@ impl SemiconductorGnn {
         let mut enc_in = vec![0.0f32; n * (self.config.node_in_dim + global_dim)];
         for node in 0..n {
             let dst = node * (self.config.node_in_dim + global_dim);
-            enc_in[dst..dst + self.config.node_in_dim]
-                .copy_from_slice(&data.x[node * self.config.node_in_dim..(node + 1) * self.config.node_in_dim]);
+            enc_in[dst..dst + self.config.node_in_dim].copy_from_slice(
+                &data.x[node * self.config.node_in_dim..(node + 1) * self.config.node_in_dim],
+            );
             enc_in[dst + self.config.node_in_dim..dst + self.config.node_in_dim + global_dim]
                 .copy_from_slice(&data.u);
         }
@@ -1100,11 +1086,9 @@ impl SemiconductorGnn {
             let mut msg_out = vec![0.0f32; h_dim];
             for (edge_idx, [src, dst]) in data.edge_index.iter().enumerate() {
                 let mut cursor = 0;
-                msg_in[cursor..cursor + h_dim]
-                    .copy_from_slice(&h[src * h_dim..(src + 1) * h_dim]);
+                msg_in[cursor..cursor + h_dim].copy_from_slice(&h[src * h_dim..(src + 1) * h_dim]);
                 cursor += h_dim;
-                msg_in[cursor..cursor + h_dim]
-                    .copy_from_slice(&h[dst * h_dim..(dst + 1) * h_dim]);
+                msg_in[cursor..cursor + h_dim].copy_from_slice(&h[dst * h_dim..(dst + 1) * h_dim]);
                 cursor += h_dim;
                 let attr = data.edge_attr_at(edge_idx);
                 msg_in[cursor..cursor + self.config.edge_in_dim].copy_from_slice(attr);
@@ -1246,11 +1230,8 @@ impl SemiconductorGnn {
         for node in 0..nodes {
             for f in 0..4 {
                 let idx = node * 4 + f;
-                let mean = fields_samples
-                    .iter()
-                    .map(|s| s[idx] as f64)
-                    .sum::<f64>()
-                    / samples as f64;
+                let mean =
+                    fields_samples.iter().map(|s| s[idx] as f64).sum::<f64>() / samples as f64;
                 let var = fields_samples
                     .iter()
                     .map(|s| {
@@ -1267,11 +1248,7 @@ impl SemiconductorGnn {
         let mut integral_std = [0.0f32; 4];
         let mut max_rel = 0.0f32;
         for i in 0..4 {
-            let mean = integral_samples
-                .iter()
-                .map(|s| s[i] as f64)
-                .sum::<f64>()
-                / samples as f64;
+            let mean = integral_samples.iter().map(|s| s[i] as f64).sum::<f64>() / samples as f64;
             let var = integral_samples
                 .iter()
                 .map(|s| {
@@ -1402,8 +1379,7 @@ impl PhysicsInformedLoss {
             let dy = a[1] as f64 - b[1] as f64;
             let dz = a[2] as f64 - b[2] as f64;
             let dist = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-12);
-            let eps_edge =
-                0.5 * (data.eps_r[*src] as f64 + data.eps_r[*dst] as f64) * EPS_0;
+            let eps_edge = 0.5 * (data.eps_r[*src] as f64 + data.eps_r[*dst] as f64) * EPS_0;
             let flux = eps_edge * (psi[*dst] - psi[*src]) / (dist * dist);
             div_flux[*src] += flux;
             let _ = e;
@@ -1672,10 +1648,7 @@ pub fn check_iv_quality_gates(
         d2[0] = d2[1];
         d2[n - 1] = d2[n - 2];
     }
-    let jumps: Vec<f64> = d2
-        .windows(2)
-        .map(|w| (w[1] - w[0]).abs())
-        .collect();
+    let jumps: Vec<f64> = d2.windows(2).map(|w| (w[1] - w[0]).abs()).collect();
     let max_ratio = if jumps.is_empty() {
         0.0
     } else {
@@ -1784,7 +1757,13 @@ mod tests {
         encoder
             .encode(
                 &coords,
-                &["channel_body", "gate_oxide", "metal_contact", "channel_body", "channel_body"],
+                &[
+                    "channel_body",
+                    "gate_oxide",
+                    "metal_contact",
+                    "channel_body",
+                    "channel_body",
+                ],
                 &[11.7, 3.9, 1.0, 11.7, 11.7],
                 &[1000.0, 10.0, 1.0, 1000.0, 1000.0],
                 &[1e18, 0.0, 0.0, 1e18, 1e18],
@@ -1834,7 +1813,9 @@ mod tests {
         let graph = sample_graph();
         let model = SemiconductorGnn::new(GnnConfig::compact());
         let out = model.forward(&graph).unwrap();
-        let loss = PhysicsInformedLoss::default().evaluate(&out, &graph).unwrap();
+        let loss = PhysicsInformedLoss::default()
+            .evaluate(&out, &graph)
+            .unwrap();
         assert!(loss.total.is_finite());
         assert!(loss.l_data >= 0.0);
         assert!(loss.l_poisson >= 0.0);
@@ -1847,17 +1828,8 @@ mod tests {
     fn jacobian_and_warm_start_work() {
         let graph = sample_graph();
         let model = SemiconductorGnn::new(GnnConfig::compact());
-        let jac = compute_iv_jacobian(
-            &model,
-            &graph,
-            0.8,
-            0.5,
-            0.0,
-            300.0,
-            "planar_mosfet",
-            1.2,
-        )
-        .unwrap();
+        let jac = compute_iv_jacobian(&model, &graph, 0.8, 0.5, 0.0, 300.0, "planar_mosfet", 1.2)
+            .unwrap();
         assert!(jac.id.is_finite() && jac.gm.is_finite() && jac.gds.is_finite());
         assert!(jac.cgg.is_finite() && jac.cgd.is_finite());
         let warm = prepare_warm_start(&model, &graph).unwrap();
@@ -1870,18 +1842,12 @@ mod tests {
     #[test]
     fn quality_gate_accepts_smooth_and_rejects_oscillating_curve() {
         let vg: Vec<f64> = (0..25).map(|i| i as f64 * 0.05).collect();
-        let smooth: Vec<f64> = vg
-            .iter()
-            .map(|&v| 0.01 * v * v + 0.02 * v + 1e-3)
-            .collect();
+        let smooth: Vec<f64> = vg.iter().map(|&v| 0.01 * v * v + 0.02 * v + 1e-3).collect();
         let report = check_iv_quality_gates(&vg, &smooth, 5.0);
         assert!(report.is_monotonic);
         assert!(report.passed, "{:?}", report.details);
 
-        let oscillating: Vec<f64> = vg
-            .iter()
-            .map(|&v| v + 0.15 * (12.0 * v).sin())
-            .collect();
+        let oscillating: Vec<f64> = vg.iter().map(|&v| v + 0.15 * (12.0 * v).sin()).collect();
         let bad = check_iv_quality_gates(&vg, &oscillating, 2.0);
         assert!(!bad.passed);
         assert!(!bad.is_monotonic || bad.spurious_extrema_count > 0);

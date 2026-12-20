@@ -7,6 +7,7 @@ pub mod gradient_comparison;
 pub mod hybrid_runtime;
 pub mod lattice;
 pub mod memory_state;
+pub mod memory_transport;
 pub mod quantum_poisson;
 pub mod reduced_pde;
 pub mod system_scan;

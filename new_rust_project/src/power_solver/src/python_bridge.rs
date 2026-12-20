@@ -63,7 +63,9 @@ impl PyDevice {
                 }
             }
         }
-        device.validate().map_err(|e| PyValueError::new_err(e.to_string()))?;
+        device
+            .validate()
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok(Self { device })
     }
 
@@ -183,9 +185,8 @@ fn solve_steady_thermal(
 #[pyfunction]
 fn solve_memory_characteristics(py: Python<'_>, device: &PyDevice) -> PyResult<PyObject> {
     use pyo3::types::{PyDict as PD, PyList};
-    let (curves, metrics, backend) =
-        crate::engine::solve_memory_characteristics(&device.device)
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    let (curves, metrics, backend) = crate::engine::solve_memory_characteristics(&device.device)
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
     let dict = PD::new_bound(py);
     dict.set_item("backend", backend)?;
     let list = PyList::empty_bound(py);
@@ -231,10 +232,9 @@ fn solve_with_neural_feedback(
     use ndarray::Array4;
     use ort::{inputs, Session, Value};
 
-    let session =
-        Session::builder()
-            .and_then(|b| b.commit_from_file(onnx_model_path))
-            .map_err(|e| PyRuntimeError::new_err(format!("ONNX session error: {e}")))?;
+    let session = Session::builder()
+        .and_then(|b| b.commit_from_file(onnx_model_path))
+        .map_err(|e| PyRuntimeError::new_err(format!("ONNX session error: {e}")))?;
     let mut input_tensor = Array4::<f32>::zeros((1, 4, size, size));
     input_tensor
         .slice_mut(ndarray::s![0, 0, .., ..])

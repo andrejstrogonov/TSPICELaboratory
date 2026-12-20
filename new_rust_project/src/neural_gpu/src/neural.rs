@@ -10,12 +10,12 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-use serde::{Deserialize, Serialize};
+use crate::backend::{gpu_device, GpuTensor, TrainingBackend, TrainingTensor};
+use burn::tensor::backend::AutodiffBackend;
 use burn::tensor::module::{conv2d as burn_conv2d, conv_transpose2d, max_pool2d};
 use burn::tensor::ops::{ConvOptions, ConvTransposeOptions};
-use burn::tensor::backend::AutodiffBackend;
 use burn::tensor::TensorData;
-use crate::backend::{gpu_device, GpuTensor, TrainingBackend, TrainingTensor};
+use serde::{Deserialize, Serialize};
 
 // ============================================================================
 // Описание моделей
@@ -128,7 +128,13 @@ impl Tensor4 {
         }
     }
 
-    pub fn from_vec(data: Vec<f32>, n: usize, c: usize, h: usize, w: usize) -> Result<Self, String> {
+    pub fn from_vec(
+        data: Vec<f32>,
+        n: usize,
+        c: usize,
+        h: usize,
+        w: usize,
+    ) -> Result<Self, String> {
         if data.len() != n * c * h * w {
             return Err(format!(
                 "Tensor4: ожидалось {} элементов (N={}, C={}, H={}, W={}), получено {}",
@@ -213,7 +219,11 @@ impl Tensor4 {
                 }
             }
             stats.push((
-                if spatial > 0 { (sum / spatial as f64) as f32 } else { 0.0 },
+                if spatial > 0 {
+                    (sum / spatial as f64) as f32
+                } else {
+                    0.0
+                },
                 min_v,
                 max_v,
             ));
@@ -234,7 +244,10 @@ struct Rng {
 impl Rng {
     fn new(seed: u64) -> Self {
         Self {
-            state: seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) | 1,
+            state: seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407)
+                | 1,
         }
     }
 
@@ -262,7 +275,6 @@ impl Rng {
         }
         low + (self.next_u32() as usize) % (high - low)
     }
-
 }
 
 // ============================================================================
@@ -282,11 +294,21 @@ struct Conv2d {
 }
 
 impl Conv2d {
-    fn new(in_c: usize, out_c: usize, k: usize, stride: usize, padding: usize, use_bias: bool, rng: &mut Rng) -> Self {
+    fn new(
+        in_c: usize,
+        out_c: usize,
+        k: usize,
+        stride: usize,
+        padding: usize,
+        use_bias: bool,
+        rng: &mut Rng,
+    ) -> Self {
         let fan_in = (in_c * k * k) as f32;
         let bound = (6.0 / fan_in.max(1.0)).sqrt();
         let count = out_c * in_c * k * k;
-        let weight = (0..count).map(|_| rng.uniform(-bound as f64, bound as f64) as f32).collect();
+        let weight = (0..count)
+            .map(|_| rng.uniform(-bound as f64, bound as f64) as f32)
+            .collect();
         Self {
             in_c,
             out_c,
@@ -423,7 +445,9 @@ impl ConvTranspose2d {
         let fan_in = (in_c * 4) as f32;
         let bound = (6.0 / fan_in.max(1.0)).sqrt();
         let count = in_c * out_c * 4;
-        let weight = (0..count).map(|_| rng.uniform(-bound as f64, bound as f64) as f32).collect();
+        let weight = (0..count)
+            .map(|_| rng.uniform(-bound as f64, bound as f64) as f32)
+            .collect();
         Self {
             out_c,
             weight,
@@ -511,9 +535,9 @@ impl GpuConv2d {
                 device,
                 trainable,
             ),
-            bias: layer.use_bias.then(|| {
-                gpu_parameter(&layer.bias, [layer.out_c], device, trainable)
-            }),
+            bias: layer
+                .use_bias
+                .then(|| gpu_parameter(&layer.bias, [layer.out_c], device, trainable)),
             first_moment_weight: None,
             second_moment_weight: None,
             first_moment_bias: None,
@@ -536,24 +560,10 @@ struct GpuBatchNorm {
 }
 
 impl GpuBatchNorm {
-    fn from_layer(
-        layer: &Bn2d,
-        device: &burn::backend::wgpu::WgpuDevice,
-        trainable: bool,
-    ) -> Self {
+    fn from_layer(layer: &Bn2d, device: &burn::backend::wgpu::WgpuDevice, trainable: bool) -> Self {
         Self {
-            gamma: gpu_parameter(
-                &layer.gamma,
-                [1, layer.c, 1, 1],
-                device,
-                trainable,
-            ),
-            beta: gpu_parameter(
-                &layer.beta,
-                [1, layer.c, 1, 1],
-                device,
-                trainable,
-            ),
+            gamma: gpu_parameter(&layer.gamma, [1, layer.c, 1, 1], device, trainable),
+            beta: gpu_parameter(&layer.beta, [1, layer.c, 1, 1], device, trainable),
             first_moment_gamma: None,
             second_moment_gamma: None,
             first_moment_beta: None,
@@ -661,9 +671,9 @@ impl GpuUnetParams {
         grads: &<TrainingBackend as AutodiffBackend>::Gradients,
         max_norm: f32,
         device: &burn::backend::wgpu::WgpuDevice,
-    ) -> Result<f32, String> {
+    ) -> Result<GpuTensor<1>, String> {
         if max_norm <= 0.0 {
-            return Ok(1.0);
+            return Ok(GpuTensor::<1>::ones([1], device));
         }
         let total = GpuTensor::<1>::zeros([1], device);
         let total = self.enc1.add_gradient_norm_sq(total, grads)?;
@@ -674,22 +684,8 @@ impl GpuUnetParams {
         let total = self.up1.add_gradient_norm_sq(total, grads)?;
         let total = self.dec1.add_gradient_norm_sq(total, grads)?;
         let total = self.head.add_gradient_norm_sq(total, grads)?;
-        let norm_sq = total
-            .into_data()
-            .to_vec::<f32>()
-            .map_err(|error| format!("U-Net GPU gradient norm readback failed: {error}"))?
-            .first()
-            .copied()
-            .ok_or_else(|| "U-Net GPU gradient norm tensor was empty".to_string())?;
-        if !norm_sq.is_finite() || norm_sq < 0.0 {
-            return Err(format!("U-Net GPU gradient norm is invalid: {norm_sq}"));
-        }
-        let norm = norm_sq.sqrt();
-        Ok(if norm > max_norm {
-            max_norm / norm
-        } else {
-            1.0
-        })
+        let norm = total.sqrt();
+        Ok((norm.clamp_min(1e-12).recip() * max_norm).clamp_max(1.0))
     }
 
     fn update(
@@ -703,21 +699,21 @@ impl GpuUnetParams {
     ) -> Result<(), String> {
         let clip_scale = self.gradient_clip_scale(grads, grad_clip, device)?;
         self.enc1
-            .adam_step(grads, clip_scale, lr, weight_decay, step)?;
+            .adam_step(grads, &clip_scale, lr, weight_decay, step)?;
         self.enc2
-            .adam_step(grads, clip_scale, lr, weight_decay, step)?;
+            .adam_step(grads, &clip_scale, lr, weight_decay, step)?;
         self.bottleneck
-            .adam_step(grads, clip_scale, lr, weight_decay, step)?;
+            .adam_step(grads, &clip_scale, lr, weight_decay, step)?;
         self.up2
-            .adam_step(grads, clip_scale, lr, weight_decay, step)?;
+            .adam_step(grads, &clip_scale, lr, weight_decay, step)?;
         self.dec2
-            .adam_step(grads, clip_scale, lr, weight_decay, step)?;
+            .adam_step(grads, &clip_scale, lr, weight_decay, step)?;
         self.up1
-            .adam_step(grads, clip_scale, lr, weight_decay, step)?;
+            .adam_step(grads, &clip_scale, lr, weight_decay, step)?;
         self.dec1
-            .adam_step(grads, clip_scale, lr, weight_decay, step)?;
+            .adam_step(grads, &clip_scale, lr, weight_decay, step)?;
         self.head
-            .adam_step(grads, clip_scale, lr, weight_decay, step)
+            .adam_step(grads, &clip_scale, lr, weight_decay, step)
     }
 
     fn sync_to_model(&self, model: &mut UnetModel) -> Result<(), String> {
@@ -736,10 +732,7 @@ fn gpu_silu(input: TrainingTensor<4>) -> TrainingTensor<4> {
     input.clone() * ((-input).exp() + 1.0).recip()
 }
 
-fn gpu_conv(
-    input: TrainingTensor<4>,
-    layer: &GpuConv2d,
-) -> TrainingTensor<4> {
+fn gpu_conv(input: TrainingTensor<4>, layer: &GpuConv2d) -> TrainingTensor<4> {
     burn_conv2d(
         input,
         layer.weight.clone(),
@@ -759,11 +752,7 @@ fn gpu_batch_norm(
     training: bool,
 ) -> Result<TrainingTensor<4>, String> {
     let (mean, variance) = if training {
-        let mean = input
-            .clone()
-            .mean_dim(0)
-            .mean_dim(2)
-            .mean_dim(3);
+        let mean = input.clone().mean_dim(0).mean_dim(2).mean_dim(3);
         let centered = input.clone() - mean.clone();
         let variance = (centered.clone() * centered)
             .mean_dim(0)
@@ -777,8 +766,7 @@ fn gpu_batch_norm(
         } else {
             1.0
         };
-        layer.running_mean =
-            layer.running_mean.clone() * 0.9 + mean.clone().inner() * 0.1;
+        layer.running_mean = layer.running_mean.clone() * 0.9 + mean.clone().inner() * 0.1;
         layer.running_var =
             layer.running_var.clone() * 0.9 + variance.clone().inner() * (0.1 * correction);
         (mean, variance)
@@ -804,10 +792,7 @@ fn gpu_conv_block(
     gpu_batch_norm(x, &mut block.bn2, training).map(gpu_silu)
 }
 
-fn gpu_deconv(
-    input: TrainingTensor<4>,
-    layer: &GpuConvTranspose2d,
-) -> TrainingTensor<4> {
+fn gpu_deconv(input: TrainingTensor<4>, layer: &GpuConvTranspose2d) -> TrainingTensor<4> {
     conv_transpose2d(
         input,
         layer.weight.clone(),
@@ -840,9 +825,9 @@ fn tensor_gradient<const D: usize>(
     grads: &<TrainingBackend as AutodiffBackend>::Gradients,
     name: &str,
 ) -> Result<GpuTensor<D>, String> {
-    tensor
+    Ok(tensor
         .grad(grads)
-        .ok_or_else(|| format!("U-Net GPU gradient missing for {name}"))?
+        .ok_or_else(|| format!("U-Net GPU gradient missing for {name}"))?)
 }
 
 fn add_gradient_norm_sq<const D: usize>(
@@ -859,7 +844,7 @@ fn gpu_adam_update<const D: usize>(
     gradient: GpuTensor<D>,
     first_moment: &mut Option<GpuTensor<D>>,
     second_moment: &mut Option<GpuTensor<D>>,
-    clip_scale: f32,
+    clip_scale: &GpuTensor<1>,
     lr: f32,
     weight_decay: f32,
     step: usize,
@@ -868,10 +853,8 @@ fn gpu_adam_update<const D: usize>(
     const BETA2: f32 = 0.999;
     const EPSILON: f32 = 1e-8;
 
-    let gradient = gradient * clip_scale;
-    let first = first_moment
-        .take()
-        .unwrap_or_else(|| gradient.zeros_like());
+    let gradient = gradient * clip_scale.clone().reshape([1; D]);
+    let first = first_moment.take().unwrap_or_else(|| gradient.zeros_like());
     let second = second_moment
         .take()
         .unwrap_or_else(|| gradient.zeros_like());
@@ -910,7 +893,7 @@ impl GpuConv2d {
     fn adam_step(
         &mut self,
         grads: &<TrainingBackend as AutodiffBackend>::Gradients,
-        clip_scale: f32,
+        clip_scale: &GpuTensor<1>,
         lr: f32,
         weight_decay: f32,
         step: usize,
@@ -926,23 +909,7 @@ impl GpuConv2d {
             weight_decay,
             step,
         );
-        if let (Some(bias), Some(first), Some(second)) = (
-            &mut self.bias,
-            &mut self.first_moment_bias,
-            &mut self.second_moment_bias,
-        ) {
-            let bias_grad = tensor_gradient(bias, grads, "conv bias")?;
-            gpu_adam_update(
-                bias,
-                bias_grad,
-                first,
-                second,
-                clip_scale,
-                lr,
-                weight_decay,
-                step,
-            );
-        } else if let Some(bias) = &mut self.bias {
+        if let Some(bias) = &mut self.bias {
             let bias_grad = tensor_gradient(bias, grads, "conv bias")?;
             gpu_adam_update(
                 bias,
@@ -959,9 +926,10 @@ impl GpuConv2d {
     }
 
     fn sync_to_layer(&self, layer: &mut Conv2d) -> Result<(), String> {
-        layer
-            .weight
-            .copy_from_slice(&gpu_tensor_to_vec(self.weight.clone().inner(), "conv weights")?);
+        layer.weight.copy_from_slice(&gpu_tensor_to_vec(
+            self.weight.clone().inner(),
+            "conv weights",
+        )?);
         if let Some(bias) = &self.bias {
             layer
                 .bias
@@ -984,7 +952,7 @@ impl GpuBatchNorm {
     fn adam_step(
         &mut self,
         grads: &<TrainingBackend as AutodiffBackend>::Gradients,
-        clip_scale: f32,
+        clip_scale: &GpuTensor<1>,
         lr: f32,
         weight_decay: f32,
         step: usize,
@@ -1050,15 +1018,19 @@ impl GpuConvBlock {
     fn adam_step(
         &mut self,
         grads: &<TrainingBackend as AutodiffBackend>::Gradients,
-        clip_scale: f32,
+        clip_scale: &GpuTensor<1>,
         lr: f32,
         weight_decay: f32,
         step: usize,
     ) -> Result<(), String> {
-        self.conv1.adam_step(grads, clip_scale, lr, weight_decay, step)?;
-        self.bn1.adam_step(grads, clip_scale, lr, weight_decay, step)?;
-        self.conv2.adam_step(grads, clip_scale, lr, weight_decay, step)?;
-        self.bn2.adam_step(grads, clip_scale, lr, weight_decay, step)
+        self.conv1
+            .adam_step(grads, clip_scale, lr, weight_decay, step)?;
+        self.bn1
+            .adam_step(grads, clip_scale, lr, weight_decay, step)?;
+        self.conv2
+            .adam_step(grads, clip_scale, lr, weight_decay, step)?;
+        self.bn2
+            .adam_step(grads, clip_scale, lr, weight_decay, step)
     }
 
     fn sync_to_layer(&self, layer: &mut ConvBlock) -> Result<(), String> {
@@ -1082,7 +1054,7 @@ impl GpuConvTranspose2d {
     fn adam_step(
         &mut self,
         grads: &<TrainingBackend as AutodiffBackend>::Gradients,
-        clip_scale: f32,
+        clip_scale: &GpuTensor<1>,
         lr: f32,
         weight_decay: f32,
         step: usize,
@@ -1170,7 +1142,7 @@ impl UnetModel {
     }
 
     pub fn backend_label(&self) -> String {
-        "Burn/WGPU U-Net (autodiff training)".to_string()
+        "Burn/WGPU U-Net (GPU autodiff + AdamW)".to_string()
     }
 
     pub fn parameter_count(&self) -> usize {
@@ -1207,13 +1179,10 @@ impl UnetModel {
         let device = gpu_device();
         let mut params = GpuUnetParams::from_model(self, &device, false);
         let input_gpu = TrainingTensor::from_data(
-            TensorData::new(
-                input.data.clone(),
-                [input.n, input.c, input.h, input.w],
-            ),
+            TensorData::new(input.data.clone(), [input.n, input.c, input.h, input.w]),
             &device,
         );
-        let output = gpu_unet_forward(input_gpu, &mut params, false, &device)?;
+        let output = gpu_unet_forward(input_gpu, &mut params, false)?;
         let [n, channels, height, width] = output.dims();
         let output = output
             .into_data()
@@ -1224,56 +1193,6 @@ impl UnetModel {
 
     pub fn predict(&self, input: &Tensor4) -> Result<Tensor4, String> {
         self.forward_eval(input)
-    }
-
-    fn zero_grad(&mut self) {
-        self.enc1.zero_grad();
-        self.enc2.zero_grad();
-        self.bottleneck.zero_grad();
-        self.up2.zero_grad();
-        self.dec2.zero_grad();
-        self.up1.zero_grad();
-        self.dec1.zero_grad();
-        self.head.zero_grad();
-    }
-
-    fn apply_optimizer(&mut self, lr: f32, weight_decay: f32, step: usize) {
-        let beta1_pow = 0.9f32.powi(step as i32);
-        let beta2_pow = 0.999f32.powi(step as i32);
-        self.enc1.adam_step(lr, weight_decay, beta1_pow, beta2_pow);
-        self.enc2.adam_step(lr, weight_decay, beta1_pow, beta2_pow);
-        self.bottleneck.adam_step(lr, weight_decay, beta1_pow, beta2_pow);
-        self.up2.adam_step(lr, weight_decay, beta1_pow, beta2_pow);
-        self.dec2.adam_step(lr, weight_decay, beta1_pow, beta2_pow);
-        self.up1.adam_step(lr, weight_decay, beta1_pow, beta2_pow);
-        self.dec1.adam_step(lr, weight_decay, beta1_pow, beta2_pow);
-        self.head.adam_step(lr, weight_decay, beta1_pow, beta2_pow);
-    }
-
-    fn clip_gradients(&mut self, max_norm: f32) {
-        if max_norm <= 0.0 {
-            return;
-        }
-        let norm_sq = self.enc1.grad_norm_sq()
-            + self.enc2.grad_norm_sq()
-            + self.bottleneck.grad_norm_sq()
-            + self.up2.grad_norm_sq()
-            + self.dec2.grad_norm_sq()
-            + self.up1.grad_norm_sq()
-            + self.dec1.grad_norm_sq()
-            + self.head.grad_norm_sq();
-        let norm = norm_sq.sqrt() as f32;
-        if norm > max_norm {
-            let factor = max_norm / norm;
-            self.enc1.scale_grads(factor);
-            self.enc2.scale_grads(factor);
-            self.bottleneck.scale_grads(factor);
-            self.up2.scale_grads(factor);
-            self.dec2.scale_grads(factor);
-            self.up1.scale_grads(factor);
-            self.dec1.scale_grads(factor);
-            self.head.scale_grads(factor);
-        }
     }
 
     pub fn push_weights(&self, out: &mut Vec<f32>) {
@@ -1527,8 +1446,16 @@ pub fn create_test_example(
                     let xx = c as f32 / (n - 1) as f32;
                     let semi = semiconductor[r * n + c];
                     let psi = (v_gate * zz * zz + v_drain * xx * 0.4) * semi;
-                    let nd = if semi > 0.5 { 10.0f32.powf(nd_exp[r * n + c]) } else { 0.0 };
-                    let na = if semi > 0.5 { 10.0f32.powf(na_exp[r * n + c]) } else { 0.0 };
+                    let nd = if semi > 0.5 {
+                        10.0f32.powf(nd_exp[r * n + c])
+                    } else {
+                        0.0
+                    };
+                    let na = if semi > 0.5 {
+                        10.0f32.powf(na_exp[r * n + c])
+                    } else {
+                        0.0
+                    };
                     let net = nd - na;
                     let arg = (psi / vt).clamp(-25.0, 30.0);
                     let n_eq = if semi > 0.5 {
@@ -1542,8 +1469,16 @@ pub fn create_test_example(
                     } else {
                         1.0e8
                     };
-                    let log_n = if semi > 0.5 { n_clip.log10() / 8.0 } else { 1.0 };
-                    let log_p = if semi > 0.5 { p_clip.log10() / 8.0 } else { 1.0 };
+                    let log_n = if semi > 0.5 {
+                        n_clip.log10() / 8.0
+                    } else {
+                        1.0
+                    };
+                    let log_p = if semi > 0.5 {
+                        p_clip.log10() / 8.0
+                    } else {
+                        1.0
+                    };
                     let i = r * n + c;
                     input[i] = nd_exp[i] / 20.0;
                     input[n * n + i] = na_exp[i] / 20.0;
@@ -1580,7 +1515,13 @@ pub fn generate_test_examples(
     Ok(FieldDataset {
         kind,
         inputs: Tensor4::from_vec(inputs, num_samples, spec.in_channels, grid_size, grid_size)?,
-        targets: Tensor4::from_vec(targets, num_samples, spec.out_channels, grid_size, grid_size)?,
+        targets: Tensor4::from_vec(
+            targets,
+            num_samples,
+            spec.out_channels,
+            grid_size,
+            grid_size,
+        )?,
     })
 }
 
@@ -1670,27 +1611,30 @@ pub fn evaluate(model: &UnetModel, dataset: &FieldDataset) -> Result<EvalMetrics
 }
 
 fn gpu_train_batch(
-    model: &mut UnetModel,
+    params: &mut GpuUnetParams,
     inputs: &Tensor4,
     targets: &Tensor4,
+    device: &burn::backend::wgpu::WgpuDevice,
+    lr: f32,
+    weight_decay: f32,
+    step: usize,
+    grad_clip: f32,
 ) -> Result<f64, String> {
-    let device = gpu_device();
-    let mut params = GpuUnetParams::from_model(model, &device, true);
     let input = TrainingTensor::from_data(
         TensorData::new(
             inputs.data.clone(),
             [inputs.n, inputs.c, inputs.h, inputs.w],
         ),
-        &device,
+        device,
     );
     let target = TrainingTensor::from_data(
         TensorData::new(
             targets.data.clone(),
             [targets.n, targets.c, targets.h, targets.w],
         ),
-        &device,
+        device,
     );
-    let prediction = gpu_unet_forward(input, &mut params, true, &device)?;
+    let prediction = gpu_unet_forward(input, params, true)?;
     let difference = prediction - target;
     let loss = (difference.clone() * difference).mean();
     let loss_value = loss
@@ -1702,8 +1646,7 @@ fn gpu_train_batch(
         .copied()
         .ok_or_else(|| "U-Net GPU loss tensor was empty".to_string())? as f64;
     let grads = loss.backward();
-    params.apply_gradients(model, &grads)?;
-    params.apply_running_stats(model);
+    params.update(&grads, lr, weight_decay, step, grad_clip, device)?;
     Ok(loss_value)
 }
 
@@ -1721,6 +1664,8 @@ pub fn train_model(
     }
     let started = Instant::now();
     let mut model = UnetModel::with_channels(dataset.kind, 16, config.seed);
+    let device = gpu_device();
+    let mut gpu_params = GpuUnetParams::from_model(&model, &device, true);
     let param_count = model.parameter_count();
     let samples = dataset.samples();
     let batch_size = config.batch_size.max(1).min(samples);
@@ -1743,8 +1688,18 @@ pub fn train_model(
         let mut processed = 0usize;
         for chunk in order.chunks(batch_size) {
             let batch_len = chunk.len();
-            let mut batch_inputs = Tensor4::zeros(batch_len, spec.in_channels, dataset.inputs.h, dataset.inputs.w);
-            let mut batch_targets = Tensor4::zeros(batch_len, spec.out_channels, dataset.targets.h, dataset.targets.w);
+            let mut batch_inputs = Tensor4::zeros(
+                batch_len,
+                spec.in_channels,
+                dataset.inputs.h,
+                dataset.inputs.w,
+            );
+            let mut batch_targets = Tensor4::zeros(
+                batch_len,
+                spec.out_channels,
+                dataset.targets.h,
+                dataset.targets.w,
+            );
             let in_stride = spec.in_channels * dataset.inputs.h * dataset.inputs.w;
             let out_stride = spec.out_channels * dataset.targets.h * dataset.targets.w;
             for (pos, &sample_idx) in chunk.iter().enumerate() {
@@ -1755,17 +1710,25 @@ pub fn train_model(
                 batch_targets.data[pos * out_stride..(pos + 1) * out_stride]
                     .copy_from_slice(&dataset.targets.data[tb..tb + out_stride]);
             }
-            model.zero_grad();
-            let loss = gpu_train_batch(&mut model, &batch_inputs, &batch_targets)?;
+            step += 1;
+            let loss = gpu_train_batch(
+                &mut gpu_params,
+                &batch_inputs,
+                &batch_targets,
+                &device,
+                config.lr,
+                config.weight_decay,
+                step,
+                config.grad_clip,
+            )?;
             epoch_loss += loss * batch_len as f64;
             processed += batch_len;
-            model.clip_gradients(config.grad_clip);
-            step += 1;
-            model.apply_optimizer(config.lr, config.weight_decay, step);
         }
         final_loss = epoch_loss / processed.max(1) as f64;
         epoch_losses.push(final_loss);
     }
+
+    gpu_params.sync_to_model(&mut model)?;
 
     let initial_loss = if epochs == 0 {
         final_loss = evaluate(&model, dataset)?.mse;
@@ -1839,7 +1802,8 @@ pub fn save_checkpoint(
     meta.in_channels = model.in_channels;
     meta.out_channels = model.out_channels;
     meta.base_channels = model.base_channels;
-    let header = serde_json::to_vec(&meta).map_err(|e| format!("Ошибка сериализации метаданных: {}", e))?;
+    let header =
+        serde_json::to_vec(&meta).map_err(|e| format!("Ошибка сериализации метаданных: {}", e))?;
     let mut bytes = Vec::with_capacity(8 + 4 + header.len() + weights.len() * 4);
     bytes.extend_from_slice(CKPT_MAGIC);
     bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
@@ -1856,17 +1820,20 @@ pub fn save_checkpoint(
 }
 
 pub fn load_checkpoint(path: impl AsRef<Path>) -> Result<(UnetModel, CheckpointMetadata), String> {
-    let bytes = fs::read(path.as_ref()).map_err(|e| format!("Не удалось прочитать чекпоинт: {}", e))?;
+    let bytes =
+        fs::read(path.as_ref()).map_err(|e| format!("Не удалось прочитать чекпоинт: {}", e))?;
     if bytes.len() < 12 || &bytes[0..8] != CKPT_MAGIC {
         return Err("Неверный формат чекпоинта (ожидался TSPUNET1)".to_string());
     }
     let header_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
-    let header_end = 12usize.checked_add(header_len).ok_or("Переполнение размера заголовка")?;
+    let header_end = 12usize
+        .checked_add(header_len)
+        .ok_or("Переполнение размера заголовка")?;
     if header_end > bytes.len() {
         return Err("Чекпоинт обрезан (заголовок)".to_string());
     }
-    let metadata: CheckpointMetadata =
-        serde_json::from_slice(&bytes[12..header_end]).map_err(|e| format!("Ошибка разбора заголовка: {}", e))?;
+    let metadata: CheckpointMetadata = serde_json::from_slice(&bytes[12..header_end])
+        .map_err(|e| format!("Ошибка разбора заголовка: {}", e))?;
     let kind = SurrogateKind::from_str_id(&metadata.kind)
         .ok_or_else(|| format!("Неизвестный тип модели '{}'", metadata.kind))?;
     let spec = kind.spec();
@@ -2091,11 +2058,13 @@ pub fn predict_field_warm_start(
                     slice.set(0, 1, ix, iz, (na / 20.0) * semi);
                 }
             }
-            let has_hint = psi_2d_hint
-                .map(|h| h.len() == nx * nz)
-                .unwrap_or(false);
+            let has_hint = psi_2d_hint.map(|h| h.len() == nx * nz).unwrap_or(false);
             for ix in 0..nx {
-                let x_lin = if nx > 1 { ix as f32 / (nx - 1) as f32 } else { 0.0 };
+                let x_lin = if nx > 1 {
+                    ix as f32 / (nx - 1) as f32
+                } else {
+                    0.0
+                };
                 for iz in 0..nz {
                     let semi = slice.get(0, 3, ix, iz);
                     let psi = if has_hint {
@@ -2173,8 +2142,16 @@ mod tests {
             let (b, bt) = create_test_example(kind, 16, 7).unwrap();
             assert_eq!(a, b);
             assert_eq!(at, bt);
-            assert!(a.iter().all(|v| v.is_finite()), "input non-finite for {:?}", kind);
-            assert!(at.iter().all(|v| v.is_finite()), "target non-finite for {:?}", kind);
+            assert!(
+                a.iter().all(|v| v.is_finite()),
+                "input non-finite for {:?}",
+                kind
+            );
+            assert!(
+                at.iter().all(|v| v.is_finite()),
+                "target non-finite for {:?}",
+                kind
+            );
         }
         let dataset = generate_test_examples(SurrogateKind::Carriers, 2, 16, 42).unwrap();
         assert_eq!(dataset.samples(), 2);
@@ -2244,7 +2221,7 @@ mod tests {
         let (model, report) = train_model(&train, &config).unwrap();
         assert_eq!(report.epochs, 6);
         assert_eq!(report.epoch_losses.len(), 6);
-        assert_eq!(report.backend, "Burn/WGPU U-Net (autodiff training)");
+        assert_eq!(report.backend, "Burn/WGPU U-Net (GPU autodiff + AdamW)");
         assert!(report.final_loss.is_finite());
         assert!(report.initial_loss.is_finite());
         assert!(
