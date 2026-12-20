@@ -10,8 +10,16 @@ use std::collections::HashMap;
 // Конвертеры `domain::Device` -> параметры конкретных решателей
 // -----------------------------------------------------------------------------
 
-impl Device {
-    pub(crate) fn to_fem(&self) -> crate::fem::DeviceParameters {
+trait DeviceParameterConversions {
+    fn to_fem(&self) -> crate::fem::DeviceParameters;
+    fn to_quantum(&self, effective_mass_ratio: f64) -> crate::quantum_poisson::QuantumDeviceParams;
+    fn to_reduced_pde(&self) -> crate::reduced_pde::DeviceParameters;
+    fn to_memory(&self) -> crate::memory_state::MemoryDeviceParameters;
+    fn to_extraction(&self) -> crate::extraction::DeviceParameters;
+}
+
+impl DeviceParameterConversions for Device {
+    fn to_fem(&self) -> crate::fem::DeviceParameters {
         crate::fem::DeviceParameters {
             device_type: self.kind.as_str().to_string(),
             width_um: self.width_um,
@@ -26,7 +34,7 @@ impl Device {
         }
     }
 
-    pub(crate) fn to_quantum(&self, effective_mass_ratio: f64) -> crate::quantum_poisson::QuantumDeviceParams {
+    fn to_quantum(&self, effective_mass_ratio: f64) -> crate::quantum_poisson::QuantumDeviceParams {
         crate::quantum_poisson::QuantumDeviceParams {
             family: quantum_family(self.kind),
             length_um: self.length_um,
@@ -46,7 +54,7 @@ impl Device {
         }
     }
 
-    pub(crate) fn to_reduced_pde(&self) -> crate::reduced_pde::DeviceParameters {
+    fn to_reduced_pde(&self) -> crate::reduced_pde::DeviceParameters {
         crate::reduced_pde::DeviceParameters {
             device_type: reduced_pde_family(self.kind).unwrap_or(crate::reduced_pde::DeviceType::PlanarMosfet),
             epsilon_ox: self.epsilon_r_ox,
@@ -63,7 +71,7 @@ impl Device {
         }
     }
 
-    pub(crate) fn to_memory(&self) -> crate::memory_state::MemoryDeviceParameters {
+    fn to_memory(&self) -> crate::memory_state::MemoryDeviceParameters {
         crate::memory_state::MemoryDeviceParameters {
             device_type: match self.kind {
                 crate::domain::DeviceKind::Memtransistor => crate::memory_state::MemoryDeviceType::Memtransistor,
@@ -88,7 +96,7 @@ impl Device {
         }
     }
 
-    pub(crate) fn to_extraction(&self) -> crate::extraction::DeviceParameters {
+    fn to_extraction(&self) -> crate::extraction::DeviceParameters {
         crate::extraction::DeviceParameters {
             name: self.name.clone(),
             device_type: extraction_family(self.kind)
@@ -215,8 +223,8 @@ pub fn solve_quantum_charge_distribution(
 
     let backend = match solution.backend {
         crate::quantum_poisson::ComputeBackend::CudaFp64 => match &accelerator {
-            Some(acc) => format!("GPU wgpu FP64 ({} · stencil-CG)", acc.adapter_name()),
-            None => "GPU FP64 (stencil-CG)".into(),
+            Some(acc) => format!("GPU wgpu FP64 ({} · charge + stencil-CG)", acc.adapter_name()),
+            None => "GPU FP64 (charge + stencil-CG)".into(),
         },
         crate::quantum_poisson::ComputeBackend::CpuFallback => "CPU (Rust Newton-CG)".into(),
     };
@@ -432,32 +440,7 @@ pub fn extract_compact_model(
 pub fn generate_memory_verilog_a(
     device: &Device,
 ) -> Result<String, DomainError> {
-    if !device.kind.is_memory() {
-        return Err(DomainError::Unsupported("Verilog-A память доступна только для memristor/memtransistor".into()));
-    }
-    let is_mt = device.kind == crate::domain::DeviceKind::Memtransistor;
-    let params = crate::verification::MemoryVerilogAParams {
-        ron_ohm: device.low_resistance_ohm,
-        roff_ohm: device.high_resistance_ohm,
-        vset_v: device.set_voltage_v,
-        vreset_v: device.reset_voltage_v,
-        mu_ion_cm2_vs: device.ion_mobility_cm2_vs,
-        active_layer_nm: device.active_layer_nm,
-        activation_energy_ev: device.activation_energy_ev,
-        tnom_k: device.temperature_k,
-        x_init: device.initial_state,
-        gate_coupling: device.gate_coupling,
-        relaxation_ms: device.state_relaxation_ms,
-        ..Default::default()
-    };
-    let (mod_name, source) = crate::verification::generate_memory_verilog_a(
-        is_mt,
-        crate::verification::MemoryVerilogAFlavor::DriftStrukov,
-        &params,
-    )
-    .map_err(|e| DomainError::Unsupported(e.to_string()))?;
-
-    Ok(format!("// Модуль: {mod_name}\n{source}"))
+    crate::verification::generate_memory_verilog_a_for_device(device)
 }
 
 /// Конвертация кривой измерения из `io::Measurement` в sweep экстрактора.

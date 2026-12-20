@@ -12,8 +12,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::domain::{DeviceKind, DomainError};
-use crate::geometry::geometry_for_kind;
+use tspice_domain::domain::{DeviceKind, DomainError};
+use tspice_domain::geometry::geometry_for_kind;
 use crate::gpu::{DieGridParams, GpuRuntime};
 use crate::lattice::LatticeSnapshot;
 

@@ -11,6 +11,11 @@ use std::path::Path;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
+use burn::tensor::module::{conv2d as burn_conv2d, conv_transpose2d, max_pool2d};
+use burn::tensor::ops::{ConvOptions, ConvTransposeOptions};
+use burn::tensor::backend::AutodiffBackend;
+use burn::tensor::TensorData;
+use crate::backend::{gpu_device, GpuTensor, TrainingBackend, TrainingTensor};
 
 // ============================================================================
 // Описание моделей
@@ -217,20 +222,6 @@ impl Tensor4 {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Shape {
-    n: usize,
-    c: usize,
-    h: usize,
-    w: usize,
-}
-
-impl Shape {
-    fn len(&self) -> usize {
-        self.n * self.c * self.h * self.w
-    }
-}
-
 // ============================================================================
 // Детерминированный ГПСЧ (без внешних зависимостей)
 // ============================================================================
@@ -278,57 +269,6 @@ impl Rng {
 // Слои: Conv2d, BatchNorm2d, SiLU, MaxPool2d, ConvTranspose2d
 // ============================================================================
 
-#[inline]
-fn sigmoid(x: f32) -> f32 {
-    if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
-    } else {
-        let e = x.exp();
-        e / (1.0 + e)
-    }
-}
-
-#[inline]
-fn silu(x: f32) -> f32 {
-    x * sigmoid(x)
-}
-
-#[inline]
-fn silu_backward(x: f32, dy: f32) -> f32 {
-    let s = sigmoid(x);
-    dy * (s + x * s * (1.0 - s))
-}
-
-fn adam_update_vec(
-    values: &mut [f32],
-    grad: &mut [f32],
-    m: &mut [f32],
-    v: &mut [f32],
-    lr: f32,
-    weight_decay: f32,
-    beta1_pow: f32,
-    beta2_pow: f32,
-) {
-    const BETA1: f32 = 0.9;
-    const BETA2: f32 = 0.999;
-    const EPS: f32 = 1e-8;
-    let inv_bc1 = 1.0 / (1.0 - beta1_pow);
-    let inv_bc2 = 1.0 / (1.0 - beta2_pow);
-    for i in 0..values.len() {
-        let g = grad[i];
-        m[i] = BETA1 * m[i] + (1.0 - BETA1) * g;
-        v[i] = BETA2 * v[i] + (1.0 - BETA2) * g * g;
-        let m_hat = m[i] * inv_bc1;
-        let v_hat = v[i] * inv_bc2;
-        let mut w = values[i];
-        if weight_decay > 0.0 {
-            w -= lr * weight_decay * w;
-        }
-        w -= lr * m_hat / (v_hat.sqrt() + EPS);
-        values[i] = w;
-    }
-}
-
 #[derive(Clone, Debug)]
 struct Conv2d {
     in_c: usize,
@@ -339,20 +279,6 @@ struct Conv2d {
     use_bias: bool,
     weight: Vec<f32>,
     bias: Vec<f32>,
-    grad_weight: Vec<f32>,
-    grad_bias: Vec<f32>,
-    m_weight: Vec<f32>,
-    v_weight: Vec<f32>,
-    m_bias: Vec<f32>,
-    v_bias: Vec<f32>,
-}
-
-#[derive(Clone, Debug)]
-struct ConvCache {
-    input: Vec<f32>,
-    shape: Shape,
-    out_h: usize,
-    out_w: usize,
 }
 
 impl Conv2d {
@@ -370,167 +296,6 @@ impl Conv2d {
             use_bias,
             weight,
             bias: vec![0.0; out_c],
-            grad_weight: vec![0.0; count],
-            grad_bias: vec![0.0; out_c],
-            m_weight: vec![0.0; count],
-            v_weight: vec![0.0; count],
-            m_bias: vec![0.0; out_c],
-            v_bias: vec![0.0; out_c],
-        }
-    }
-
-    #[inline]
-    fn widx(&self, oc: usize, ic: usize, ky: usize, kx: usize) -> usize {
-        ((oc * self.in_c + ic) * self.k + ky) * self.k + kx
-    }
-
-    fn out_dims(&self, h: usize, w: usize) -> (usize, usize) {
-        let oh = (h + 2 * self.padding - self.k) / self.stride + 1;
-        let ow = (w + 2 * self.padding - self.k) / self.stride + 1;
-        (oh, ow)
-    }
-
-    fn forward_raw(&self, input: &[f32], shape: Shape) -> (Vec<f32>, usize, usize) {
-        let (oh, ow) = self.out_dims(shape.h, shape.w);
-        let mut out = vec![0.0f32; shape.n * self.out_c * oh * ow];
-        for ni in 0..shape.n {
-            for oc in 0..self.out_c {
-                for oy in 0..oh {
-                    for ox in 0..ow {
-                        let mut acc = if self.use_bias { self.bias[oc] } else { 0.0 };
-                        for ic in 0..self.in_c {
-                            for ky in 0..self.k {
-                                let iy_signed = oy as isize * self.stride as isize + ky as isize;
-                                let iy = iy_signed - self.padding as isize;
-                                if iy < 0 || iy >= shape.h as isize {
-                                    continue;
-                                }
-                                for kx in 0..self.k {
-                                    let ix_signed = ox as isize * self.stride as isize + kx as isize;
-                                    let ix = ix_signed - self.padding as isize;
-                                    if ix < 0 || ix >= shape.w as isize {
-                                        continue;
-                                    }
-                                    let in_idx = ((ni * self.in_c + ic) * shape.h + iy as usize) * shape.w
-                                        + ix as usize;
-                                    acc += input[in_idx] * self.weight[self.widx(oc, ic, ky, kx)];
-                                }
-                            }
-                        }
-                        let out_idx = ((ni * self.out_c + oc) * oh + oy) * ow + ox;
-                        out[out_idx] = acc;
-                    }
-                }
-            }
-        }
-        (out, oh, ow)
-    }
-
-    fn forward_train(&self, input: &[f32], shape: Shape) -> (Vec<f32>, Shape, ConvCache) {
-        let (out, oh, ow) = self.forward_raw(input, shape);
-        let cache = ConvCache {
-            input: input.to_vec(),
-            shape,
-            out_h: oh,
-            out_w: ow,
-        };
-        (
-            out,
-            Shape {
-                n: shape.n,
-                c: self.out_c,
-                h: oh,
-                w: ow,
-            },
-            cache,
-        )
-    }
-
-    fn backward(&mut self, cache: &ConvCache, dout: &[f32]) -> Vec<f32> {
-        let shape = cache.shape;
-        let (oh, ow) = (cache.out_h, cache.out_w);
-        let mut dinput = vec![0.0f32; shape.len()];
-        for ni in 0..shape.n {
-            for oc in 0..self.out_c {
-                for oy in 0..oh {
-                    for ox in 0..ow {
-                        let g = dout[((ni * self.out_c + oc) * oh + oy) * ow + ox];
-                        if self.use_bias {
-                            self.grad_bias[oc] += g;
-                        }
-                        for ic in 0..self.in_c {
-                            for ky in 0..self.k {
-                                let iy_signed = oy as isize * self.stride as isize + ky as isize;
-                                let iy = iy_signed - self.padding as isize;
-                                if iy < 0 || iy >= shape.h as isize {
-                                    continue;
-                                }
-                                for kx in 0..self.k {
-                                    let ix_signed = ox as isize * self.stride as isize + kx as isize;
-                                    let ix = ix_signed - self.padding as isize;
-                                    if ix < 0 || ix >= shape.w as isize {
-                                        continue;
-                                    }
-                                    let in_idx = ((ni * self.in_c + ic) * shape.h + iy as usize)
-                                        * shape.w
-                                        + ix as usize;
-                                    let w_idx = self.widx(oc, ic, ky, kx);
-                                    self.grad_weight[w_idx] += g * cache.input[in_idx];
-                                    dinput[in_idx] += g * self.weight[w_idx];
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        dinput
-    }
-
-    fn zero_grad(&mut self) {
-        self.grad_weight.iter_mut().for_each(|v| *v = 0.0);
-        self.grad_bias.iter_mut().for_each(|v| *v = 0.0);
-    }
-
-    fn grad_norm_sq(&self) -> f64 {
-        let w: f64 = self.grad_weight.iter().map(|&g| (g as f64) * (g as f64)).sum();
-        let b: f64 = if self.use_bias {
-            self.grad_bias.iter().map(|&g| (g as f64) * (g as f64)).sum()
-        } else {
-            0.0
-        };
-        w + b
-    }
-
-    fn scale_grads(&mut self, factor: f32) {
-        self.grad_weight.iter_mut().for_each(|g| *g *= factor);
-        if self.use_bias {
-            self.grad_bias.iter_mut().for_each(|g| *g *= factor);
-        }
-    }
-
-    fn adam_step(&mut self, lr: f32, weight_decay: f32, beta1_pow: f32, beta2_pow: f32) {
-        adam_update_vec(
-            &mut self.weight,
-            &mut self.grad_weight,
-            &mut self.m_weight,
-            &mut self.v_weight,
-            lr,
-            weight_decay,
-            beta1_pow,
-            beta2_pow,
-        );
-        if self.use_bias {
-            adam_update_vec(
-                &mut self.bias,
-                &mut self.grad_bias,
-                &mut self.m_bias,
-                &mut self.v_bias,
-                lr,
-                weight_decay,
-                beta1_pow,
-                beta2_pow,
-            );
         }
     }
 
@@ -557,25 +322,12 @@ impl Conv2d {
 }
 
 #[derive(Clone, Debug)]
-struct BnCache {
-    x_norm: Vec<f32>,
-    inv_std: Vec<f32>,
-    shape: Shape,
-}
-
-#[derive(Clone, Debug)]
 struct Bn2d {
     c: usize,
     gamma: Vec<f32>,
     beta: Vec<f32>,
     running_mean: Vec<f32>,
     running_var: Vec<f32>,
-    grad_gamma: Vec<f32>,
-    grad_beta: Vec<f32>,
-    m_gamma: Vec<f32>,
-    v_gamma: Vec<f32>,
-    m_beta: Vec<f32>,
-    v_beta: Vec<f32>,
 }
 
 impl Bn2d {
@@ -586,164 +338,7 @@ impl Bn2d {
             beta: vec![0.0; c],
             running_mean: vec![0.0; c],
             running_var: vec![1.0; c],
-            grad_gamma: vec![0.0; c],
-            grad_beta: vec![0.0; c],
-            m_gamma: vec![0.0; c],
-            v_gamma: vec![0.0; c],
-            m_beta: vec![0.0; c],
-            v_beta: vec![0.0; c],
         }
-    }
-
-    fn forward_eval(&self, input: &[f32], shape: Shape) -> Vec<f32> {
-        let mut out = vec![0.0f32; input.len()];
-        let per_channel = shape.h * shape.w;
-        for ni in 0..shape.n {
-            for c in 0..shape.c {
-                let inv_std = 1.0 / (self.running_var[c] + 1e-5).sqrt();
-                let mean = self.running_mean[c];
-                let gamma = self.gamma[c];
-                let beta = self.beta[c];
-                let base = ((ni * shape.c + c) * shape.h) * shape.w;
-                for i in 0..per_channel {
-                    let idx = base + i;
-                    let x_norm = (input[idx] - mean) * inv_std;
-                    out[idx] = gamma * x_norm + beta;
-                }
-            }
-        }
-        out
-    }
-
-    fn forward_train(&mut self, input: &[f32], shape: Shape) -> (Vec<f32>, BnCache) {
-        let count = (shape.n * shape.h * shape.w) as f32;
-        let mut mean = vec![0.0f32; self.c];
-        let mut var = vec![0.0f32; self.c];
-        let spatial = shape.h * shape.w;
-        for ni in 0..shape.n {
-            for c in 0..self.c {
-                let base = ((ni * shape.c + c) * spatial) as usize;
-                for i in 0..spatial {
-                    mean[c] += input[base + i];
-                }
-            }
-        }
-        mean.iter_mut().for_each(|m| *m /= count);
-        for ni in 0..shape.n {
-            for c in 0..self.c {
-                let base = (ni * shape.c + c) * spatial;
-                for i in 0..spatial {
-                    let d = input[base + i] - mean[c];
-                    var[c] += d * d;
-                }
-            }
-        }
-        var.iter_mut().for_each(|v| *v /= count);
-        let mut inv_std = vec![0.0f32; self.c];
-        for c in 0..self.c {
-            inv_std[c] = 1.0 / (var[c] + 1e-5).sqrt();
-            self.running_mean[c] = 0.9 * self.running_mean[c] + 0.1 * mean[c];
-            let unbiased = if shape.n * spatial > 1 {
-                var[c] * (shape.n * spatial) as f32 / ((shape.n * spatial - 1) as f32)
-            } else {
-                var[c]
-            };
-            self.running_var[c] = 0.9 * self.running_var[c] + 0.1 * unbiased;
-        }
-        let mut out = vec![0.0f32; input.len()];
-        let mut x_norm = vec![0.0f32; input.len()];
-        for ni in 0..shape.n {
-            for c in 0..self.c {
-                let base = (ni * shape.c + c) * spatial;
-                let gamma = self.gamma[c];
-                let beta = self.beta[c];
-                for i in 0..spatial {
-                    let idx = base + i;
-                    let xn = (input[idx] - mean[c]) * inv_std[c];
-                    x_norm[idx] = xn;
-                    out[idx] = gamma * xn + beta;
-                }
-            }
-        }
-        (
-            out,
-            BnCache {
-                x_norm,
-                inv_std,
-                shape,
-            },
-        )
-    }
-
-    fn backward(&mut self, cache: &BnCache, dout: &[f32]) -> Vec<f32> {
-        let shape = cache.shape;
-        let spatial = shape.h * shape.w;
-        let count = (shape.n * spatial) as f32;
-        for ni in 0..shape.n {
-            for c in 0..self.c {
-                let base = (ni * shape.c + c) * spatial;
-                for i in 0..spatial {
-                    let idx = base + i;
-                    let dy = dout[idx];
-                    self.grad_gamma[c] += dy * cache.x_norm[idx];
-                    self.grad_beta[c] += dy;
-                }
-            }
-        }
-        let mut dx = vec![0.0f32; dout.len()];
-        for ni in 0..shape.n {
-            for c in 0..self.c {
-                let base = (ni * shape.c + c) * spatial;
-                let gamma = self.gamma[c];
-                let inv_std = cache.inv_std[c];
-                let dbeta = self.grad_beta[c] / count;
-                let dgamma = self.grad_gamma[c] / count;
-                for i in 0..spatial {
-                    let idx = base + i;
-                    dx[idx] = gamma * inv_std * (dout[idx] - dbeta - cache.x_norm[idx] * dgamma);
-                }
-            }
-        }
-        dx
-    }
-
-    fn zero_grad(&mut self) {
-        self.grad_gamma.iter_mut().for_each(|v| *v = 0.0);
-        self.grad_beta.iter_mut().for_each(|v| *v = 0.0);
-    }
-
-    fn grad_norm_sq(&self) -> f64 {
-        let g: f64 = self.grad_gamma.iter().map(|&v| (v as f64) * (v as f64)).sum();
-        let b: f64 = self.grad_beta.iter().map(|&v| (v as f64) * (v as f64)).sum();
-        g + b
-    }
-
-    fn scale_grads(&mut self, factor: f32) {
-        self.grad_gamma.iter_mut().for_each(|g| *g *= factor);
-        self.grad_beta.iter_mut().for_each(|g| *g *= factor);
-    }
-
-    fn adam_step(&mut self, lr: f32, weight_decay: f32, beta1_pow: f32, beta2_pow: f32) {
-        adam_update_vec(
-            &mut self.gamma,
-            &mut self.grad_gamma,
-            &mut self.m_gamma,
-            &mut self.v_gamma,
-            lr,
-            weight_decay,
-            beta1_pow,
-            beta2_pow,
-        );
-        adam_update_vec(
-            &mut self.beta,
-            &mut self.grad_beta,
-            &mut self.m_beta,
-            &mut self.v_beta,
-            lr,
-            weight_decay,
-            beta1_pow,
-            beta2_pow,
-        );
     }
 
     fn push_weights(&self, out: &mut Vec<f32>) {
@@ -783,16 +378,6 @@ struct ConvBlock {
     bn2: Bn2d,
 }
 
-#[derive(Clone, Debug)]
-struct ConvBlockCache {
-    conv1: ConvCache,
-    bn1: BnCache,
-    pre1: Vec<f32>,
-    conv2: ConvCache,
-    bn2: BnCache,
-    pre2: Vec<f32>,
-}
-
 impl ConvBlock {
     fn new(in_c: usize, out_c: usize, rng: &mut Rng) -> Self {
         Self {
@@ -801,96 +386,6 @@ impl ConvBlock {
             conv2: Conv2d::new(out_c, out_c, 3, 1, 1, false, rng),
             bn2: Bn2d::new(out_c),
         }
-    }
-
-    fn forward_eval(&self, input: &[f32], shape: Shape) -> (Vec<f32>, Shape) {
-        let (z1, oh, ow) = self.conv1.forward_raw(input, shape);
-        let shape1 = Shape {
-            n: shape.n,
-            c: self.conv1.out_c,
-            h: oh,
-            w: ow,
-        };
-        let n1 = self.bn1.forward_eval(&z1, shape1);
-        let a1: Vec<f32> = n1.iter().map(|&v| silu(v)).collect();
-        let (z2, oh2, ow2) = self.conv2.forward_raw(&a1, shape1);
-        let shape2 = Shape {
-            n: shape1.n,
-            c: self.conv2.out_c,
-            h: oh2,
-            w: ow2,
-        };
-        let n2 = self.bn2.forward_eval(&z2, shape2);
-        let a2: Vec<f32> = n2.iter().map(|&v| silu(v)).collect();
-        (a2, shape2)
-    }
-
-    fn forward_train(&mut self, input: &[f32], shape: Shape) -> (Vec<f32>, Shape, ConvBlockCache) {
-        let (z1, shape1, conv1_cache) = self.conv1.forward_train(input, shape);
-        let (pre1, bn1_cache) = self.bn1.forward_train(&z1, shape1);
-        let a1: Vec<f32> = pre1.iter().map(|&v| silu(v)).collect();
-        let (z2, shape2, conv2_cache) = self.conv2.forward_train(&a1, shape1);
-        let (pre2, bn2_cache) = self.bn2.forward_train(&z2, shape2);
-        let out: Vec<f32> = pre2.iter().map(|&v| silu(v)).collect();
-        (
-            out,
-            shape2,
-            ConvBlockCache {
-                conv1: conv1_cache,
-                bn1: bn1_cache,
-                pre1,
-                conv2: conv2_cache,
-                bn2: bn2_cache,
-                pre2,
-            },
-        )
-    }
-
-    fn backward(&mut self, cache: &ConvBlockCache, dout: &[f32]) -> Vec<f32> {
-        let d_pre2: Vec<f32> = cache
-            .pre2
-            .iter()
-            .zip(dout.iter())
-            .map(|(&x, &dy)| silu_backward(x, dy))
-            .collect();
-        let d_z2 = self.bn2.backward(&cache.bn2, &d_pre2);
-        let d_a1 = self.conv2.backward(&cache.conv2, &d_z2);
-        let d_pre1: Vec<f32> = cache
-            .pre1
-            .iter()
-            .zip(d_a1.iter())
-            .map(|(&x, &dy)| silu_backward(x, dy))
-            .collect();
-        let d_z1 = self.bn1.backward(&cache.bn1, &d_pre1);
-        self.conv1.backward(&cache.conv1, &d_z1)
-    }
-
-    fn zero_grad(&mut self) {
-        self.conv1.zero_grad();
-        self.bn1.zero_grad();
-        self.conv2.zero_grad();
-        self.bn2.zero_grad();
-    }
-
-    fn grad_norm_sq(&self) -> f64 {
-        self.conv1.grad_norm_sq()
-            + self.bn1.grad_norm_sq()
-            + self.conv2.grad_norm_sq()
-            + self.bn2.grad_norm_sq()
-    }
-
-    fn scale_grads(&mut self, factor: f32) {
-        self.conv1.scale_grads(factor);
-        self.bn1.scale_grads(factor);
-        self.conv2.scale_grads(factor);
-        self.bn2.scale_grads(factor);
-    }
-
-    fn adam_step(&mut self, lr: f32, weight_decay: f32, beta1_pow: f32, beta2_pow: f32) {
-        self.conv1.adam_step(lr, weight_decay, beta1_pow, beta2_pow);
-        self.bn1.adam_step(lr, weight_decay, beta1_pow, beta2_pow);
-        self.conv2.adam_step(lr, weight_decay, beta1_pow, beta2_pow);
-        self.bn2.adam_step(lr, weight_decay, beta1_pow, beta2_pow);
     }
 
     fn push_weights(&self, out: &mut Vec<f32>) {
@@ -917,129 +412,10 @@ impl ConvBlock {
 }
 
 #[derive(Clone, Debug)]
-struct PoolCache {
-    shape: Shape,
-    argmax: Vec<u8>,
-}
-
-fn maxpool2x2_forward(input: &[f32], shape: Shape) -> Result<(Vec<f32>, Shape, PoolCache), String> {
-    if shape.h % 2 != 0 || shape.w % 2 != 0 {
-        return Err("MaxPool2d: высота и ширина должны быть чётными".to_string());
-    }
-    let out_h = shape.h / 2;
-    let out_w = shape.w / 2;
-    let out_shape = Shape {
-        n: shape.n,
-        c: shape.c,
-        h: out_h,
-        w: out_w,
-    };
-    let mut out = vec![0.0f32; out_shape.len()];
-    let mut argmax = vec![0u8; out_shape.len()];
-    for ni in 0..shape.n {
-        for c in 0..shape.c {
-            for oy in 0..out_h {
-                for ox in 0..out_w {
-                    let mut best = f32::NEG_INFINITY;
-                    let mut best_k = 0u8;
-                    for ky in 0..2 {
-                        for kx in 0..2 {
-                            let v = input[((ni * shape.c + c) * shape.h + (oy * 2 + ky)) * shape.w
-                                + (ox * 2 + kx)];
-                            if v > best {
-                                best = v;
-                                best_k = (ky * 2 + kx) as u8;
-                            }
-                        }
-                    }
-                    let out_idx = ((ni * out_shape.c + c) * out_h + oy) * out_w + ox;
-                    out[out_idx] = best;
-                    argmax[out_idx] = best_k;
-                }
-            }
-        }
-    }
-    Ok((
-        out,
-        out_shape,
-        PoolCache {
-            shape,
-            argmax,
-        },
-    ))
-}
-
-fn maxpool2x2_eval(input: &[f32], shape: Shape) -> (Vec<f32>, Shape) {
-    let out_h = shape.h / 2;
-    let out_w = shape.w / 2;
-    let out_shape = Shape {
-        n: shape.n,
-        c: shape.c,
-        h: out_h,
-        w: out_w,
-    };
-    let mut out = vec![0.0f32; out_shape.len()];
-    for ni in 0..shape.n {
-        for c in 0..shape.c {
-            for oy in 0..out_h {
-                for ox in 0..out_w {
-                    let mut best = f32::NEG_INFINITY;
-                    for ky in 0..2 {
-                        for kx in 0..2 {
-                            let v = input[((ni * shape.c + c) * shape.h + (oy * 2 + ky)) * shape.w
-                                + (ox * 2 + kx)];
-                            if v > best {
-                                best = v;
-                            }
-                        }
-                    }
-                    out[((ni * shape.c + c) * out_h + oy) * out_w + ox] = best;
-                }
-            }
-        }
-    }
-    (out, out_shape)
-}
-
-fn maxpool2x2_backward(cache: &PoolCache, dout: &[f32]) -> Vec<f32> {
-    let shape = cache.shape;
-    let out_h = shape.h / 2;
-    let out_w = shape.w / 2;
-    let mut dinput = vec![0.0f32; shape.len()];
-    for ni in 0..shape.n {
-        for c in 0..shape.c {
-            for oy in 0..out_h {
-                for ox in 0..out_w {
-                    let out_idx = ((ni * shape.c + c) * out_h + oy) * out_w + ox;
-                    let k = cache.argmax[out_idx] as usize;
-                    let ky = k / 2;
-                    let kx = k % 2;
-                    let in_idx = ((ni * shape.c + c) * shape.h + (oy * 2 + ky)) * shape.w + (ox * 2 + kx);
-                    dinput[in_idx] += dout[out_idx];
-                }
-            }
-        }
-    }
-    dinput
-}
-
-#[derive(Clone, Debug)]
 struct ConvTranspose2d {
     out_c: usize,
     weight: Vec<f32>,
     bias: Vec<f32>,
-    grad_weight: Vec<f32>,
-    grad_bias: Vec<f32>,
-    m_weight: Vec<f32>,
-    v_weight: Vec<f32>,
-    m_bias: Vec<f32>,
-    v_bias: Vec<f32>,
-}
-
-#[derive(Clone, Debug)]
-struct ConvTransposeCache {
-    input: Vec<f32>,
-    shape: Shape,
 }
 
 impl ConvTranspose2d {
@@ -1052,154 +428,7 @@ impl ConvTranspose2d {
             out_c,
             weight,
             bias: vec![0.0; out_c],
-            grad_weight: vec![0.0; count],
-            grad_bias: vec![0.0; out_c],
-            m_weight: vec![0.0; count],
-            v_weight: vec![0.0; count],
-            m_bias: vec![0.0; out_c],
-            v_bias: vec![0.0; out_c],
         }
-    }
-
-    #[inline]
-    fn widx(&self, ic: usize, oc: usize, ky: usize, kx: usize) -> usize {
-        ((ic * self.out_c + oc) * 2 + ky) * 2 + kx
-    }
-
-    fn forward_raw(&self, input: &[f32], shape: Shape) -> (Vec<f32>, Shape) {
-        let out_shape = Shape {
-            n: shape.n,
-            c: self.out_c,
-            h: shape.h * 2,
-            w: shape.w * 2,
-        };
-        let mut out = vec![0.0f32; out_shape.len()];
-        for ni in 0..out_shape.n {
-            for oc in 0..self.out_c {
-                let base_b = ((ni * self.out_c + oc) * out_shape.h) * out_shape.w;
-                for i in 0..(out_shape.h * out_shape.w) {
-                    out[base_b + i] = self.bias[oc];
-                }
-            }
-        }
-        for ni in 0..shape.n {
-            for ic in 0..shape.c {
-                for iy in 0..shape.h {
-                    for ix in 0..shape.w {
-                        let v = input[((ni * shape.c + ic) * shape.h + iy) * shape.w + ix];
-                        for oc in 0..self.out_c {
-                            for ky in 0..2 {
-                                for kx in 0..2 {
-                                    let oy = iy * 2 + ky;
-                                    let ox = ix * 2 + kx;
-                                    let out_idx = ((ni * self.out_c + oc) * out_shape.h + oy) * out_shape.w + ox;
-                                    out[out_idx] += v * self.weight[self.widx(ic, oc, ky, kx)];
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        (out, out_shape)
-    }
-
-    fn forward_train(&mut self, input: &[f32], shape: Shape) -> (Vec<f32>, Shape, ConvTransposeCache) {
-        let (out, out_shape) = self.forward_raw(input, shape);
-        (
-            out,
-            out_shape,
-            ConvTransposeCache {
-                input: input.to_vec(),
-                shape,
-            },
-        )
-    }
-
-    fn backward(&mut self, cache: &ConvTransposeCache, dout: &[f32]) -> Vec<f32> {
-        let shape = cache.shape;
-        let out_shape = Shape {
-            n: shape.n,
-            c: self.out_c,
-            h: shape.h * 2,
-            w: shape.w * 2,
-        };
-        let mut dinput = vec![0.0f32; shape.len()];
-        for ni in 0..shape.n {
-            for oc in 0..self.out_c {
-                let base = ((ni * self.out_c + oc) * out_shape.h) * out_shape.w;
-                let mut bsum = 0.0f32;
-                for i in 0..(out_shape.h * out_shape.w) {
-                    bsum += dout[base + i];
-                }
-                self.grad_bias[oc] += bsum;
-            }
-        }
-        for ni in 0..shape.n {
-            for ic in 0..shape.c {
-                for iy in 0..shape.h {
-                    for ix in 0..shape.w {
-                        let in_idx = ((ni * shape.c + ic) * shape.h + iy) * shape.w + ix;
-                        let v = cache.input[in_idx];
-                        let mut dx = 0.0f32;
-                        for oc in 0..self.out_c {
-                            for ky in 0..2 {
-                                for kx in 0..2 {
-                                    let oy = iy * 2 + ky;
-                                    let ox = ix * 2 + kx;
-                                    let out_idx = ((ni * self.out_c + oc) * out_shape.h + oy) * out_shape.w + ox;
-                                    let g = dout[out_idx];
-                                    let w_idx = self.widx(ic, oc, ky, kx);
-                                    self.grad_weight[w_idx] += v * g;
-                                    dx += g * self.weight[w_idx];
-                                }
-                            }
-                        }
-                        dinput[in_idx] += dx;
-                    }
-                }
-            }
-        }
-        dinput
-    }
-
-    fn zero_grad(&mut self) {
-        self.grad_weight.iter_mut().for_each(|v| *v = 0.0);
-        self.grad_bias.iter_mut().for_each(|v| *v = 0.0);
-    }
-
-    fn grad_norm_sq(&self) -> f64 {
-        let w: f64 = self.grad_weight.iter().map(|&v| (v as f64) * (v as f64)).sum();
-        let b: f64 = self.grad_bias.iter().map(|&v| (v as f64) * (v as f64)).sum();
-        w + b
-    }
-
-    fn scale_grads(&mut self, factor: f32) {
-        self.grad_weight.iter_mut().for_each(|g| *g *= factor);
-        self.grad_bias.iter_mut().for_each(|g| *g *= factor);
-    }
-
-    fn adam_step(&mut self, lr: f32, weight_decay: f32, beta1_pow: f32, beta2_pow: f32) {
-        adam_update_vec(
-            &mut self.weight,
-            &mut self.grad_weight,
-            &mut self.m_weight,
-            &mut self.v_weight,
-            lr,
-            weight_decay,
-            beta1_pow,
-            beta2_pow,
-        );
-        adam_update_vec(
-            &mut self.bias,
-            &mut self.grad_bias,
-            &mut self.m_bias,
-            &mut self.v_bias,
-            lr,
-            weight_decay,
-            beta1_pow,
-            beta2_pow,
-        );
     }
 
     fn push_weights(&self, out: &mut Vec<f32>) {
@@ -1229,20 +458,6 @@ impl ConvTranspose2d {
 // ============================================================================
 
 #[derive(Clone, Debug)]
-struct UnetCache {
-    enc1: ConvBlockCache,
-    pool1: PoolCache,
-    enc2: ConvBlockCache,
-    pool2: PoolCache,
-    bottleneck: ConvBlockCache,
-    up2: ConvTransposeCache,
-    dec2: ConvBlockCache,
-    up1: ConvTransposeCache,
-    dec1: ConvBlockCache,
-    head: ConvCache,
-}
-
-#[derive(Clone, Debug)]
 pub struct UnetModel {
     kind: SurrogateKind,
     in_channels: usize,
@@ -1258,41 +473,656 @@ pub struct UnetModel {
     head: Conv2d,
 }
 
-fn concat_channels(a: &[f32], sa: Shape, b: &[f32], sb: Shape) -> (Vec<f32>, Shape) {
-    debug_assert_eq!((sa.n, sa.h, sa.w), (sb.n, sb.h, sb.w));
-    let out_shape = Shape {
-        n: sa.n,
-        c: sa.c + sb.c,
-        h: sa.h,
-        w: sa.w,
-    };
-    let mut out = vec![0.0f32; out_shape.len()];
-    let spatial = sa.h * sa.w;
-    for ni in 0..sa.n {
-        let a_base = (ni * sa.c) * spatial;
-        let b_base = (ni * sb.c) * spatial;
-        let o_base = (ni * out_shape.c) * spatial;
-        out[o_base..o_base + sa.c * spatial].copy_from_slice(&a[a_base..a_base + sa.c * spatial]);
-        out[o_base + sa.c * spatial..o_base + (sa.c + sb.c) * spatial]
-            .copy_from_slice(&b[b_base..b_base + sb.c * spatial]);
+fn gpu_parameter<const D: usize>(
+    values: &[f32],
+    shape: [usize; D],
+    device: &burn::backend::wgpu::WgpuDevice,
+    trainable: bool,
+) -> TrainingTensor<D> {
+    let tensor = TrainingTensor::from_data(TensorData::new(values.to_vec(), shape), device);
+    if trainable {
+        tensor.require_grad()
+    } else {
+        tensor
     }
-    (out, out_shape)
 }
 
-fn split_channels(d: &[f32], shape: Shape, first_c: usize) -> (Vec<f32>, Vec<f32>) {
-    let spatial = shape.h * shape.w;
-    let total_per_sample = shape.c * spatial;
-    let mut da = vec![0.0f32; shape.n * first_c * spatial];
-    let mut db = vec![0.0f32; shape.n * (shape.c - first_c) * spatial];
-    for ni in 0..shape.n {
-        let base = ni * total_per_sample;
-        da[ni * first_c * spatial..(ni + 1) * first_c * spatial]
-            .copy_from_slice(&d[base..base + first_c * spatial]);
-        let rest = shape.c - first_c;
-        db[ni * rest * spatial..(ni + 1) * rest * spatial]
-            .copy_from_slice(&d[base + first_c * spatial..base + total_per_sample]);
+struct GpuConv2d {
+    weight: TrainingTensor<4>,
+    bias: Option<TrainingTensor<1>>,
+    first_moment_weight: Option<GpuTensor<4>>,
+    second_moment_weight: Option<GpuTensor<4>>,
+    first_moment_bias: Option<GpuTensor<1>>,
+    second_moment_bias: Option<GpuTensor<1>>,
+    stride: usize,
+    padding: usize,
+}
+
+impl GpuConv2d {
+    fn from_layer(
+        layer: &Conv2d,
+        device: &burn::backend::wgpu::WgpuDevice,
+        trainable: bool,
+    ) -> Self {
+        Self {
+            weight: gpu_parameter(
+                &layer.weight,
+                [layer.out_c, layer.in_c, layer.k, layer.k],
+                device,
+                trainable,
+            ),
+            bias: layer.use_bias.then(|| {
+                gpu_parameter(&layer.bias, [layer.out_c], device, trainable)
+            }),
+            first_moment_weight: None,
+            second_moment_weight: None,
+            first_moment_bias: None,
+            second_moment_bias: None,
+            stride: layer.stride,
+            padding: layer.padding,
+        }
     }
-    (da, db)
+}
+
+struct GpuBatchNorm {
+    gamma: TrainingTensor<4>,
+    beta: TrainingTensor<4>,
+    first_moment_gamma: Option<GpuTensor<4>>,
+    second_moment_gamma: Option<GpuTensor<4>>,
+    first_moment_beta: Option<GpuTensor<4>>,
+    second_moment_beta: Option<GpuTensor<4>>,
+    running_mean: GpuTensor<4>,
+    running_var: GpuTensor<4>,
+}
+
+impl GpuBatchNorm {
+    fn from_layer(
+        layer: &Bn2d,
+        device: &burn::backend::wgpu::WgpuDevice,
+        trainable: bool,
+    ) -> Self {
+        Self {
+            gamma: gpu_parameter(
+                &layer.gamma,
+                [1, layer.c, 1, 1],
+                device,
+                trainable,
+            ),
+            beta: gpu_parameter(
+                &layer.beta,
+                [1, layer.c, 1, 1],
+                device,
+                trainable,
+            ),
+            first_moment_gamma: None,
+            second_moment_gamma: None,
+            first_moment_beta: None,
+            second_moment_beta: None,
+            running_mean: GpuTensor::from_data(
+                TensorData::new(layer.running_mean.clone(), [1, layer.c, 1, 1]),
+                device,
+            ),
+            running_var: GpuTensor::from_data(
+                TensorData::new(layer.running_var.clone(), [1, layer.c, 1, 1]),
+                device,
+            ),
+        }
+    }
+}
+
+struct GpuConvBlock {
+    conv1: GpuConv2d,
+    bn1: GpuBatchNorm,
+    conv2: GpuConv2d,
+    bn2: GpuBatchNorm,
+}
+
+impl GpuConvBlock {
+    fn from_layer(
+        layer: &ConvBlock,
+        device: &burn::backend::wgpu::WgpuDevice,
+        trainable: bool,
+    ) -> Self {
+        Self {
+            conv1: GpuConv2d::from_layer(&layer.conv1, device, trainable),
+            bn1: GpuBatchNorm::from_layer(&layer.bn1, device, trainable),
+            conv2: GpuConv2d::from_layer(&layer.conv2, device, trainable),
+            bn2: GpuBatchNorm::from_layer(&layer.bn2, device, trainable),
+        }
+    }
+}
+
+struct GpuConvTranspose2d {
+    weight: TrainingTensor<4>,
+    bias: TrainingTensor<1>,
+    first_moment_weight: Option<GpuTensor<4>>,
+    second_moment_weight: Option<GpuTensor<4>>,
+    first_moment_bias: Option<GpuTensor<1>>,
+    second_moment_bias: Option<GpuTensor<1>>,
+}
+
+impl GpuConvTranspose2d {
+    fn from_layer(
+        layer: &ConvTranspose2d,
+        in_channels: usize,
+        device: &burn::backend::wgpu::WgpuDevice,
+        trainable: bool,
+    ) -> Self {
+        Self {
+            weight: gpu_parameter(
+                &layer.weight,
+                [in_channels, layer.out_c, 2, 2],
+                device,
+                trainable,
+            ),
+            bias: gpu_parameter(&layer.bias, [layer.out_c], device, trainable),
+            first_moment_weight: None,
+            second_moment_weight: None,
+            first_moment_bias: None,
+            second_moment_bias: None,
+        }
+    }
+}
+
+struct GpuUnetParams {
+    enc1: GpuConvBlock,
+    enc2: GpuConvBlock,
+    bottleneck: GpuConvBlock,
+    up2: GpuConvTranspose2d,
+    dec2: GpuConvBlock,
+    up1: GpuConvTranspose2d,
+    dec1: GpuConvBlock,
+    head: GpuConv2d,
+}
+
+impl GpuUnetParams {
+    fn from_model(
+        model: &UnetModel,
+        device: &burn::backend::wgpu::WgpuDevice,
+        trainable: bool,
+    ) -> Self {
+        let c1 = model.base_channels;
+        let c2 = c1 * 2;
+        let c3 = c1 * 4;
+        Self {
+            enc1: GpuConvBlock::from_layer(&model.enc1, device, trainable),
+            enc2: GpuConvBlock::from_layer(&model.enc2, device, trainable),
+            bottleneck: GpuConvBlock::from_layer(&model.bottleneck, device, trainable),
+            up2: GpuConvTranspose2d::from_layer(&model.up2, c3, device, trainable),
+            dec2: GpuConvBlock::from_layer(&model.dec2, device, trainable),
+            up1: GpuConvTranspose2d::from_layer(&model.up1, c2, device, trainable),
+            dec1: GpuConvBlock::from_layer(&model.dec1, device, trainable),
+            head: GpuConv2d::from_layer(&model.head, device, trainable),
+        }
+    }
+
+    fn gradient_clip_scale(
+        &self,
+        grads: &<TrainingBackend as AutodiffBackend>::Gradients,
+        max_norm: f32,
+        device: &burn::backend::wgpu::WgpuDevice,
+    ) -> Result<f32, String> {
+        if max_norm <= 0.0 {
+            return Ok(1.0);
+        }
+        let total = GpuTensor::<1>::zeros([1], device);
+        let total = self.enc1.add_gradient_norm_sq(total, grads)?;
+        let total = self.enc2.add_gradient_norm_sq(total, grads)?;
+        let total = self.bottleneck.add_gradient_norm_sq(total, grads)?;
+        let total = self.up2.add_gradient_norm_sq(total, grads)?;
+        let total = self.dec2.add_gradient_norm_sq(total, grads)?;
+        let total = self.up1.add_gradient_norm_sq(total, grads)?;
+        let total = self.dec1.add_gradient_norm_sq(total, grads)?;
+        let total = self.head.add_gradient_norm_sq(total, grads)?;
+        let norm_sq = total
+            .into_data()
+            .to_vec::<f32>()
+            .map_err(|error| format!("U-Net GPU gradient norm readback failed: {error}"))?
+            .first()
+            .copied()
+            .ok_or_else(|| "U-Net GPU gradient norm tensor was empty".to_string())?;
+        if !norm_sq.is_finite() || norm_sq < 0.0 {
+            return Err(format!("U-Net GPU gradient norm is invalid: {norm_sq}"));
+        }
+        let norm = norm_sq.sqrt();
+        Ok(if norm > max_norm {
+            max_norm / norm
+        } else {
+            1.0
+        })
+    }
+
+    fn update(
+        &mut self,
+        grads: &<TrainingBackend as AutodiffBackend>::Gradients,
+        lr: f32,
+        weight_decay: f32,
+        step: usize,
+        grad_clip: f32,
+        device: &burn::backend::wgpu::WgpuDevice,
+    ) -> Result<(), String> {
+        let clip_scale = self.gradient_clip_scale(grads, grad_clip, device)?;
+        self.enc1
+            .adam_step(grads, clip_scale, lr, weight_decay, step)?;
+        self.enc2
+            .adam_step(grads, clip_scale, lr, weight_decay, step)?;
+        self.bottleneck
+            .adam_step(grads, clip_scale, lr, weight_decay, step)?;
+        self.up2
+            .adam_step(grads, clip_scale, lr, weight_decay, step)?;
+        self.dec2
+            .adam_step(grads, clip_scale, lr, weight_decay, step)?;
+        self.up1
+            .adam_step(grads, clip_scale, lr, weight_decay, step)?;
+        self.dec1
+            .adam_step(grads, clip_scale, lr, weight_decay, step)?;
+        self.head
+            .adam_step(grads, clip_scale, lr, weight_decay, step)
+    }
+
+    fn sync_to_model(&self, model: &mut UnetModel) -> Result<(), String> {
+        self.enc1.sync_to_layer(&mut model.enc1)?;
+        self.enc2.sync_to_layer(&mut model.enc2)?;
+        self.bottleneck.sync_to_layer(&mut model.bottleneck)?;
+        self.up2.sync_to_layer(&mut model.up2)?;
+        self.dec2.sync_to_layer(&mut model.dec2)?;
+        self.up1.sync_to_layer(&mut model.up1)?;
+        self.dec1.sync_to_layer(&mut model.dec1)?;
+        self.head.sync_to_layer(&mut model.head)
+    }
+}
+
+fn gpu_silu(input: TrainingTensor<4>) -> TrainingTensor<4> {
+    input.clone() * ((-input).exp() + 1.0).recip()
+}
+
+fn gpu_conv(
+    input: TrainingTensor<4>,
+    layer: &GpuConv2d,
+) -> TrainingTensor<4> {
+    burn_conv2d(
+        input,
+        layer.weight.clone(),
+        layer.bias.clone(),
+        ConvOptions::new(
+            [layer.stride, layer.stride],
+            [layer.padding, layer.padding],
+            [1, 1],
+            1,
+        ),
+    )
+}
+
+fn gpu_batch_norm(
+    input: TrainingTensor<4>,
+    layer: &mut GpuBatchNorm,
+    training: bool,
+) -> Result<TrainingTensor<4>, String> {
+    let (mean, variance) = if training {
+        let mean = input
+            .clone()
+            .mean_dim(0)
+            .mean_dim(2)
+            .mean_dim(3);
+        let centered = input.clone() - mean.clone();
+        let variance = (centered.clone() * centered)
+            .mean_dim(0)
+            .mean_dim(2)
+            .mean_dim(3);
+
+        let dims = input.dims();
+        let count = dims[0] * dims[2] * dims[3];
+        let correction = if count > 1 {
+            count as f32 / (count - 1) as f32
+        } else {
+            1.0
+        };
+        layer.running_mean =
+            layer.running_mean.clone() * 0.9 + mean.clone().inner() * 0.1;
+        layer.running_var =
+            layer.running_var.clone() * 0.9 + variance.clone().inner() * (0.1 * correction);
+        (mean, variance)
+    } else {
+        (
+            TrainingTensor::from_inner(layer.running_mean.clone()),
+            TrainingTensor::from_inner(layer.running_var.clone()),
+        )
+    };
+
+    let normalized = (input - mean) / (variance + 1e-5).sqrt();
+    Ok(normalized * layer.gamma.clone() + layer.beta.clone())
+}
+
+fn gpu_conv_block(
+    input: TrainingTensor<4>,
+    block: &mut GpuConvBlock,
+    training: bool,
+) -> Result<TrainingTensor<4>, String> {
+    let x = gpu_conv(input, &block.conv1);
+    let x = gpu_silu(gpu_batch_norm(x, &mut block.bn1, training)?);
+    let x = gpu_conv(x, &block.conv2);
+    gpu_batch_norm(x, &mut block.bn2, training).map(gpu_silu)
+}
+
+fn gpu_deconv(
+    input: TrainingTensor<4>,
+    layer: &GpuConvTranspose2d,
+) -> TrainingTensor<4> {
+    conv_transpose2d(
+        input,
+        layer.weight.clone(),
+        Some(layer.bias.clone()),
+        ConvTransposeOptions::new([2, 2], [0, 0], [0, 0], [1, 1], 1),
+    )
+}
+
+fn gpu_unet_forward(
+    input: TrainingTensor<4>,
+    params: &mut GpuUnetParams,
+    training: bool,
+) -> Result<TrainingTensor<4>, String> {
+    let e1 = gpu_conv_block(input, &mut params.enc1, training)?;
+    let p1 = max_pool2d(e1.clone(), [2, 2], [2, 2], [0, 0], [1, 1], false);
+    let e2 = gpu_conv_block(p1, &mut params.enc2, training)?;
+    let p2 = max_pool2d(e2.clone(), [2, 2], [2, 2], [0, 0], [1, 1], false);
+    let bottleneck = gpu_conv_block(p2, &mut params.bottleneck, training)?;
+    let up2 = gpu_deconv(bottleneck, &params.up2);
+    let dec2_input = TrainingTensor::cat(vec![up2, e2], 1);
+    let dec2 = gpu_conv_block(dec2_input, &mut params.dec2, training)?;
+    let up1 = gpu_deconv(dec2, &params.up1);
+    let dec1_input = TrainingTensor::cat(vec![up1, e1], 1);
+    let dec1 = gpu_conv_block(dec1_input, &mut params.dec1, training)?;
+    Ok(gpu_conv(dec1, &params.head))
+}
+
+fn tensor_gradient<const D: usize>(
+    tensor: &TrainingTensor<D>,
+    grads: &<TrainingBackend as AutodiffBackend>::Gradients,
+    name: &str,
+) -> Result<GpuTensor<D>, String> {
+    tensor
+        .grad(grads)
+        .ok_or_else(|| format!("U-Net GPU gradient missing for {name}"))?
+}
+
+fn add_gradient_norm_sq<const D: usize>(
+    total: GpuTensor<1>,
+    tensor: &TrainingTensor<D>,
+    grads: &<TrainingBackend as AutodiffBackend>::Gradients,
+) -> Result<GpuTensor<1>, String> {
+    let gradient = tensor_gradient(tensor, grads, "global norm")?;
+    Ok(total + (gradient.clone() * gradient).sum())
+}
+
+fn gpu_adam_update<const D: usize>(
+    parameter: &mut TrainingTensor<D>,
+    gradient: GpuTensor<D>,
+    first_moment: &mut Option<GpuTensor<D>>,
+    second_moment: &mut Option<GpuTensor<D>>,
+    clip_scale: f32,
+    lr: f32,
+    weight_decay: f32,
+    step: usize,
+) {
+    const BETA1: f32 = 0.9;
+    const BETA2: f32 = 0.999;
+    const EPSILON: f32 = 1e-8;
+
+    let gradient = gradient * clip_scale;
+    let first = first_moment
+        .take()
+        .unwrap_or_else(|| gradient.zeros_like());
+    let second = second_moment
+        .take()
+        .unwrap_or_else(|| gradient.zeros_like());
+    let first = first * BETA1 + gradient.clone() * (1.0 - BETA1);
+    let second = second * BETA2 + gradient.clone() * gradient * (1.0 - BETA2);
+    let first_hat = first.clone() / (1.0 - BETA1.powf(step as f32));
+    let second_hat = second.clone() / (1.0 - BETA2.powf(step as f32));
+    let updated = parameter.clone().inner() * (1.0 - lr * weight_decay)
+        - first_hat / (second_hat.sqrt() + EPSILON) * lr;
+
+    *parameter = TrainingTensor::from_inner(updated).require_grad();
+    *first_moment = Some(first);
+    *second_moment = Some(second);
+}
+
+fn gpu_tensor_to_vec<const D: usize>(tensor: GpuTensor<D>, name: &str) -> Result<Vec<f32>, String> {
+    tensor
+        .into_data()
+        .to_vec::<f32>()
+        .map_err(|error| format!("U-Net GPU parameter readback failed for {name}: {error}"))
+}
+
+impl GpuConv2d {
+    fn add_gradient_norm_sq(
+        &self,
+        mut total: GpuTensor<1>,
+        grads: &<TrainingBackend as AutodiffBackend>::Gradients,
+    ) -> Result<GpuTensor<1>, String> {
+        total = add_gradient_norm_sq(total, &self.weight, grads)?;
+        if let Some(bias) = &self.bias {
+            total = add_gradient_norm_sq(total, bias, grads)?;
+        }
+        Ok(total)
+    }
+
+    fn adam_step(
+        &mut self,
+        grads: &<TrainingBackend as AutodiffBackend>::Gradients,
+        clip_scale: f32,
+        lr: f32,
+        weight_decay: f32,
+        step: usize,
+    ) -> Result<(), String> {
+        let weight_grad = tensor_gradient(&self.weight, grads, "conv weights")?;
+        gpu_adam_update(
+            &mut self.weight,
+            weight_grad,
+            &mut self.first_moment_weight,
+            &mut self.second_moment_weight,
+            clip_scale,
+            lr,
+            weight_decay,
+            step,
+        );
+        if let (Some(bias), Some(first), Some(second)) = (
+            &mut self.bias,
+            &mut self.first_moment_bias,
+            &mut self.second_moment_bias,
+        ) {
+            let bias_grad = tensor_gradient(bias, grads, "conv bias")?;
+            gpu_adam_update(
+                bias,
+                bias_grad,
+                first,
+                second,
+                clip_scale,
+                lr,
+                weight_decay,
+                step,
+            );
+        } else if let Some(bias) = &mut self.bias {
+            let bias_grad = tensor_gradient(bias, grads, "conv bias")?;
+            gpu_adam_update(
+                bias,
+                bias_grad,
+                &mut self.first_moment_bias,
+                &mut self.second_moment_bias,
+                clip_scale,
+                lr,
+                weight_decay,
+                step,
+            );
+        }
+        Ok(())
+    }
+
+    fn sync_to_layer(&self, layer: &mut Conv2d) -> Result<(), String> {
+        layer
+            .weight
+            .copy_from_slice(&gpu_tensor_to_vec(self.weight.clone().inner(), "conv weights")?);
+        if let Some(bias) = &self.bias {
+            layer
+                .bias
+                .copy_from_slice(&gpu_tensor_to_vec(bias.clone().inner(), "conv bias")?);
+        }
+        Ok(())
+    }
+}
+
+impl GpuBatchNorm {
+    fn add_gradient_norm_sq(
+        &self,
+        total: GpuTensor<1>,
+        grads: &<TrainingBackend as AutodiffBackend>::Gradients,
+    ) -> Result<GpuTensor<1>, String> {
+        let total = add_gradient_norm_sq(total, &self.gamma, grads)?;
+        add_gradient_norm_sq(total, &self.beta, grads)
+    }
+
+    fn adam_step(
+        &mut self,
+        grads: &<TrainingBackend as AutodiffBackend>::Gradients,
+        clip_scale: f32,
+        lr: f32,
+        weight_decay: f32,
+        step: usize,
+    ) -> Result<(), String> {
+        let gamma_grad = tensor_gradient(&self.gamma, grads, "batch norm gamma")?;
+        gpu_adam_update(
+            &mut self.gamma,
+            gamma_grad,
+            &mut self.first_moment_gamma,
+            &mut self.second_moment_gamma,
+            clip_scale,
+            lr,
+            weight_decay,
+            step,
+        );
+        let beta_grad = tensor_gradient(&self.beta, grads, "batch norm beta")?;
+        gpu_adam_update(
+            &mut self.beta,
+            beta_grad,
+            &mut self.first_moment_beta,
+            &mut self.second_moment_beta,
+            clip_scale,
+            lr,
+            weight_decay,
+            step,
+        );
+        Ok(())
+    }
+
+    fn sync_to_layer(&self, layer: &mut Bn2d) -> Result<(), String> {
+        layer.gamma.copy_from_slice(&gpu_tensor_to_vec(
+            self.gamma.clone().inner(),
+            "batch norm gamma",
+        )?);
+        layer.beta.copy_from_slice(&gpu_tensor_to_vec(
+            self.beta.clone().inner(),
+            "batch norm beta",
+        )?);
+        layer.running_mean.copy_from_slice(&gpu_tensor_to_vec(
+            self.running_mean.clone(),
+            "batch norm running mean",
+        )?);
+        layer.running_var.copy_from_slice(&gpu_tensor_to_vec(
+            self.running_var.clone(),
+            "batch norm running variance",
+        )?);
+        Ok(())
+    }
+}
+
+impl GpuConvBlock {
+    fn add_gradient_norm_sq(
+        &self,
+        total: GpuTensor<1>,
+        grads: &<TrainingBackend as AutodiffBackend>::Gradients,
+    ) -> Result<GpuTensor<1>, String> {
+        let total = self.conv1.add_gradient_norm_sq(total, grads)?;
+        let total = self.bn1.add_gradient_norm_sq(total, grads)?;
+        let total = self.conv2.add_gradient_norm_sq(total, grads)?;
+        self.bn2.add_gradient_norm_sq(total, grads)
+    }
+
+    fn adam_step(
+        &mut self,
+        grads: &<TrainingBackend as AutodiffBackend>::Gradients,
+        clip_scale: f32,
+        lr: f32,
+        weight_decay: f32,
+        step: usize,
+    ) -> Result<(), String> {
+        self.conv1.adam_step(grads, clip_scale, lr, weight_decay, step)?;
+        self.bn1.adam_step(grads, clip_scale, lr, weight_decay, step)?;
+        self.conv2.adam_step(grads, clip_scale, lr, weight_decay, step)?;
+        self.bn2.adam_step(grads, clip_scale, lr, weight_decay, step)
+    }
+
+    fn sync_to_layer(&self, layer: &mut ConvBlock) -> Result<(), String> {
+        self.conv1.sync_to_layer(&mut layer.conv1)?;
+        self.bn1.sync_to_layer(&mut layer.bn1)?;
+        self.conv2.sync_to_layer(&mut layer.conv2)?;
+        self.bn2.sync_to_layer(&mut layer.bn2)
+    }
+}
+
+impl GpuConvTranspose2d {
+    fn add_gradient_norm_sq(
+        &self,
+        total: GpuTensor<1>,
+        grads: &<TrainingBackend as AutodiffBackend>::Gradients,
+    ) -> Result<GpuTensor<1>, String> {
+        let total = add_gradient_norm_sq(total, &self.weight, grads)?;
+        add_gradient_norm_sq(total, &self.bias, grads)
+    }
+
+    fn adam_step(
+        &mut self,
+        grads: &<TrainingBackend as AutodiffBackend>::Gradients,
+        clip_scale: f32,
+        lr: f32,
+        weight_decay: f32,
+        step: usize,
+    ) -> Result<(), String> {
+        let weight_grad = tensor_gradient(&self.weight, grads, "transpose conv weights")?;
+        gpu_adam_update(
+            &mut self.weight,
+            weight_grad,
+            &mut self.first_moment_weight,
+            &mut self.second_moment_weight,
+            clip_scale,
+            lr,
+            weight_decay,
+            step,
+        );
+        let bias_grad = tensor_gradient(&self.bias, grads, "transpose conv bias")?;
+        gpu_adam_update(
+            &mut self.bias,
+            bias_grad,
+            &mut self.first_moment_bias,
+            &mut self.second_moment_bias,
+            clip_scale,
+            lr,
+            weight_decay,
+            step,
+        );
+        Ok(())
+    }
+
+    fn sync_to_layer(&self, layer: &mut ConvTranspose2d) -> Result<(), String> {
+        layer.weight.copy_from_slice(&gpu_tensor_to_vec(
+            self.weight.clone().inner(),
+            "transpose conv weights",
+        )?);
+        layer.bias.copy_from_slice(&gpu_tensor_to_vec(
+            self.bias.clone().inner(),
+            "transpose conv bias",
+        )?);
+        Ok(())
+    }
 }
 
 impl UnetModel {
@@ -1340,7 +1170,7 @@ impl UnetModel {
     }
 
     pub fn backend_label(&self) -> String {
-        "Rust native U-Net (CPU)".to_string()
+        "Burn/WGPU U-Net (autodiff training)".to_string()
     }
 
     pub fn parameter_count(&self) -> usize {
@@ -1354,7 +1184,7 @@ impl UnetModel {
             + self.head.param_count()
     }
 
-    fn validate_input(&self, input: &Tensor4) -> Result<Shape, String> {
+    fn validate_input(&self, input: &Tensor4) -> Result<(), String> {
         if input.c != self.in_channels {
             return Err(format!(
                 "U-Net '{}': ожидалось {} входных каналов, получено {}",
@@ -1369,95 +1199,31 @@ impl UnetModel {
                 input.h, input.w
             ));
         }
-        Ok(Shape {
-            n: input.n,
-            c: input.c,
-            h: input.h,
-            w: input.w,
-        })
+        Ok(())
     }
 
     pub fn forward_eval(&self, input: &Tensor4) -> Result<Tensor4, String> {
-        let shape = self.validate_input(input)?;
-        let (e1, s_e1) = self.enc1.forward_eval(&input.data, shape);
-        let (p1, s_p1) = maxpool2x2_eval(&e1, s_e1);
-        let (e2, s_e2) = self.enc2.forward_eval(&p1, s_p1);
-        let (p2, s_p2) = maxpool2x2_eval(&e2, s_e2);
-        let (b, s_b) = self.bottleneck.forward_eval(&p2, s_p2);
-        let (u2, s_u2) = self.up2.forward_raw(&b, s_b);
-        let (cat2, s_cat2) = concat_channels(&u2, s_u2, &e2, s_e2);
-        let (d2, s_d2) = self.dec2.forward_eval(&cat2, s_cat2);
-        let (u1, s_u1) = self.up1.forward_raw(&d2, s_d2);
-        let (cat1, s_cat1) = concat_channels(&u1, s_u1, &e1, s_e1);
-        let (d1, s_d1) = self.dec1.forward_eval(&cat1, s_cat1);
-        let (out, oh, ow) = self.head.forward_raw(&d1, s_d1);
-        Tensor4::from_vec(out, s_d1.n, self.out_channels, oh, ow)
+        self.validate_input(input)?;
+        let device = gpu_device();
+        let mut params = GpuUnetParams::from_model(self, &device, false);
+        let input_gpu = TrainingTensor::from_data(
+            TensorData::new(
+                input.data.clone(),
+                [input.n, input.c, input.h, input.w],
+            ),
+            &device,
+        );
+        let output = gpu_unet_forward(input_gpu, &mut params, false, &device)?;
+        let [n, channels, height, width] = output.dims();
+        let output = output
+            .into_data()
+            .to_vec::<f32>()
+            .map_err(|error| format!("U-Net GPU output readback failed: {error}"))?;
+        Tensor4::from_vec(output, n, channels, height, width)
     }
 
     pub fn predict(&self, input: &Tensor4) -> Result<Tensor4, String> {
         self.forward_eval(input)
-    }
-
-    fn forward_train(&mut self, input: &Tensor4) -> Result<(Tensor4, UnetCache), String> {
-        let shape = self.validate_input(input)?;
-        let (e1, s_e1, c_enc1) = self.enc1.forward_train(&input.data, shape);
-        let (p1, s_p1, c_pool1) = maxpool2x2_forward(&e1, s_e1)?;
-        let (e2, s_e2, c_enc2) = self.enc2.forward_train(&p1, s_p1);
-        let (p2, s_p2, c_pool2) = maxpool2x2_forward(&e2, s_e2)?;
-        let (b, s_b, c_bn) = self.bottleneck.forward_train(&p2, s_p2);
-        let (u2, s_u2, c_up2) = self.up2.forward_train(&b, s_b);
-        let (cat2, s_cat2) = concat_channels(&u2, s_u2, &e2, s_e2);
-        let (d2, s_d2, c_dec2) = self.dec2.forward_train(&cat2, s_cat2);
-        let (u1, s_u1, c_up1) = self.up1.forward_train(&d2, s_d2);
-        let (cat1, s_cat1) = concat_channels(&u1, s_u1, &e1, s_e1);
-        let (d1, s_d1, c_dec1) = self.dec1.forward_train(&cat1, s_cat1);
-        let (out, s_out, c_head) = self.head.forward_train(&d1, s_d1);
-        let pred = Tensor4::from_vec(out, s_out.n, s_out.c, s_out.h, s_out.w)?;
-        Ok((
-            pred,
-            UnetCache {
-                enc1: c_enc1,
-                pool1: c_pool1,
-                enc2: c_enc2,
-                pool2: c_pool2,
-                bottleneck: c_bn,
-                up2: c_up2,
-                dec2: c_dec2,
-                up1: c_up1,
-                dec1: c_dec1,
-                head: c_head,
-            },
-        ))
-    }
-
-    fn backward(&mut self, cache: &UnetCache, dout: &[f32]) -> Result<(), String> {
-        // head: [N, out_c, H, W] -> d_dec1
-        let d_d1 = self.head.backward(&cache.head, dout);
-        let d_cat1 = self.dec1.backward(&cache.dec1, &d_d1);
-        // dec1 input channels: [u1 (c1), e1 (c1)]
-        let (d_u1, d_e1_skip) =
-            split_channels(&d_cat1, cache.dec1.conv1.shape, self.base_channels);
-        let d_d2 = self.up1.backward(&cache.up1, &d_u1);
-        let d_cat2 = self.dec2.backward(&cache.dec2, &d_d2);
-        let c2 = self.base_channels * 2;
-        let (d_u2, d_e2_skip) = split_channels(&d_cat2, cache.dec2.conv1.shape, c2);
-        let d_b = self.up2.backward(&cache.up2, &d_u2);
-        let d_p2 = self.bottleneck.backward(&cache.bottleneck, &d_b);
-        let d_e2_pool = maxpool2x2_backward(&cache.pool2, &d_p2);
-        let d_e2: Vec<f32> = d_e2_skip
-            .iter()
-            .zip(d_e2_pool.iter())
-            .map(|(&a, &b)| a + b)
-            .collect();
-        let d_p1 = self.enc2.backward(&cache.enc2, &d_e2);
-        let d_e1_pool = maxpool2x2_backward(&cache.pool1, &d_p1);
-        let d_e1: Vec<f32> = d_e1_skip
-            .iter()
-            .zip(d_e1_pool.iter())
-            .map(|(&a, &b)| a + b)
-            .collect();
-        let _d_input = self.enc1.backward(&cache.enc1, &d_e1);
-        Ok(())
     }
 
     fn zero_grad(&mut self) {
@@ -1903,6 +1669,44 @@ pub fn evaluate(model: &UnetModel, dataset: &FieldDataset) -> Result<EvalMetrics
     })
 }
 
+fn gpu_train_batch(
+    model: &mut UnetModel,
+    inputs: &Tensor4,
+    targets: &Tensor4,
+) -> Result<f64, String> {
+    let device = gpu_device();
+    let mut params = GpuUnetParams::from_model(model, &device, true);
+    let input = TrainingTensor::from_data(
+        TensorData::new(
+            inputs.data.clone(),
+            [inputs.n, inputs.c, inputs.h, inputs.w],
+        ),
+        &device,
+    );
+    let target = TrainingTensor::from_data(
+        TensorData::new(
+            targets.data.clone(),
+            [targets.n, targets.c, targets.h, targets.w],
+        ),
+        &device,
+    );
+    let prediction = gpu_unet_forward(input, &mut params, true, &device)?;
+    let difference = prediction - target;
+    let loss = (difference.clone() * difference).mean();
+    let loss_value = loss
+        .clone()
+        .into_data()
+        .to_vec::<f32>()
+        .map_err(|error| format!("U-Net GPU loss readback failed: {error}"))?
+        .first()
+        .copied()
+        .ok_or_else(|| "U-Net GPU loss tensor was empty".to_string())? as f64;
+    let grads = loss.backward();
+    params.apply_gradients(model, &grads)?;
+    params.apply_running_stats(model);
+    Ok(loss_value)
+}
+
 /// Обучает U-Net для указанного физического суррогата (AdamW, MSE).
 pub fn train_model(
     dataset: &FieldDataset,
@@ -1952,23 +1756,12 @@ pub fn train_model(
                     .copy_from_slice(&dataset.targets.data[tb..tb + out_stride]);
             }
             model.zero_grad();
-            let (pred, cache) = model.forward_train(&batch_inputs)?;
-            let count = pred.data.len() as f64;
-            let mut loss = 0.0f64;
-            let mut dout = vec![0.0f32; pred.data.len()];
-            for i in 0..pred.data.len() {
-                let diff = (pred.data[i] - batch_targets.data[i]) as f64;
-                loss += diff * diff;
-                dout[i] = (2.0 * diff / count) as f32;
-            }
-            loss /= count;
+            let loss = gpu_train_batch(&mut model, &batch_inputs, &batch_targets)?;
             epoch_loss += loss * batch_len as f64;
             processed += batch_len;
-            model.backward(&cache, &dout)?;
             model.clip_gradients(config.grad_clip);
             step += 1;
             model.apply_optimizer(config.lr, config.weight_decay, step);
-            // Усредняем градиенты не требуется: dout уже нормирован на размер батча.
         }
         final_loss = epoch_loss / processed.max(1) as f64;
         epoch_losses.push(final_loss);
@@ -2390,7 +2183,7 @@ mod tests {
     }
 
     #[test]
-    fn forward_shapes_and_backward_finite() {
+    fn gpu_forward_shapes_and_values_are_finite() {
         for kind in SurrogateKind::ALL {
             let model = UnetModel::with_channels(kind, 4, 3);
             let spec = kind.spec();
@@ -2399,12 +2192,6 @@ mod tests {
             assert_eq!(out.shape(), [1, spec.out_channels, 16, 16]);
             assert!(out.data.iter().all(|v| v.is_finite()));
         }
-        let mut model = UnetModel::with_channels(SurrogateKind::Poisson, 4, 5);
-        let input = Tensor4::zeros(2, 3, 16, 16);
-        let (pred, cache) = model.forward_train(&input).unwrap();
-        let dout = vec![1.0f32; pred.data.len()];
-        model.backward(&cache, &dout).unwrap();
-        assert!(model.head.grad_norm_sq() > 0.0);
     }
 
     #[test]
@@ -2440,61 +2227,6 @@ mod tests {
     }
 
     #[test]
-    fn head_gradient_matches_finite_difference() {
-        let kind = SurrogateKind::Poisson;
-        let mut model = UnetModel::with_channels(kind, 2, 9);
-        let mut rng = Rng::new(123);
-        let input = Tensor4::from_vec(
-            (0..3 * 16 * 16).map(|_| rng.uniform(-0.5, 0.5) as f32).collect(),
-            1,
-            3,
-            16,
-            16,
-        )
-        .unwrap();
-        let target = Tensor4::from_vec(
-            (0..16 * 16).map(|_| rng.uniform(-0.5, 0.5) as f32).collect(),
-            1,
-            1,
-            16,
-            16,
-        )
-        .unwrap();
-        let loss_fn = |pred: &Tensor4| -> f64 {
-            pred.data
-                .iter()
-                .zip(target.data.iter())
-                .map(|(&p, &t)| {
-                    let d = (p - t) as f64;
-                    d * d
-                })
-                .sum::<f64>()
-                / pred.data.len() as f64
-        };
-        let (pred, cache) = model.forward_train(&input).unwrap();
-        let count = pred.data.len() as f64;
-        let dout: Vec<f32> = pred
-            .data
-            .iter()
-            .zip(target.data.iter())
-            .map(|(&p, &t)| (2.0 * (p - t) as f64 / count) as f32)
-            .collect();
-        model.backward(&cache, &dout).unwrap();
-        let analytic = model.head.grad_weight[0];
-        let eps = 1e-3f32;
-        let original = model.head.weight[0];
-        model.head.weight[0] = original + eps;
-        let (p_plus, _) = model.forward_train(&input).unwrap();
-        let l_plus = loss_fn(&p_plus);
-        model.head.weight[0] = original - eps;
-        let (p_minus, _) = model.forward_train(&input).unwrap();
-        let l_minus = loss_fn(&p_minus);
-        model.head.weight[0] = original;
-        let numeric = ((l_plus - l_minus) / (2.0 * eps as f64)) as f32;
-        assert!((analytic - numeric).abs() < 1e-2, "analytic={} numeric={}", analytic, numeric);
-    }
-
-    #[test]
     fn training_reduces_loss_and_tracks_held_out_metrics() {
         let kind = SurrogateKind::Magnetostatic;
         let train = generate_test_examples(kind, 2, 16, 11).unwrap();
@@ -2507,9 +2239,12 @@ mod tests {
             grad_clip: 1.0,
             seed: 17,
         };
+        let initial_model = UnetModel::with_channels(kind, 16, config.seed);
+        let initial_head = initial_model.head.weight.clone();
         let (model, report) = train_model(&train, &config).unwrap();
         assert_eq!(report.epochs, 6);
         assert_eq!(report.epoch_losses.len(), 6);
+        assert_eq!(report.backend, "Burn/WGPU U-Net (autodiff training)");
         assert!(report.final_loss.is_finite());
         assert!(report.initial_loss.is_finite());
         assert!(
@@ -2519,6 +2254,12 @@ mod tests {
             report.final_loss,
             report.epoch_losses
         );
+        assert!(model
+            .head
+            .weight
+            .iter()
+            .zip(initial_head)
+            .any(|(&trained, initial)| trained != initial));
         let metrics = evaluate(&model, &held_out).unwrap();
         assert!(metrics.mse.is_finite() && metrics.mse >= 0.0);
         assert_eq!(metrics.samples, 1);
@@ -2545,7 +2286,7 @@ mod tests {
             let out_c = kind.spec().out_channels;
             assert_eq!(fields.shape, [out_c, 6, 4, 6]);
             assert!(fields.values.iter().all(|v| v.is_finite()));
-            assert!(fields.backend.contains("Rust"));
+            assert!(fields.backend.contains("WGPU"));
             let (mn, mx) = fields.min_max(0);
             assert!(mn <= mx);
         }

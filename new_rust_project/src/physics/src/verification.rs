@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::time::Instant;
+use tspice_domain::domain::{Device, DomainError};
 
 /// Максимально допустимое время полного цикла верификации (NFR-PERF-04: <= 5 мин).
 pub const DEFAULT_VERIFICATION_BUDGET_S: f64 = 300.0;
@@ -434,6 +435,37 @@ endmodule
     };
 
     Ok((module_name.to_string(), code))
+}
+
+pub fn generate_memory_verilog_a_for_device(device: &Device) -> Result<String, DomainError> {
+    if !device.kind.is_memory() {
+        return Err(DomainError::Unsupported(
+            "Verilog-A память доступна только для memristor/memtransistor".into(),
+        ));
+    }
+
+    let params = MemoryVerilogAParams {
+        ron_ohm: device.low_resistance_ohm,
+        roff_ohm: device.high_resistance_ohm,
+        vset_v: device.set_voltage_v,
+        vreset_v: device.reset_voltage_v,
+        mu_ion_cm2_vs: device.ion_mobility_cm2_vs,
+        active_layer_nm: device.active_layer_nm,
+        activation_energy_ev: device.activation_energy_ev,
+        tnom_k: device.temperature_k,
+        x_init: device.initial_state,
+        gate_coupling: device.gate_coupling,
+        relaxation_ms: device.state_relaxation_ms,
+        ..Default::default()
+    };
+    let (module_name, source) = generate_memory_verilog_a(
+        device.kind == tspice_domain::domain::DeviceKind::Memtransistor,
+        MemoryVerilogAFlavor::DriftStrukov,
+        &params,
+    )
+    .map_err(|error| DomainError::Unsupported(error.to_string()))?;
+
+    Ok(format!("// Модуль: {module_name}\n{source}"))
 }
 
 /// Подменяет LEVEL=54 (ngspice BSIM4) на LEVEL=14 для сквозного прогона в Micro-Cap 12 (A-6).

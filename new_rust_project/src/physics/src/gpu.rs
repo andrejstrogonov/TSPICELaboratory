@@ -221,6 +221,43 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+const WG_QUANTUM_CARRIERS_F64: &str = r#"
+@group(0) @binding(0) var<storage, read> params_u: array<u32>;
+@group(0) @binding(1) var<storage, read> params_f: array<f64>;
+@group(0) @binding(2) var<storage, read> sheet_densities: array<f64>;
+@group(0) @binding(3) var<storage, read> hole_equilibrium: array<f64>;
+@group(0) @binding(4) var<storage, read> wavefunctions: array<f64>;
+@group(0) @binding(5) var<storage, read_write> out: array<vec2<f64>>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let id = gid.x;
+    let columns = params_u[0];
+    let ny = params_u[1];
+    let nz = params_u[2];
+    let bands = params_u[3];
+    let total = columns * nz;
+    if (id >= total) { return; }
+
+    let iz = id % nz;
+    let column = id / nz;
+    var n_m3: f64 = 0.0;
+    for (var band = 0u; band < bands; band = band + 1u) {
+        let band_index = column * bands + band;
+        let chi = wavefunctions[band_index * nz + iz];
+        n_m3 += sheet_densities[band_index] * chi * chi;
+    }
+
+    n_m3 = max(n_m3, f64(1.0));
+    let ni_m3 = params_f[0] * 1e6;
+    let nd_m3 = params_f[1] * 1e6;
+    let na_m3 = params_f[2] * 1e6;
+    let p_m3 = max(min(ni_m3 * ni_m3 / n_m3, hole_equilibrium[id]), f64(1.0));
+    let rho = 1.602176634e-19 * (p_m3 - n_m3 + nd_m3 - na_m3);
+    out[id] = vec2<f64>(n_m3 * 1e-6, rho);
+}
+"#;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct GpuAdapterInfo {
     pub name: String,
@@ -860,6 +897,91 @@ impl GpuRuntime {
                 .collect(),
         )
     }
+
+    pub fn quantum_carrier_density_f64(
+        &self,
+        grid: &crate::quantum_poisson::PoissonStencilSystem,
+        sheet_densities_m2: &[f64],
+        wavefunctions: &[f64],
+        hole_equilibrium_m3: &[f64],
+        num_subbands: usize,
+        ni_cm3: f64,
+        nd_cm3: f64,
+        na_cm3: f64,
+    ) -> Option<(Vec<f64>, Vec<f64>)> {
+        let total = grid.total_nodes();
+        let expected_bands = grid.nx * grid.ny * num_subbands;
+        if !self.info.supports_f64
+            || total == 0
+            || hole_equilibrium_m3.len() != total
+            || sheet_densities_m2.len() != expected_bands
+            || wavefunctions.len() != expected_bands * grid.nz
+        {
+            return None;
+        }
+
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let params_u = [
+            (grid.nx * grid.ny) as u32,
+            grid.ny as u32,
+            grid.nz as u32,
+            num_subbands as u32,
+        ];
+        let params_f = [ni_cm3, nd_cm3, na_cm3];
+        let params_u_buf = self.storage_buffer("quantum-carrier-params-u", bytemuck_slice(&params_u));
+        let params_f_buf = self.storage_buffer("quantum-carrier-params-f", bytemuck_slice(&params_f));
+        let sheet_densities_buf = self.storage_buffer(
+            "quantum-carrier-sheet-densities",
+            bytemuck_slice(if sheet_densities_m2.is_empty() {
+                &[0.0]
+            } else {
+                sheet_densities_m2
+            }),
+        );
+        let hole_equilibrium_buf = self.storage_buffer(
+            "quantum-carrier-hole-equilibrium",
+            bytemuck_slice(hole_equilibrium_m3),
+        );
+        let wavefunctions_buf = self.storage_buffer(
+            "quantum-carrier-wavefunctions",
+            bytemuck_slice(if wavefunctions.is_empty() {
+                &[0.0]
+            } else {
+                wavefunctions
+            }),
+        );
+        let out_buf = self.create_buffer(
+            "quantum-carrier-out",
+            &vec![0u8; total * 16],
+            wgpu::BufferUsages::STORAGE,
+        );
+        self.run_kernel(
+            "quantum-carrier-density-f64",
+            WG_QUANTUM_CARRIERS_F64,
+            &[
+                (0, &params_u_buf),
+                (1, &params_f_buf),
+                (2, &sheet_densities_buf),
+                (3, &hole_equilibrium_buf),
+                (4, &wavefunctions_buf),
+                (5, &out_buf),
+            ],
+            5,
+            ((total + 63) / 64) as u32,
+        );
+        let bytes = self.read_buffer_bytes(&out_buf, total * 16);
+        let mut density = Vec::with_capacity(total);
+        let mut charge = Vec::with_capacity(total);
+        for pair in bytes.chunks_exact(16) {
+            density.push(f64::from_le_bytes([
+                pair[0], pair[1], pair[2], pair[3], pair[4], pair[5], pair[6], pair[7],
+            ]));
+            charge.push(f64::from_le_bytes([
+                pair[8], pair[9], pair[10], pair[11], pair[12], pair[13], pair[14], pair[15],
+            ]));
+        }
+        Some((density, charge))
+    }
 }
 
 fn estimate_vram_bytes(info: &wgpu::AdapterInfo, adapter: &wgpu::Adapter) -> u64 {
@@ -943,6 +1065,35 @@ impl crate::quantum_poisson::QuantumGpuAccelerator for WgpuQuantumAccelerator {
                 }
             },
         )
+    }
+
+    fn compute_carrier_density_fp64(
+        &self,
+        grid: &crate::quantum_poisson::PoissonStencilSystem,
+        sheet_densities_m2: &[f64],
+        wavefunctions: &[f64],
+        hole_equilibrium_m3: &[f64],
+        num_subbands: usize,
+        ni_cm3: f64,
+        nd_cm3: f64,
+        na_cm3: f64,
+    ) -> Result<(Vec<f64>, Vec<f64>), crate::quantum_poisson::QuantumSolverError> {
+        self.runtime
+            .quantum_carrier_density_f64(
+                grid,
+                sheet_densities_m2,
+                wavefunctions,
+                hole_equilibrium_m3,
+                num_subbands,
+                ni_cm3,
+                nd_cm3,
+                na_cm3,
+            )
+            .ok_or_else(|| {
+                crate::quantum_poisson::QuantumSolverError::InvalidGridDimensions(
+                    "GPU-ядро плотности Quantum-Poisson не смогло принять сетку".into(),
+                )
+            })
     }
 }
 
@@ -1083,6 +1234,63 @@ mod tests {
                     "gpu_sol={g} cpu_sol={c}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn quantum_carrier_density_kernel_matches_cpu_formula_when_gpu_available() {
+        let Some(gpu) = GpuRuntime::global().filter(|gpu| gpu.supports_f64()) else {
+            return;
+        };
+        use crate::quantum_poisson::PoissonStencilSystem;
+        let grid = PoissonStencilSystem {
+            nx: 2,
+            ny: 1,
+            nz: 3,
+            dx: 1.0,
+            dy: 1.0,
+            dz: 1.0,
+            eps_r: vec![11.7; 6],
+            dirichlet_mask: vec![false; 6],
+            dirichlet_values: vec![0.0; 6],
+            robin_mask: vec![false; 6],
+            robin_alpha: 0.0,
+            v_gate_eff: 0.0,
+        };
+        let sheet_densities = [2.0e16, 2.5e16, 3.0e16, 3.5e16];
+        let wavefunctions = [
+            1.0e5, 2.0e5, 3.0e5, 1.5e5, 2.5e5, 3.5e5, 1.2e5, 2.2e5, 3.2e5, 1.8e5,
+            2.8e5, 3.8e5,
+        ];
+        let hole_equilibrium = [1.0e20; 6];
+        let (density, charge) = gpu
+            .quantum_carrier_density_f64(
+                &grid,
+                &sheet_densities,
+                &wavefunctions,
+                &hole_equilibrium,
+                2,
+                1.0e10,
+                1.0e17,
+                1.0e17,
+            )
+            .expect("GPU carrier density kernel");
+        for id in 0..6 {
+            let column = id / grid.nz;
+            let mut n_m3 = 0.0;
+            for band in 0..2 {
+                let band_index = (column * 2 + band) * grid.nz + id % grid.nz;
+                n_m3 += sheet_densities[column * 2 + band] * wavefunctions[band_index].powi(2);
+            }
+            n_m3 = n_m3.max(1.0);
+            let expected_density = n_m3 * 1e-6;
+            let ni_m3 = 1.0e16;
+            let p_m3 = ((ni_m3 * ni_m3) / n_m3)
+                .min(hole_equilibrium[id])
+                .max(1.0);
+            let expected_charge = 1.602_176_634e-19 * (p_m3 - n_m3);
+            assert!((density[id] - expected_density).abs() <= expected_density * 1e-12);
+            assert!((charge[id] - expected_charge).abs() <= expected_charge.abs() * 1e-12);
         }
     }
 

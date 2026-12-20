@@ -258,6 +258,19 @@ pub trait QuantumGpuAccelerator {
         tol: f64,
         max_iters: usize,
     ) -> Result<(Vec<f64>, usize, f64), QuantumSolverError>;
+
+    /// Вычисляет концентрации носителей и плотность заряда для всей 3D-сетки.
+    fn compute_carrier_density_fp64(
+        &self,
+        grid: &PoissonStencilSystem,
+        sheet_densities_m2: &[f64],
+        wavefunctions: &[f64],
+        hole_equilibrium_m3: &[f64],
+        num_subbands: usize,
+        ni_cm3: f64,
+        nd_cm3: f64,
+        na_cm3: f64,
+    ) -> Result<(Vec<f64>, Vec<f64>), QuantumSolverError>;
 }
 
 /// Сетка, граничные условия и коэффициенты 5/7-точечного шаблона
@@ -863,7 +876,6 @@ pub fn solve_quantum_charge_distribution(
 
     let mut psi = system.dirichlet_values.clone();
     let mut n_cm3 = vec![params.ni_cm3; total];
-    let mut p_cm3 = vec![params.ni_cm3; total];
     let mut rho_c_m3 = vec![0.0; total];
 
     let vt = KB * params.temperature_k / Q_E;
@@ -884,18 +896,18 @@ pub fn solve_quantum_charge_distribution(
 
     let mut history = Vec::with_capacity(cfg.max_gummel_iters);
     let mut converged = false;
+    let columns = nx * ny;
+    let num_subbands = cfg.num_subbands.min(nz.saturating_sub(2));
 
     // 2. Внешний итерационный цикл Ньютона / Гуммеля
     for iter in 1..=cfg.max_gummel_iters {
         // Шаг 1 · Квантовая задача: 1D уравнение Шрёдингера по направлению конфайнмента Z
         // для каждого поперечного сечения (ix, iy)
+        let mut subband_energies_j = vec![0.0; columns * num_subbands];
+        let mut wavefunctions = vec![0.0; columns * num_subbands * nz];
         for ix in 0..nx {
-            let frac_x = ix as f64 / ((nx - 1) as f64);
-            // Квазиуровень Ферми электронов вдоль канала от истока к стоку
-            let v_fn = cfg.v_source + frac_x * (cfg.v_drain - cfg.v_source);
-            let fermi_level_j = -Q_E * v_fn;
-
             for iy in 0..ny {
+                let column = ix * ny + iy;
                 let mut psi_col = vec![0.0; nz];
                 for iz in 0..nz {
                     psi_col[iz] = psi[system.idx(ix, iy, iz)];
@@ -907,33 +919,74 @@ pub fn solve_quantum_charge_distribution(
                     params.m_eff_conf,
                     cfg.num_subbands,
                 );
-
-                // Заселение подзон по Fermi-Dirac и вычисление n(z) = Σ_i N_i |χ_i(z)|²
-                let mut n_col_m3 = vec![0.0; nz];
-                for (e_i, chi_i) in &subbands {
-                    let n_sheet = subband_sheet_density_fermi_dirac(
-                        *e_i,
-                        fermi_level_j,
-                        params.temperature_k,
-                        params.m_eff_dos,
-                        params.valley_degeneracy,
-                    );
+                for (band, (energy, chi)) in subbands.iter().take(num_subbands).enumerate() {
+                    subband_energies_j[column * num_subbands + band] = *energy;
                     for iz in 0..nz {
-                        n_col_m3[iz] += n_sheet * chi_i[iz] * chi_i[iz];
+                        wavefunctions[(column * num_subbands + band) * nz + iz] = chi[iz];
                     }
                 }
-
-                // Шаг 2 · Плотность заряда: p по закону действующих масс, ρ = q(p - n + N_D+ - N_A-)
+            }
+        }
+        let mut sheet_densities_m2 = vec![0.0; columns * num_subbands];
+        let mut hole_equilibrium_m3 = vec![0.0; total];
+        for ix in 0..nx {
+            let frac_x = ix as f64 / ((nx - 1) as f64);
+            let fermi_level_j =
+                -Q_E * (cfg.v_source + frac_x * (cfg.v_drain - cfg.v_source));
+            for iy in 0..ny {
+                let column = ix * ny + iy;
+                for band in 0..num_subbands {
+                    sheet_densities_m2[column * num_subbands + band] =
+                        subband_sheet_density_fermi_dirac(
+                            subband_energies_j[column * num_subbands + band],
+                            fermi_level_j,
+                            params.temperature_k,
+                            params.m_eff_dos,
+                            params.valley_degeneracy,
+                        );
+                }
                 for iz in 0..nz {
                     let id = system.idx(ix, iy, iz);
-                    let n_val_m3 = n_col_m3[iz].max(1.0);
-                    // С учётом локального изгиба зон
-                    let p_eq_m3 = ni_m3 * (-psi_col[iz] / vt).clamp(-35.0, 35.0).exp();
-                    let p_val_m3 = ((ni_m3 * ni_m3) / n_val_m3).min(p_eq_m3).max(1.0);
+                    hole_equilibrium_m3[id] =
+                        ni_m3 * (-psi[id] / vt).clamp(-35.0, 35.0).exp();
+                }
+            }
+        }
 
-                    n_cm3[id] = n_val_m3 * 1e-6;
-                    p_cm3[id] = p_val_m3 * 1e-6;
-                    rho_c_m3[id] = Q_E * (p_val_m3 - n_val_m3 + nd_m3 - na_m3);
+        // Шаг 2 · Плотность носителей и заряда параллельно по всей сетке на GPU.
+        if active_backend == ComputeBackend::CudaFp64 {
+            let accel = gpu.expect("GPU accelerator must exist when CudaFp64 is active");
+            let (density, charge) = accel.compute_carrier_density_fp64(
+                &system,
+                &sheet_densities_m2,
+                &wavefunctions,
+                &hole_equilibrium_m3,
+                num_subbands,
+                params.ni_cm3,
+                params.nd_cm3,
+                params.na_cm3,
+            )?;
+            n_cm3.copy_from_slice(&density);
+            rho_c_m3.copy_from_slice(&charge);
+        } else {
+            for ix in 0..nx {
+                for iy in 0..ny {
+                    let column = ix * ny + iy;
+                    for iz in 0..nz {
+                        let id = system.idx(ix, iy, iz);
+                        let mut n_val_m3 = 0.0;
+                        for band in 0..num_subbands {
+                            let column_band = column * num_subbands + band;
+                            let chi = wavefunctions[column_band * nz + iz];
+                            n_val_m3 += sheet_densities_m2[column_band] * chi * chi;
+                        }
+                        n_val_m3 = n_val_m3.max(1.0);
+                        let p_val_m3 = ((ni_m3 * ni_m3) / n_val_m3)
+                            .min(hole_equilibrium_m3[id])
+                            .max(1.0);
+                        n_cm3[id] = n_val_m3 * 1e-6;
+                        rho_c_m3[id] = Q_E * (p_val_m3 - n_val_m3 + nd_m3 - na_m3);
+                    }
                 }
             }
         }

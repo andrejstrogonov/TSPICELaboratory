@@ -4,7 +4,12 @@
 //! декодеры, PINN-функция потерь, гейты качества ВАХ, вычисление якобиана
 //! конечными разностями и warm start.
 
+use burn::backend::wgpu::WgpuDevice;
+use burn::tensor::{IndexingUpdateOp, TensorData};
 use serde_json::{json, Value};
+use std::sync::OnceLock;
+
+use crate::backend::{GpuIndexTensor, GpuTensor};
 
 // ============================================================================
 // Справочники и константы
@@ -454,6 +459,7 @@ struct Linear {
     out_dim: usize,
     weight: Vec<f32>, // [out_dim, in_dim]
     bias: Vec<f32>,   // [out_dim]
+    gpu_params: OnceLock<(GpuTensor<2>, GpuTensor<2>)>,
 }
 
 impl Linear {
@@ -467,6 +473,7 @@ impl Linear {
             out_dim,
             weight,
             bias: vec![0.0; out_dim],
+            gpu_params: OnceLock::new(),
         }
     }
 
@@ -541,6 +548,93 @@ fn dropout_batch(x: &mut [f32], rng: &mut Rng, p: f32) {
             *v = 0.0;
         }
     }
+}
+
+fn gpu_linear(
+    layer: &Linear,
+    input: GpuTensor<2>,
+    device: &WgpuDevice,
+) -> GpuTensor<2> {
+    let (weights, bias) = layer.gpu_params.get_or_init(|| {
+        let mut transposed = vec![0.0; layer.weight.len()];
+        for out_idx in 0..layer.out_dim {
+            for in_idx in 0..layer.in_dim {
+                transposed[in_idx * layer.out_dim + out_idx] =
+                    layer.weight[out_idx * layer.in_dim + in_idx];
+            }
+        }
+
+        (
+            GpuTensor::<2>::from_data(
+                TensorData::new(transposed, [layer.in_dim, layer.out_dim]),
+                device,
+            ),
+            GpuTensor::<2>::from_data(
+                TensorData::new(layer.bias.clone(), [1, layer.out_dim]),
+                device,
+            ),
+        )
+    });
+    input.matmul(weights.clone()) + bias.clone()
+}
+
+fn gpu_activation(input: GpuTensor<2>, activation: Activation) -> GpuTensor<2> {
+    match activation {
+        Activation::Silu => input.clone() * (1.0 / (1.0 + (-input).exp())),
+        Activation::Tanh => input.tanh(),
+    }
+}
+
+fn gpu_layer_norm(
+    input: GpuTensor<2>,
+    gamma: &[f32],
+    beta: &[f32],
+    eps: f32,
+    device: &WgpuDevice,
+) -> GpuTensor<2> {
+    let dim = gamma.len();
+    let mean = input.clone().mean_dim(1);
+    let centered = input - mean;
+    let variance = (centered.clone() * centered.clone()).mean_dim(1);
+    let normalized = centered / (variance + eps).sqrt();
+    let gamma = GpuTensor::<2>::from_data(
+        TensorData::new(gamma.to_vec(), [1, dim]),
+        device,
+    );
+    let beta = GpuTensor::<2>::from_data(
+        TensorData::new(beta.to_vec(), [1, dim]),
+        device,
+    );
+    normalized * gamma + beta
+}
+
+fn gpu_dropout(
+    input: GpuTensor<2>,
+    rng: &mut Option<&mut Rng>,
+    probability: f32,
+    device: &WgpuDevice,
+) -> GpuTensor<2> {
+    let Some(rng) = rng.as_deref_mut() else {
+        return input;
+    };
+    if probability <= 0.0 {
+        return input;
+    }
+
+    let [rows, cols] = input.dims();
+    let keep = 1.0 - probability.clamp(0.0, 0.99);
+    let scale = 1.0 / keep;
+    let mask = (0..rows * cols)
+        .map(|_| {
+            if rng.next_f64() < keep as f64 {
+                scale
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    input
+        * GpuTensor::<2>::from_data(TensorData::new(mask, [rows, cols]), device)
 }
 
 // ============================================================================
@@ -728,10 +822,206 @@ impl SemiconductorGnn {
     }
 
     pub fn backend_label(&self) -> String {
-        "Rust native GNN message-passing (CPU)".to_string()
+        "Burn/WGPU GNN message-passing".to_string()
     }
 
     fn forward_internal(
+        &self,
+        data: &GraphData,
+        mut dropout_rng: Option<&mut Rng>,
+    ) -> Result<GnnOutput, String> {
+        let n = data.num_nodes();
+        if n == 0 {
+            return Err("GNN: пустой граф".to_string());
+        }
+        if data.x.len() != n * data.node_dim {
+            return Err("GNN: некорректная длина матрицы признаков узлов".to_string());
+        }
+        if data.node_dim != self.config.node_in_dim {
+            return Err(format!(
+                "GNN: ожидалось {} признаков узла, получено {}",
+                self.config.node_in_dim, data.node_dim
+            ));
+        }
+        if data.edge_dim != self.config.edge_in_dim {
+            return Err(format!(
+                "GNN: ожидалось {} признаков ребра, получено {}",
+                self.config.edge_in_dim, data.edge_dim
+            ));
+        }
+        if data.u.len() != self.config.global_in_dim {
+            return Err(format!(
+                "GNN: ожидалось {} глобальных признаков, получено {}",
+                self.config.global_in_dim,
+                data.u.len()
+            ));
+        }
+        if data.edge_attr.len() != data.num_edges() * data.edge_dim {
+            return Err(format!(
+                "GNN: ожидалось {} признаков рёбер, получено {}",
+                data.num_edges() * data.edge_dim,
+                data.edge_attr.len()
+            ));
+        }
+        for edge in &data.edge_index {
+            if edge[0] >= n || edge[1] >= n {
+                return Err(format!(
+                    "GNN: ребро [{}, {}] выходит за пределы {} узлов",
+                    edge[0], edge[1], n
+                ));
+            }
+        }
+
+        let device = crate::backend::gpu_device();
+        let h_dim = self.config.hidden_dim;
+        let global_dim = self.config.global_in_dim;
+        let act = self.config.activation;
+        let nodes = GpuTensor::<2>::from_data(
+            TensorData::new(data.x.clone(), [n, data.node_dim]),
+            &device,
+        );
+        let global = GpuTensor::<2>::from_data(
+            TensorData::new(data.u.clone(), [1, global_dim]),
+            &device,
+        );
+        let global_nodes = global.clone().repeat_dim(0, n);
+
+        let mut h = gpu_linear(
+            &self.node_encoder_1,
+            GpuTensor::cat(vec![nodes, global_nodes.clone()], 1),
+            &device,
+        );
+        h = gpu_activation(h, act);
+        h = gpu_dropout(h, &mut dropout_rng, self.config.dropout, &device);
+        h = gpu_layer_norm(
+            h,
+            &self.encoder_norm_gamma,
+            &self.encoder_norm_beta,
+            1e-5,
+            &device,
+        );
+        h = gpu_activation(gpu_linear(&self.node_encoder_2, h, &device), act);
+
+        for layer in &self.layers {
+            let edge_count = data.num_edges();
+            let aggregate = if edge_count == 0 {
+                GpuTensor::<2>::zeros([n, h_dim], &device)
+            } else {
+                let src_indices = data
+                    .edge_index
+                    .iter()
+                    .map(|edge| {
+                        i32::try_from(edge[0])
+                            .map_err(|_| "GNN source node index exceeds GPU index range".to_string())
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let dst_indices = data
+                    .edge_index
+                    .iter()
+                    .map(|edge| {
+                        i32::try_from(edge[1])
+                            .map_err(|_| "GNN destination node index exceeds GPU index range".to_string())
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let src = GpuIndexTensor::from_data(
+                    TensorData::new(src_indices, [edge_count]),
+                    &device,
+                );
+                let dst = GpuIndexTensor::from_data(
+                    TensorData::new(dst_indices, [edge_count]),
+                    &device,
+                );
+                let edge_attr = GpuTensor::<2>::from_data(
+                    TensorData::new(data.edge_attr.clone(), [edge_count, data.edge_dim]),
+                    &device,
+                );
+                let global_edges = global.clone().repeat_dim(0, edge_count);
+                let msg_input = GpuTensor::cat(
+                    vec![
+                        h.clone().select(0, src),
+                        h.clone().select(0, dst.clone()),
+                        edge_attr,
+                        global_edges,
+                    ],
+                    1,
+                );
+                let messages = gpu_activation(
+                    gpu_linear(
+                        &layer.msg2,
+                        gpu_activation(gpu_linear(&layer.msg1, msg_input, &device), act),
+                        &device,
+                    ),
+                    act,
+                );
+                GpuTensor::<2>::zeros([n, h_dim], &device).select_assign(
+                    0,
+                    dst,
+                    messages,
+                    IndexingUpdateOp::Add,
+                )
+            };
+            let aggregate = gpu_dropout(
+                aggregate,
+                &mut dropout_rng,
+                self.config.dropout,
+                &device,
+            );
+            let update_input =
+                GpuTensor::cat(vec![h.clone(), aggregate, global_nodes.clone()], 1);
+            let update = gpu_linear(
+                &layer.upd2,
+                gpu_activation(gpu_linear(&layer.upd1, update_input, &device), act),
+                &device,
+            );
+            let update = gpu_dropout(update, &mut dropout_rng, self.config.dropout, &device);
+            h = gpu_layer_norm(
+                h + update,
+                &layer.norm_gamma,
+                &layer.norm_beta,
+                1e-5,
+                &device,
+            );
+        }
+
+        let node_fields = gpu_linear(
+            &self.field_head_2,
+            gpu_activation(gpu_linear(&self.field_head_1, h.clone(), &device), act),
+            &device,
+        )
+        .into_data()
+        .to_vec::<f32>()
+        .map_err(|error| format!("GNN GPU node-field readback failed: {error}"))?;
+
+        let attention = gpu_linear(
+            &self.attn_2,
+            gpu_linear(&self.attn_1, h.clone(), &device).tanh(),
+            &device,
+        );
+        let attention = ((-attention).exp() + 1.0).recip();
+        let pooled_attention =
+            (h.clone() * attention.clone()).sum_dim(0) / (attention.sum_dim(0) + 1e-8);
+        let graph_repr = GpuTensor::cat(vec![pooled_attention, h.mean_dim(0), global], 1);
+        let integral_hidden = gpu_activation(
+            gpu_linear(&self.integral_1, graph_repr, &device),
+            act,
+        );
+        let integral_hidden = gpu_activation(
+            gpu_linear(&self.integral_2, integral_hidden, &device),
+            act,
+        );
+        let integrals = gpu_linear(&self.integral_3, integral_hidden, &device)
+            .into_data()
+            .to_vec::<f32>()
+            .map_err(|error| format!("GNN GPU integral readback failed: {error}"))?;
+
+        Ok(GnnOutput {
+            node_fields,
+            integrals: [integrals[0], integrals[1], integrals[2], integrals[3]],
+        })
+    }
+
+    #[allow(dead_code)]
+    fn forward_cpu(
         &self,
         data: &GraphData,
         mut dropout_rng: Option<&mut Rng>,

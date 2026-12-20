@@ -9,7 +9,7 @@
 
 use serde_json::{json, Value};
 
-use crate::domain::DeviceKind;
+use tspice_domain::domain::DeviceKind;
 use crate::gpu::GpuAdapterInfo;
 use crate::system_scan::SystemScanReport;
 
@@ -414,7 +414,7 @@ pub struct QuantumExecutionPlan {
     pub use_gpu: bool,
     pub backend_label: &'static str,
     pub estimated_memory_mb: f64,
-    /// Порог числа узлов, начиная с которого GPU-путь выгоднее CPU для этой серии GPU.
+    /// Минимальное число узлов для Quantum-Poisson на поддерживаемом GPU.
     pub gpu_threshold_nodes: usize,
     pub scheme_label: String,
     pub reason: String,
@@ -506,9 +506,8 @@ fn shrink_quantum_grid(
 /// Правила:
 /// - многозатворные приборы (FinFET/GAA) считаются в 3D, остальные MOS — в 2D-сечении (x–z);
 /// - сетка уменьшается, если выходит за лимит узлов или бюджет доступной ОЗУ;
-/// - GPU wgpu FP64 выбирается только при поддержке `shader-f64`, достаточной VRAM
-///   и размере сетки не меньше порога для поколения (RTX 40 — 8k, RTX 30 — 12k узлов);
-///   на малых сетках накладные расходы обмена с GPU выше выигрыша, поэтому CPU быстрее.
+/// - GPU wgpu FP64 используется для всех размеров сетки, если адаптер поддерживает
+///   `shader-f64` и расчёт помещается в доступный бюджет VRAM.
 pub fn plan_quantum_execution(
     control: &ComputeControlReport,
     kind: DeviceKind,
@@ -542,16 +541,8 @@ pub fn plan_quantum_execution(
     let estimated_memory_mb = total_nodes as f64 * QUANTUM_BYTES_PER_NODE / (1024.0 * 1024.0);
     let estimated_memory_bytes = total_nodes as f64 * QUANTUM_BYTES_PER_NODE;
 
-    let fp64_gpu_ready = assessment.gpu_runtime_ready
-        && assessment.active_gpu_fp64
-        && control.should_use_gpu(CalculationKind::QuantumPoisson);
-    let gpu_threshold_nodes = if assessment.rtx40 || assessment.nvidia_series == Some(40) {
-        8_000
-    } else if assessment.rtx30 || assessment.nvidia_series == Some(30) {
-        12_000
-    } else {
-        20_000
-    };
+    let fp64_gpu_ready = assessment.gpu_runtime_ready && assessment.active_gpu_fp64;
+    let gpu_threshold_nodes = 1;
     let vram_budget_bytes = assessment.active_gpu_vram_gb.max(0.0)
         * 1024.0
         * 1024.0
@@ -600,7 +591,7 @@ pub fn plan_quantum_execution(
 
     let reason = if use_gpu {
         format!(
-            "Автосхема: {dimension_desc} для {}; {total_nodes} узлов (~{estimated_memory_mb:.2} МБ) ≥ порога GPU {gpu_threshold_nodes} узлов и ≤ бюджета VRAM {:.2} ГБ; выбрана GPU wgpu FP64 ({fp64_desc}). Ресурсы: {} физ./{} лог. ядер CPU, свободно {:.2} ГБ ОЗУ, {gpu_desc}. При OOM — автоматический откат на CPU (NFR-REL-03).{shrink_note}",
+            "GPU-first: {dimension_desc} для {}; GPU wgpu FP64 ({fp64_desc}) обрабатывает плотность носителей по узлам и пуассоновский оператор на сетке {total_nodes} узлов (~{estimated_memory_mb:.2} МБ); расчёт укладывается в бюджет VRAM {:.2} ГБ. Ресурсы: {} физ./{} лог. ядер CPU, свободно {:.2} ГБ ОЗУ, {gpu_desc}. При OOM — автоматический откат на CPU (NFR-REL-03).{shrink_note}",
             kind.as_str(),
             assessment.active_gpu_vram_gb * 0.5,
             assessment.physical_cores,
@@ -610,21 +601,17 @@ pub fn plan_quantum_execution(
     } else {
         let why = if !fp64_gpu_ready {
             if assessment.gpu_runtime_ready {
-                "FP64-путь GPU недоступен или не рекомендован управляющим модулем".to_string()
+                "адаптер GPU не поддерживает shader-f64".to_string()
             } else {
                 "GPU wgpu-адаптер недоступен".to_string()
             }
-        } else if total_nodes < gpu_threshold_nodes {
-            format!(
-                "сетка меньше порога GPU {gpu_threshold_nodes} узлов для данной серии — на CPU быстрее без накладных расходов обмена с GPU"
-            )
         } else if !fits_vram {
             format!(
                 "оценка памяти {estimated_memory_mb:.2} МБ превышает доступный бюджет VRAM {:.2} ГБ",
                 assessment.active_gpu_vram_gb * 0.5
             )
         } else {
-            "выбрана CPU-схема".to_string()
+            "GPU-first режим недоступен для этой конфигурации".to_string()
         };
         format!(
             "Автосхема: {dimension_desc} для {}; {backend_label}: {why}. Ресурсы: {} физ./{} лог. ядер CPU, свободно {:.2} ГБ ОЗУ, {gpu_desc} ({fp64_desc}).{shrink_note}",
@@ -1245,7 +1232,7 @@ mod tests {
     }
 
     #[test]
-    fn quantum_plan_chooses_2d_cpu_for_small_planar_grid_on_rtx40() {
+    fn quantum_plan_uses_gpu_for_small_planar_grid_on_rtx40() {
         let mut report = base_report();
         report.gpus.push(gpu_entry(
             "NVIDIA GeForce RTX 4070 Ti SUPER",
@@ -1262,14 +1249,10 @@ mod tests {
         assert_eq!(plan.dimension, "2d");
         assert_eq!(plan.grid_shape, (17, 1, 17));
         assert_eq!(plan.total_nodes, 289);
-        assert!(!plan.use_gpu, "малая 2D-сетка должна идти на CPU");
+        assert!(plan.use_gpu, "малую 2D-сетку также нужно считать на GPU");
         assert!(plan.scheme_label.contains("2D"));
-        assert!(plan.backend_label.contains("CPU"));
-        assert!(
-            plan.reason.contains("порога GPU"),
-            "reason was: {}",
-            plan.reason
-        );
+        assert!(plan.backend_label.contains("GPU"));
+        assert!(plan.reason.contains("GPU-first"), "reason was: {}", plan.reason);
         assert!(plan.reason.contains("RTX 40"), "reason was: {}", plan.reason);
     }
 
@@ -1292,7 +1275,7 @@ mod tests {
         assert_eq!(plan.grid_shape, (64, 16, 64));
         assert!(plan.use_gpu, "крупная 3D-сетка на RTX 40 должна идти на GPU FP64");
         assert!(plan.reason.contains("GPU wgpu FP64"));
-        assert!(plan.reason.contains("8000"));
+        assert!(plan.reason.contains("GPU-first"));
     }
 
     #[test]
@@ -1308,7 +1291,7 @@ mod tests {
         let control = build_compute_control(&report);
         let plan = control.plan_quantum(DeviceKind::Finfet, (64, 16, 64));
         assert!(!plan.use_gpu, "без shader-f64 FP64-расчёт должен идти на CPU");
-        assert!(plan.reason.contains("FP64-путь GPU недоступен"));
+        assert!(plan.reason.contains("не поддерживает shader-f64"));
 
         let mut low_mem = base_report();
         low_mem.memory.total_bytes = 32 * 1024 * 1024;

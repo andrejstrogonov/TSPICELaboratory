@@ -9,10 +9,10 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::domain::{DeviceKind, DomainError};
-use crate::geometry::{geometry_for_kind, DeviceGeometry};
+use tspice_domain::domain::{DeviceKind, DomainError};
+use tspice_domain::geometry::{geometry_for_kind, DeviceGeometry};
 use crate::gpu::{GpuRuntime, LatticeFieldParams as GpuLatticeParams};
-use crate::parquet::{read_parquet, write_parquet, ColumnData, ParquetTable};
+use tspice_domain::parquet::{read_parquet, write_parquet, ColumnData, ParquetTable};
 
 pub const MAX_LATTICE_SITES: usize = 250_000;
 

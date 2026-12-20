@@ -16,6 +16,10 @@ python = ["dep:pyo3", "dep:ndarray", "dep:numpy"]
 onnx = ["python", "dep:ort"]
 
 [dependencies]
+tspice_domain = { path = "../domain" }
+tspice_neural_gpu = { path = "../neural_gpu" }
+tspice_physics = { path = "../physics" }
+tspice_tech = { path = "../tech" }
 pyo3 = { version = "0.22", features = ["extension-module", "abi3-py38"], optional = true }
 ndarray = { version = "0.15", optional = true }
 numpy = { version = "0.22", optional = true }

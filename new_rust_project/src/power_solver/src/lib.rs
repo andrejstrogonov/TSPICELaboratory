@@ -12,28 +12,14 @@
 //! По умолчанию крейт собирается нативно (rlib) для автономного .exe
 //! (NFR-PORT-01). PyO3-мост включается фичей `python`.
 
-pub mod domain;
 pub mod engine;
-pub mod io;
-pub mod gpu;
-pub mod geometry;
-pub mod parquet;
-pub mod lattice;
-pub mod defects;
-pub mod system_scan;
-pub mod compute_control;
-pub mod neural;
-pub mod neural_gnn;
-
-pub mod fem;
-pub mod quantum_poisson;
-pub mod reduced_pde;
-pub mod memory_state;
-pub mod extraction;
-pub mod verification;
-pub mod gradient_comparison;
-pub mod hybrid_runtime;
-pub mod tech;
+pub use tspice_domain::{domain, geometry, io, parquet};
+pub use tspice_neural_gpu::{neural, neural_gnn};
+pub use tspice_physics::{
+    compute_control, defects, extraction, fem, gpu, gradient_comparison, hybrid_runtime, lattice,
+    memory_state, quantum_poisson, reduced_pde, system_scan, verification,
+};
+pub use tspice_tech::tech;
 
 #[cfg(feature = "python")]
 pub mod python_bridge;

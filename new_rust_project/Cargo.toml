@@ -19,5 +19,12 @@ tspice_solver = { path = "src/power_solver" }
 serde_json = "1.0"
 
 [workspace]
-members = ["src/power_solver", "src/ui"]
+members = [
+    "src/domain",
+    "src/neural_gpu",
+    "src/physics",
+    "src/power_solver",
+    "src/tech",
+    "src/ui",
+]
 resolver = "2"

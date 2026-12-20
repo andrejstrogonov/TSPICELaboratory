@@ -855,10 +855,20 @@ impl TspiceWorkbenchApp {
             plan.use_gpu,
         )
         .map_err(|e| e.to_string())?;
-        let mut metrics: BTreeMap<String, f64> = field.metrics.into_iter().collect();
+        let gpu_used = field.backend.to_ascii_lowercase().contains("gpu");
+        if plan.use_gpu && !gpu_used {
+            plan.use_gpu = false;
+            plan.backend_label = "CPU Rust Newton-CG";
+            plan.reason.push_str(" GPU-решатель перешёл на CPU; фактический backend указан в результатах.");
+        }
+        let mut metrics: BTreeMap<String, f64> = field
+            .metrics
+            .iter()
+            .map(|(key, value)| (key.clone(), *value))
+            .collect();
         metrics.insert("QUANTUM_NODES".into(), plan.total_nodes as f64);
         metrics.insert("QUANTUM_MODE_3D".into(), if plan.is_3d() { 1.0 } else { 0.0 });
-        metrics.insert("QUANTUM_AUTO_GPU".into(), if plan.use_gpu { 1.0 } else { 0.0 });
+        metrics.insert("QUANTUM_AUTO_GPU".into(), if gpu_used { 1.0 } else { 0.0 });
         self.metrics = metrics;
         self.lab_fields = LabFieldVolume::from_result(
             "quantum_electron_density",
@@ -4393,6 +4403,15 @@ struct LabDisplayLayer {
     z_lo: f32,
     z_hi: f32,
     color: egui::Color32,
+    footprints: Vec<LabFootprint>,
+}
+
+#[derive(Clone, Copy)]
+struct LabFootprint {
+    x_lo: f32,
+    x_hi: f32,
+    y_lo: f32,
+    y_hi: f32,
 }
 
 struct LabGeometryDisplay {
@@ -4472,6 +4491,7 @@ fn lab_geometry_display(geometry: &DeviceGeometry) -> LabGeometryDisplay {
             z_lo: lo,
             z_hi: hi,
             color: layer_role_color(&layer.role),
+            footprints: lab_layer_footprints(geometry, layer, max_xy, x_half, y_half),
         });
     }
     if !z_min.is_finite() || !z_max.is_finite() {
@@ -4485,6 +4505,96 @@ fn lab_geometry_display(geometry: &DeviceGeometry) -> LabGeometryDisplay {
         z_max,
         layers,
     }
+}
+
+fn lab_layer_footprints(
+    geometry: &DeviceGeometry,
+    layer: &tspice_solver::geometry::GeometryLayer,
+    max_xy: f32,
+    x_half: f32,
+    y_half: f32,
+) -> Vec<LabFootprint> {
+    let parameter = |key: &str, fallback: f32| {
+        geometry
+            .parameters
+            .get(key)
+            .copied()
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .map(|value| value as f32)
+            .unwrap_or(fallback)
+    };
+    let bounds = |x_center_nm: f32, x_size_nm: f32, y_center_nm: f32, y_size_nm: f32| {
+        let half_scale = (2.0 * max_xy).max(1e-6);
+        let x_center = x_center_nm / max_xy;
+        let y_center = y_center_nm / max_xy;
+        let x_radius = x_size_nm / half_scale;
+        let y_radius = y_size_nm / half_scale;
+        LabFootprint {
+            x_lo: (x_center - x_radius).clamp(-x_half, x_half),
+            x_hi: (x_center + x_radius).clamp(-x_half, x_half),
+            y_lo: (y_center - y_radius).clamp(-y_half, y_half),
+            y_hi: (y_center + y_radius).clamp(-y_half, y_half),
+        }
+    };
+    let [device_length_nm, device_width_nm, _] = geometry.bounding_box_nm.map(|v| v as f32);
+    let role = layer.role.as_str();
+    let kind = geometry.kind.as_str();
+
+    if role == "channel" {
+        let (width_nm, count, pitch_nm) = match kind {
+            "finfet" => {
+                let count = parameter("fin_count", 1.0).round().clamp(1.0, 16.0) as usize;
+                (
+                    parameter("fin_width_nm", device_width_nm * 0.1),
+                    count,
+                    parameter("fin_pitch_nm", device_width_nm / count as f32),
+                )
+            }
+            "gaa_nanosheet" => (parameter("sheet_width_nm", device_width_nm * 0.4), 1, 0.0),
+            "gaa_nanowire" => (parameter("wire_diameter_nm", device_width_nm * 0.2), 1, 0.0),
+            _ => (device_width_nm, 1, 0.0),
+        };
+        let channel_length =
+            parameter("channel_length_nm", device_length_nm).min(device_length_nm);
+        return (0..count)
+            .map(|index| {
+                let center_y = (index as f32 - (count - 1) as f32 * 0.5) * pitch_nm;
+                bounds(0.0, channel_length, center_y, width_nm)
+            })
+            .collect();
+    }
+
+    if matches!(role, "source_drain" | "source" | "drain") {
+        let contact_length = (device_length_nm * 0.2).max(1.0);
+        let x_offset = (device_length_nm - contact_length) * 0.5;
+        let left = bounds(-x_offset, contact_length, 0.0, device_width_nm);
+        let right = bounds(x_offset, contact_length, 0.0, device_width_nm);
+        return match role {
+            "source" => vec![left],
+            "drain" => vec![right],
+            _ => vec![left, right],
+        };
+    }
+
+    if matches!(role, "gate" | "gate_dielectric") {
+        let channel_width = match kind {
+            "finfet" => parameter("fin_width_nm", device_width_nm * 0.1),
+            "gaa_nanosheet" => parameter("sheet_width_nm", device_width_nm * 0.4),
+            "gaa_nanowire" => parameter("wire_diameter_nm", device_width_nm * 0.2),
+            _ => device_width_nm,
+        };
+        let gate_width = if channel_width < device_width_nm {
+            channel_width + 2.0 * parameter("tox_nm", 1.0)
+        } else {
+            device_width_nm
+        };
+        let gate_length =
+            parameter("gate_length_nm", parameter("channel_length_nm", device_length_nm))
+                .min(device_length_nm);
+        return vec![bounds(0.0, gate_length, 0.0, gate_width)];
+    }
+
+    vec![bounds(0.0, device_length_nm, 0.0, device_width_nm)]
 }
 
 #[derive(Clone, Copy)]
@@ -4510,6 +4620,63 @@ impl LabProjector {
 
 fn color_with_alpha(color: egui::Color32, alpha: u8) -> egui::Color32 {
     egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+}
+
+fn lab_grid_point(
+    display: &LabGeometryDisplay,
+    shape: [usize; 3],
+    ix: usize,
+    iy: usize,
+    iz: usize,
+) -> [f32; 3] {
+    let [nx, ny, nz] = shape;
+    let fx = if nx > 1 {
+        ix as f32 / (nx - 1) as f32
+    } else {
+        0.5
+    };
+    let fy = if ny > 1 {
+        iy as f32 / (ny - 1) as f32
+    } else {
+        0.5
+    };
+    let fz = if nz > 1 {
+        iz as f32 / (nz - 1) as f32
+    } else {
+        0.5
+    };
+    [
+        (fx - 0.5) * 2.0 * display.x_half,
+        (fy - 0.5) * 2.0 * display.y_half,
+        display.z_min + fz * (display.z_max - display.z_min),
+    ]
+}
+
+fn append_lab_field_quad(
+    mesh: &mut egui::Mesh,
+    projector: LabProjector,
+    field: &LabFieldVolume,
+    world: [[f32; 3]; 4],
+    values: [f64; 4],
+    span: f64,
+    alpha: u8,
+) -> f32 {
+    let mut depth = 0.0;
+    let base = mesh.vertices.len() as u32;
+    for (point, value) in world.into_iter().zip(values) {
+        let (pos, point_depth) = projector.project(point);
+        depth += point_depth;
+        let normalized =
+            ((field.display_value(value) - field.min_display) / span).clamp(0.0, 1.0) as f32;
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos,
+            uv: egui::epaint::WHITE_UV,
+            color: color_with_alpha(heat_color(normalized), alpha),
+        });
+    }
+    mesh.indices
+        .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    depth * 0.25
 }
 
 fn lab_3d_field_ui(
@@ -4572,45 +4739,47 @@ fn lab_3d_field_ui(
     };
 
     if view.show_layers {
-        let corners = [
-            [-display.x_half, -display.y_half],
-            [display.x_half, -display.y_half],
-            [display.x_half, display.y_half],
-            [-display.x_half, display.y_half],
-        ];
         let mut faces: Vec<(f32, [egui::Pos2; 4], egui::Color32, egui::Stroke)> = Vec::new();
         for layer in &display.layers {
             let lo = layer.z_lo;
             let hi = layer.z_hi;
-            let pts = [
-                [corners[0][0], corners[0][1], lo],
-                [corners[1][0], corners[1][1], lo],
-                [corners[2][0], corners[2][1], lo],
-                [corners[3][0], corners[3][1], lo],
-                [corners[0][0], corners[0][1], hi],
-                [corners[1][0], corners[1][1], hi],
-                [corners[2][0], corners[2][1], hi],
-                [corners[3][0], corners[3][1], hi],
-            ];
-            let faces_idx = [
-                [0, 1, 2, 3],
-                [4, 5, 6, 7],
-                [0, 1, 5, 4],
-                [1, 2, 6, 5],
-                [2, 3, 7, 6],
-                [3, 0, 4, 7],
-            ];
-            let fill = color_with_alpha(layer.color, 42);
-            let stroke = egui::Stroke::new(1.0_f32, color_with_alpha(layer.color, 210));
-            for idxs in faces_idx {
-                let mut poly = [egui::Pos2::ZERO; 4];
-                let mut depth = 0.0_f32;
-                for (k, &idx) in idxs.iter().enumerate() {
-                    let (pos, d) = projector.project(pts[idx]);
-                    poly[k] = pos;
-                    depth += d;
+            for footprint in &layer.footprints {
+                let corners = [
+                    [footprint.x_lo, footprint.y_lo],
+                    [footprint.x_hi, footprint.y_lo],
+                    [footprint.x_hi, footprint.y_hi],
+                    [footprint.x_lo, footprint.y_hi],
+                ];
+                let pts = [
+                    [corners[0][0], corners[0][1], lo],
+                    [corners[1][0], corners[1][1], lo],
+                    [corners[2][0], corners[2][1], lo],
+                    [corners[3][0], corners[3][1], lo],
+                    [corners[0][0], corners[0][1], hi],
+                    [corners[1][0], corners[1][1], hi],
+                    [corners[2][0], corners[2][1], hi],
+                    [corners[3][0], corners[3][1], hi],
+                ];
+                let faces_idx = [
+                    [0, 1, 2, 3],
+                    [4, 5, 6, 7],
+                    [0, 1, 5, 4],
+                    [1, 2, 6, 5],
+                    [2, 3, 7, 6],
+                    [3, 0, 4, 7],
+                ];
+                let fill = color_with_alpha(layer.color, 42);
+                let stroke = egui::Stroke::new(1.0_f32, color_with_alpha(layer.color, 210));
+                for idxs in faces_idx {
+                    let mut poly = [egui::Pos2::ZERO; 4];
+                    let mut depth = 0.0_f32;
+                    for (k, &idx) in idxs.iter().enumerate() {
+                        let (pos, d) = projector.project(pts[idx]);
+                        poly[k] = pos;
+                        depth += d;
+                    }
+                    faces.push((depth * 0.25, poly, fill, stroke));
                 }
-                faces.push((depth * 0.25, poly, fill, stroke));
             }
         }
         faces.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -4623,51 +4792,131 @@ fn lab_3d_field_ui(
     if view.show_field {
         if let Some(field) = selected_field {
             let [nx, ny, nz] = field.shape;
-            let total = field.total_nodes();
-            if total > 0 {
-                let stride = ((total + 5999) / 6000).max(1);
+            if nx > 1 && nz > 1 && ny > 0 {
                 let span = (field.max_display - field.min_display).max(1e-12);
-                let mut points: Vec<(egui::Pos2, f32, egui::Color32, f32)> = Vec::new();
-                for idx in (0..total).step_by(stride) {
-                    let ix = idx / (ny * nz);
-                    let rem = idx % (ny * nz);
-                    let iy = rem / nz;
-                    let iz = rem % nz;
-                    let fx = if nx > 1 { ix as f32 / (nx - 1) as f32 } else { 0.5 };
-                    let fy = if ny > 1 { iy as f32 / (ny - 1) as f32 } else { 0.5 };
-                    let fz = if nz > 1 { iz as f32 / (nz - 1) as f32 } else { 0.5 };
-                    let world = [
-                        (fx - 0.5) * 2.0 * display.x_half,
-                        (fy - 0.5) * 2.0 * display.y_half,
-                        display.z_min + fz * (display.z_max - display.z_min),
-                    ];
-                    let (pos, depth) = projector.project(world);
-                    let raw = field.values.get(idx).copied().unwrap_or(0.0);
-                    let t = ((field.display_value(raw) - field.min_display) / span).clamp(0.0, 1.0) as f32;
-                    let color = color_with_alpha(heat_color(t), if ny == 1 { 235 } else { 215 });
-                    let radius = if ny == 1 { 3.2 } else { 2.4 };
-                    points.push((pos, depth, color, radius));
-                }
-                points.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-                for (pos, _, color, radius) in points {
-                    painter.circle_filled(pos, radius, color);
-                }
+                let index = |ix: usize, iy: usize, iz: usize| (ix * ny + iy) * nz + iz;
+                let mut meshes: Vec<(f32, egui::Mesh)> = Vec::new();
                 if ny == 1 {
-                    let slice = [
-                        [-display.x_half, 0.0, display.z_min],
-                        [display.x_half, 0.0, display.z_min],
-                        [display.x_half, 0.0, display.z_max],
-                        [-display.x_half, 0.0, display.z_max],
-                    ];
-                    let poly: Vec<egui::Pos2> = slice
-                        .iter()
-                        .map(|p| projector.project(*p).0)
-                        .collect();
-                    painter.add(egui::Shape::convex_polygon(
-                        poly,
-                        egui::Color32::TRANSPARENT,
-                        egui::Stroke::new(1.2_f32, egui::Color32::from_rgba_unmultiplied(220, 235, 255, 150)),
-                    ));
+                    let cell_count = (nx - 1) * (nz - 1);
+                    let stride = ((cell_count as f32 / 6000.0).sqrt().ceil() as usize).max(1);
+                    let mut mesh = egui::Mesh::default();
+                    let mut depth = 0.0;
+                    let mut cells = 0;
+                    for ix in (0..nx - 1).step_by(stride) {
+                        let ix1 = (ix + stride).min(nx - 1);
+                        for iz in (0..nz - 1).step_by(stride) {
+                            let iz1 = (iz + stride).min(nz - 1);
+                            let world = [
+                                lab_grid_point(&display, field.shape, ix, 0, iz),
+                                lab_grid_point(&display, field.shape, ix1, 0, iz),
+                                lab_grid_point(&display, field.shape, ix1, 0, iz1),
+                                lab_grid_point(&display, field.shape, ix, 0, iz1),
+                            ];
+                            depth += append_lab_field_quad(
+                                &mut mesh,
+                                projector,
+                                field,
+                                world,
+                                [
+                                    field.values[index(ix, 0, iz)],
+                                    field.values[index(ix1, 0, iz)],
+                                    field.values[index(ix1, 0, iz1)],
+                                    field.values[index(ix, 0, iz1)],
+                                ],
+                                span,
+                                220,
+                            );
+                            cells += 1;
+                        }
+                    }
+                    if cells > 0 {
+                        meshes.push((depth / cells as f32, mesh));
+                    }
+                } else {
+                    let xy_stride = ((((nx - 1) * (ny - 1)) as f32 / 1200.0)
+                        .sqrt()
+                        .ceil() as usize)
+                        .max(1);
+                    for plane in 1..=3 {
+                        let iz = (plane * (nz - 1) / 4).max(1).min(nz - 2);
+                        let mut mesh = egui::Mesh::default();
+                        let mut depth = 0.0;
+                        let mut cells = 0;
+                        for ix in (0..nx - 1).step_by(xy_stride) {
+                            let ix1 = (ix + xy_stride).min(nx - 1);
+                            for iy in (0..ny - 1).step_by(xy_stride) {
+                                let iy1 = (iy + xy_stride).min(ny - 1);
+                                let world = [
+                                    lab_grid_point(&display, field.shape, ix, iy, iz),
+                                    lab_grid_point(&display, field.shape, ix1, iy, iz),
+                                    lab_grid_point(&display, field.shape, ix1, iy1, iz),
+                                    lab_grid_point(&display, field.shape, ix, iy1, iz),
+                                ];
+                                depth += append_lab_field_quad(
+                                    &mut mesh,
+                                    projector,
+                                    field,
+                                    world,
+                                    [
+                                        field.values[index(ix, iy, iz)],
+                                        field.values[index(ix1, iy, iz)],
+                                        field.values[index(ix1, iy1, iz)],
+                                        field.values[index(ix, iy1, iz)],
+                                    ],
+                                    span,
+                                    145,
+                                );
+                                cells += 1;
+                            }
+                        }
+                        if cells > 0 {
+                            meshes.push((depth / cells as f32, mesh));
+                        }
+                    }
+
+                    let iy = ny / 2;
+                    let xz_stride = ((((nx - 1) * (nz - 1)) as f32 / 2400.0)
+                        .sqrt()
+                        .ceil() as usize)
+                        .max(1);
+                    let mut mesh = egui::Mesh::default();
+                    let mut depth = 0.0;
+                    let mut cells = 0;
+                    for ix in (0..nx - 1).step_by(xz_stride) {
+                        let ix1 = (ix + xz_stride).min(nx - 1);
+                        for iz in (0..nz - 1).step_by(xz_stride) {
+                            let iz1 = (iz + xz_stride).min(nz - 1);
+                            let world = [
+                                lab_grid_point(&display, field.shape, ix, iy, iz),
+                                lab_grid_point(&display, field.shape, ix1, iy, iz),
+                                lab_grid_point(&display, field.shape, ix1, iy, iz1),
+                                lab_grid_point(&display, field.shape, ix, iy, iz1),
+                            ];
+                            depth += append_lab_field_quad(
+                                &mut mesh,
+                                projector,
+                                field,
+                                world,
+                                [
+                                    field.values[index(ix, iy, iz)],
+                                    field.values[index(ix1, iy, iz)],
+                                    field.values[index(ix1, iy, iz1)],
+                                    field.values[index(ix, iy, iz1)],
+                                ],
+                                span,
+                                185,
+                            );
+                            cells += 1;
+                        }
+                    }
+                    if cells > 0 {
+                        meshes.push((depth / cells as f32, mesh));
+                    }
+                }
+
+                meshes.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                for (_, mesh) in meshes {
+                    painter.add(egui::Shape::mesh(mesh));
                 }
             }
         }
@@ -4799,7 +5048,7 @@ fn lab_3d_field_ui(
     }
     ui.label(
         RichText::new(
-            "3D-модель строится по слоям встроенной геометрии прибора; поле накладывается на её объём (Z-ось сжата для видимости тонких слоёв).",
+            "Поле интерполируется между узлами расчётной сетки и отображается залитыми сечениями X-Z / X-Y; Z-ось модели сжата для видимости тонких слоёв.",
         )
         .small(),
     );
@@ -4856,6 +5105,106 @@ fn geometry_preview_ui(ui: &mut egui::Ui, geometry: &DeviceGeometry) {
                 ui.small(format!("• {note}"));
             }
         });
+}
+
+#[cfg(test)]
+mod lab_geometry_tests {
+    use super::*;
+
+    #[test]
+    fn finfet_model_uses_fin_width_and_separate_source_drain_regions() {
+        let geometry = geometry_for_kind(DeviceKind::Finfet);
+        let display = lab_geometry_display(&geometry);
+        let channel = display
+            .layers
+            .iter()
+            .find(|layer| layer.name == "fin_body")
+            .expect("FinFET channel");
+        let footprint = channel.footprints.first().expect("channel footprint");
+        let channel_width = footprint.y_hi - footprint.y_lo;
+        let device_width = display.y_half * 2.0;
+        assert!((channel_width / device_width - 0.1).abs() < 1e-4);
+
+        let source_drain = display
+            .layers
+            .iter()
+            .find(|layer| layer.name == "source_drain_epi")
+            .expect("source and drain layer");
+        assert_eq!(source_drain.footprints.len(), 2);
+        assert!(source_drain.footprints[0].x_hi < source_drain.footprints[1].x_lo);
+    }
+
+    #[test]
+    fn nanosheet_channels_are_narrower_than_the_device_body() {
+        let geometry = geometry_for_kind(DeviceKind::GaaNanosheet);
+        let display = lab_geometry_display(&geometry);
+        let channel = display
+            .layers
+            .iter()
+            .find(|layer| layer.name == "sheet_1")
+            .expect("nanosheet channel");
+        let footprint = channel.footprints.first().expect("channel footprint");
+        assert!((footprint.y_hi - footprint.y_lo) < display.y_half * 2.0);
+    }
+
+    #[test]
+    fn continuous_field_quad_interpolates_node_colors() {
+        let field = LabFieldVolume {
+            kind: "test".into(),
+            label: "field".into(),
+            unit: "V".into(),
+            description: String::new(),
+            backend: "CPU".into(),
+            values: vec![1.0, 2.0, 3.0, 4.0],
+            shape: [2, 1, 2],
+            log_scale: false,
+            min_display: 1.0,
+            max_display: 4.0,
+        };
+        let projector = LabProjector {
+            yaw: 0.0,
+            pitch: 0.0,
+            scale: 100.0,
+            center: egui::Pos2::ZERO,
+        };
+        let mut mesh = egui::Mesh::default();
+        let depth = append_lab_field_quad(
+            &mut mesh,
+            projector,
+            &field,
+            [[-0.5, 0.0, -0.5], [0.5, 0.0, -0.5], [0.5, 0.0, 0.5], [-0.5, 0.0, 0.5]],
+            [1.0, 2.0, 4.0, 3.0],
+            3.0,
+            220,
+        );
+        assert_eq!(mesh.vertices.len(), 4);
+        assert_eq!(mesh.indices, [0, 1, 2, 0, 2, 3]);
+        assert_ne!(mesh.vertices[0].color, mesh.vertices[2].color);
+        assert!(depth.is_finite());
+    }
+
+    #[test]
+    fn every_catalog_device_has_finite_three_dimensional_layer_bounds() {
+        for kind in DeviceKind::ALL {
+            let display = lab_geometry_display(&geometry_for_kind(kind));
+            assert!(!display.layers.is_empty(), "{}", kind.as_str());
+            for layer in display.layers {
+                assert!(!layer.footprints.is_empty(), "{}", layer.name);
+                for footprint in layer.footprints {
+                    assert!(
+                        footprint.x_lo.is_finite()
+                            && footprint.x_hi.is_finite()
+                            && footprint.y_lo.is_finite()
+                            && footprint.y_hi.is_finite()
+                            && footprint.x_lo <= footprint.x_hi
+                            && footprint.y_lo <= footprint.y_hi,
+                        "{}",
+                        layer.name
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn heat_color(t: f32) -> egui::Color32 {
@@ -5462,17 +5811,34 @@ mod tests {
     }
 
     #[test]
-    fn workbench_quantum_auto_scheme_computes_on_cpu_for_small_grid() {
+    fn workbench_quantum_auto_scheme_reports_the_selected_backend() {
         let mut app = TspiceWorkbenchApp::default();
+        app.grid = (8, 1, 8);
         app.run_quantum().expect("quantum auto solve");
         assert!(app.error.is_none(), "{:?}", app.error);
         let plan = app.quantum_plan.clone().expect("quantum plan");
         assert_eq!(plan.dimension, "2d");
-        assert!(!plan.use_gpu, "малая сетка должна считать на CPU");
-        assert!(plan.reason.contains("Автосхема"), "{}", plan.reason);
-        assert!(app.last_backend.contains("2D"), "{}", app.last_backend);
+        assert!(
+            plan.reason.contains("Автосхема") || plan.reason.contains("GPU-first"),
+            "{}",
+            plan.reason
+        );
+        assert!(
+            app.last_backend.contains("2D") || app.last_backend.contains("GPU"),
+            "{}",
+            app.last_backend
+        );
         assert!(app.metrics.get("QUANTUM_ITERATIONS").copied().unwrap_or(0.0) > 0.0);
+        assert_eq!(
+            app.metrics.get("QUANTUM_AUTO_GPU"),
+            Some(&(if plan.use_gpu { 1.0 } else { 0.0 }))
+        );
         assert_eq!(app.metrics.get("QUANTUM_MODE_3D"), Some(&0.0));
         assert!(!app.plots.is_empty());
+        let density = &app.lab_fields[0].values;
+        assert!(density.iter().all(|value| value.is_finite() && *value > 0.0));
+        if plan.use_gpu {
+            assert!(app.lab_fields[0].backend.contains("GPU"));
+        }
     }
 }
