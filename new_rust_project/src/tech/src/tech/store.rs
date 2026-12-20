@@ -15,19 +15,32 @@ use super::presets::{default_operations, extra_device_routes, process_recipes};
 macro_rules! material_fields {
     ($prefix:literal) => {
         concat!(
-            $prefix, "id, ",
-            $prefix, "slug, ",
-            $prefix, "name, ",
-            $prefix, "kind, ",
-            $prefix, "bandgap_ev, ",
-            $prefix, "epsilon_r, ",
-            $prefix, "electron_mobility_cm2_vs, ",
-            $prefix, "hole_mobility_cm2_vs, ",
-            $prefix, "thermal_conductivity_w_mk, ",
-            $prefix, "cte_ppm_k, ",
-            $prefix, "notes, ",
-            $prefix, "created_at, ",
-            $prefix, "updated_at"
+            $prefix,
+            "id, ",
+            $prefix,
+            "slug, ",
+            $prefix,
+            "name, ",
+            $prefix,
+            "kind, ",
+            $prefix,
+            "bandgap_ev, ",
+            $prefix,
+            "epsilon_r, ",
+            $prefix,
+            "electron_mobility_cm2_vs, ",
+            $prefix,
+            "hole_mobility_cm2_vs, ",
+            $prefix,
+            "thermal_conductivity_w_mk, ",
+            $prefix,
+            "cte_ppm_k, ",
+            $prefix,
+            "notes, ",
+            $prefix,
+            "created_at, ",
+            $prefix,
+            "updated_at"
         )
     };
 }
@@ -160,6 +173,17 @@ CREATE TABLE IF NOT EXISTS materials (
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS material_calibrations (
+    material_slug TEXT NOT NULL REFERENCES materials(slug) ON DELETE CASCADE,
+    property_key TEXT NOT NULL,
+    value REAL NOT NULL,
+    uncertainty REAL,
+    units TEXT NOT NULL,
+    method TEXT NOT NULL,
+    source TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (material_slug, property_key)
+);
 CREATE TABLE IF NOT EXISTS substrate_presets (
     id TEXT PRIMARY KEY,
     label TEXT NOT NULL,
@@ -251,6 +275,26 @@ pub struct TechStore {
     path: PathBuf,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct MaterialCalibration {
+    pub material_slug: String,
+    pub property_key: String,
+    pub value: f64,
+    pub uncertainty: Option<f64>,
+    pub units: String,
+    pub method: String,
+    pub source: String,
+    pub updated_at: i64,
+}
+
+pub trait MaterialCalibrationProvider {
+    fn calculate(
+        &self,
+        material_slug: &str,
+        structure_input: &str,
+    ) -> Result<Vec<MaterialCalibration>, TechError>;
+}
+
 impl TechStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, TechError> {
         let path = path.as_ref().to_path_buf();
@@ -285,9 +329,12 @@ impl TechStore {
 
     fn init_schema(&self) -> Result<(), TechError> {
         self.conn.execute_batch(SCHEMA)?;
-        self.conn.execute_batch(include_str!("../../../sql/materials_seed.sql"))?;
-        self.conn.execute_batch(include_str!("../../../sql/pdk_layers_seed.sql"))?;
-        self.conn.execute_batch(include_str!("../../../sql/substrate_presets_seed.sql"))?;
+        self.conn
+            .execute_batch(include_str!("../../../sql/materials_seed.sql"))?;
+        self.conn
+            .execute_batch(include_str!("../../../sql/pdk_layers_seed.sql"))?;
+        self.conn
+            .execute_batch(include_str!("../../../sql/substrate_presets_seed.sql"))?;
         self.ensure_column(
             "operations",
             "category",
@@ -311,7 +358,8 @@ impl TechStore {
             }
         }
         if !columns.iter().any(|c| c == column) {
-            self.conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {ddl}"))?;
+            self.conn
+                .execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {ddl}"))?;
         }
         Ok(())
     }
@@ -343,11 +391,7 @@ impl TechStore {
             .conn
             .query_row("SELECT COUNT(*) FROM routes", [], |r| r.get(0))?;
         if route_count == 0 {
-            let all_ops: Vec<i64> = self
-                .list_operations()?
-                .into_iter()
-                .map(|o| o.id)
-                .collect();
+            let all_ops: Vec<i64> = self.list_operations()?.into_iter().map(|o| o.id).collect();
             for preset in self
                 .list_substrate_presets()?
                 .into_iter()
@@ -551,6 +595,98 @@ impl TechStore {
         Ok(())
     }
 
+    pub fn save_material_calibration(
+        &self,
+        calibration: &MaterialCalibration,
+    ) -> Result<(), TechError> {
+        let fields = [
+            calibration.material_slug.trim(),
+            calibration.property_key.trim(),
+            calibration.units.trim(),
+            calibration.method.trim(),
+            calibration.source.trim(),
+        ];
+        if fields.iter().any(|field| field.is_empty())
+            || !calibration.value.is_finite()
+            || calibration
+                .uncertainty
+                .is_some_and(|uncertainty| !uncertainty.is_finite() || uncertainty < 0.0)
+        {
+            return Err(TechError::Validation(
+                "Некорректная калибровка материала".into(),
+            ));
+        }
+        self.conn.execute(
+            "INSERT INTO material_calibrations
+             (material_slug, property_key, value, uncertainty, units, method, source, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(material_slug, property_key) DO UPDATE SET
+               value=excluded.value, uncertainty=excluded.uncertainty,
+               units=excluded.units, method=excluded.method,
+               source=excluded.source, updated_at=excluded.updated_at",
+            params![
+                fields[0],
+                fields[1],
+                calibration.value,
+                calibration.uncertainty,
+                fields[2],
+                fields[3],
+                fields[4],
+                now_ts()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_material_calibrations(
+        &self,
+        material_slug: &str,
+    ) -> Result<Vec<MaterialCalibration>, TechError> {
+        let mut statement = self.conn.prepare(
+            "SELECT material_slug, property_key, value, uncertainty, units, method, source, updated_at
+             FROM material_calibrations WHERE material_slug = ?1 ORDER BY property_key",
+        )?;
+        let rows = statement.query_map(params![material_slug], |row| {
+            Ok(MaterialCalibration {
+                material_slug: row.get(0)?,
+                property_key: row.get(1)?,
+                value: row.get(2)?,
+                uncertainty: row.get(3)?,
+                units: row.get(4)?,
+                method: row.get(5)?,
+                source: row.get(6)?,
+                updated_at: row.get(7)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(TechError::from)
+    }
+
+    pub fn calibrate_material(
+        &self,
+        provider: &impl MaterialCalibrationProvider,
+        material_slug: &str,
+        structure_input: &str,
+    ) -> Result<Vec<MaterialCalibration>, TechError> {
+        if self.get_material_by_slug(material_slug)?.is_none() {
+            return Err(TechError::Validation(format!(
+                "Материал '{material_slug}' не найден"
+            )));
+        }
+        let calibrations = provider.calculate(material_slug, structure_input)?;
+        for calibration in &calibrations {
+            if calibration.material_slug.trim() != material_slug {
+                return Err(TechError::Validation(
+                    "Провайдер вернул калибровку для другого материала".into(),
+                ));
+            }
+        }
+        for calibration in &calibrations {
+            self.save_material_calibration(calibration)?;
+        }
+        Ok(calibrations)
+    }
+
     // ------------------------------------------------------------------
     // Пресеты подложек (CRUD)
     // ------------------------------------------------------------------
@@ -577,7 +713,10 @@ impl TechStore {
 
     fn validate_preset_input(&self, input: &SubstratePresetInput) -> Result<(), TechError> {
         input.validate()?;
-        if self.get_material_by_slug(input.material_slug.trim())?.is_none() {
+        if self
+            .get_material_by_slug(input.material_slug.trim())?
+            .is_none()
+        {
             return Err(TechError::Validation(format!(
                 "Материал подложки '{}' не найден",
                 input.material_slug
@@ -638,7 +777,9 @@ impl TechStore {
             ],
         )?;
         if changed == 0 {
-            return Err(TechError::Validation(format!("Пресет подложки '{id}' не найден")));
+            return Err(TechError::Validation(format!(
+                "Пресет подложки '{id}' не найден"
+            )));
         }
         self.get_substrate_preset(input.id.trim())?
             .ok_or_else(|| TechError::Database("пресет подложки не найден после обновления".into()))
@@ -649,7 +790,9 @@ impl TechStore {
             .conn
             .execute("DELETE FROM substrate_presets WHERE id = ?1", params![id])?;
         if changed == 0 {
-            return Err(TechError::Validation(format!("Пресет подложки '{id}' не найден")));
+            return Err(TechError::Validation(format!(
+                "Пресет подложки '{id}' не найден"
+            )));
         }
         Ok(())
     }
@@ -741,9 +884,9 @@ impl TechStore {
     // ------------------------------------------------------------------
 
     pub fn list_operations(&self) -> Result<Vec<Operation>, TechError> {
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT {OP_COLUMNS} FROM {OP_FROM} ORDER BY o.id"
-        ))?;
+        let mut stmt = self
+            .conn
+            .prepare(&format!("SELECT {OP_COLUMNS} FROM {OP_FROM} ORDER BY o.id"))?;
         let rows = stmt.query_map([], map_operation_row)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(TechError::from)
@@ -775,9 +918,7 @@ impl TechStore {
         input.validate()?;
         if let Some(mid) = input.material_id {
             if self.get_material(mid)?.is_none() {
-                return Err(TechError::Validation(format!(
-                    "Материал #{mid} не найден"
-                )));
+                return Err(TechError::Validation(format!("Материал #{mid} не найден")));
             }
         }
         Ok(())
@@ -810,7 +951,11 @@ impl TechStore {
         self.insert_operation_raw(input)
     }
 
-    pub fn update_operation(&self, id: i64, input: &OperationInput) -> Result<Operation, TechError> {
+    pub fn update_operation(
+        &self,
+        id: i64,
+        input: &OperationInput,
+    ) -> Result<Operation, TechError> {
         self.validate_material_ref(input)?;
         let changed = self.conn.execute(
             "UPDATE operations SET name=?1, category=?2, kind=?3, temperature_c=?4, duration_min=?5, dose_cm2=?6, energy_kev=?7, notes=?8, material_id=?9, updated_at=?10 WHERE id=?11",
@@ -951,7 +1096,10 @@ impl TechStore {
         Ok(())
     }
 
-    fn resolve_route_input(&self, input: &RouteInput) -> Result<(SubstratePreset, String), TechError> {
+    fn resolve_route_input(
+        &self,
+        input: &RouteInput,
+    ) -> Result<(SubstratePreset, String), TechError> {
         input.validate()?;
         let preset = self
             .get_substrate_preset(&input.substrate_size_id)?
@@ -1067,9 +1215,9 @@ impl TechStore {
 
     pub fn create_batch(&self, input: &BatchInput) -> Result<Batch, TechError> {
         input.validate()?;
-        let route = self
-            .get_route(input.route_id)?
-            .ok_or_else(|| TechError::Validation(format!("Маршрут #{} не найден", input.route_id)))?;
+        let route = self.get_route(input.route_id)?.ok_or_else(|| {
+            TechError::Validation(format!("Маршрут #{} не найден", input.route_id))
+        })?;
         let ts = now_ts();
         self.conn.execute(
             "INSERT INTO batches (lot, route_id, diameter_mm, wafer_count, substrate, status, created_at, updated_at)
@@ -1090,9 +1238,9 @@ impl TechStore {
 
     pub fn update_batch(&self, id: i64, input: &BatchInput) -> Result<Batch, TechError> {
         input.validate()?;
-        let route = self
-            .get_route(input.route_id)?
-            .ok_or_else(|| TechError::Validation(format!("Маршрут #{} не найден", input.route_id)))?;
+        let route = self.get_route(input.route_id)?.ok_or_else(|| {
+            TechError::Validation(format!("Маршрут #{} не найден", input.route_id))
+        })?;
         let changed = self.conn.execute(
             "UPDATE batches SET lot=?1, route_id=?2, diameter_mm=?3, wafer_count=?4, substrate=?5, updated_at=?6 WHERE id=?7",
             params![
@@ -1273,5 +1421,34 @@ impl TechStore {
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(TechError::from)
+    }
+}
+
+#[cfg(test)]
+mod calibration_tests {
+    use super::*;
+
+    #[test]
+    fn material_calibrations_are_upserted_and_retrievable() {
+        let store = TechStore::in_memory().unwrap();
+        let material_slug = store.list_materials().unwrap()[0].slug.clone();
+        let calibration = MaterialCalibration {
+            material_slug: material_slug.clone(),
+            property_key: "vacancy_migration_barrier".into(),
+            value: 0.82,
+            uncertainty: Some(0.03),
+            units: "eV".into(),
+            method: "MACE".into(),
+            source: "relaxed supercell run".into(),
+            updated_at: 0,
+        };
+        store.save_material_calibration(&calibration).unwrap();
+        let mut updated = calibration;
+        updated.value = 0.79;
+        store.save_material_calibration(&updated).unwrap();
+        let rows = store.list_material_calibrations(&material_slug).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].value, 0.79);
+        assert_eq!(rows[0].method, "MACE");
     }
 }

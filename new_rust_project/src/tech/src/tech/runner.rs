@@ -13,11 +13,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::export::build_model_artifacts;
+use super::model::TechError;
 use super::pdk::{generate_pdk_with_layers, pdk_summary, PdkTarget};
 use super::process::{
     sanitize_stem, simulate_element_with_presets, simulate_wafer_with_presets, WaferParams,
 };
-use super::model::TechError;
 use super::store::TechStore;
 
 /// Итог опциональной отправки джобы в Jenkins.
@@ -45,7 +45,11 @@ fn base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in input.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         out.push(TABLE[(b[0] >> 2) as usize] as char);
         out.push(TABLE[(((b[0] & 0x03) << 4) | (b[1] >> 4)) as usize] as char);
         out.push(if chunk.len() > 1 {
@@ -97,7 +101,10 @@ pub fn trigger_jenkins_build(
         .strip_prefix("http://")
         .ok_or_else(|| "поддерживается только http:// URL Jenkins".to_string())?;
     let (authority, base_path) = match without_scheme.find('/') {
-        Some(idx) => (&without_scheme[..idx], without_scheme[idx..].trim_end_matches('/')),
+        Some(idx) => (
+            &without_scheme[..idx],
+            without_scheme[idx..].trim_end_matches('/'),
+        ),
         None => (without_scheme, ""),
     };
     let host_for_header = authority.to_string();
@@ -163,7 +170,11 @@ pub fn trigger_jenkins_build(
     let queue_url = response
         .lines()
         .find(|l| l.to_ascii_lowercase().starts_with("location:"))
-        .map(|l| l.trim_start_matches(|c: char| !c.eq_ignore_ascii_case(&'l')).trim().to_string())
+        .map(|l| {
+            l.trim_start_matches(|c: char| !c.eq_ignore_ascii_case(&'l'))
+                .trim()
+                .to_string()
+        })
         .unwrap_or_else(|| format!("{raw_url}/job/{jenkins_job}"));
     Ok(JenkinsTrigger::Triggered(queue_url))
 }
@@ -221,7 +232,10 @@ pub fn execute_job(
             ("JOB_ID".to_string(), job.id.to_string()),
             ("BATCH_LOT".to_string(), batch.lot.clone()),
             ("ROUTE_NAME".to_string(), route.name.clone()),
-            ("DIAMETER_MM".to_string(), format!("{:.1}", batch.diameter_mm)),
+            (
+                "DIAMETER_MM".to_string(),
+                format!("{:.1}", batch.diameter_mm),
+            ),
             ("WAFER_COUNT".to_string(), batch.wafer_count.to_string()),
             ("DEVICE_KIND".to_string(), route.device_kind.clone()),
         ];
@@ -257,8 +271,7 @@ pub fn execute_job(
         )?;
         let materials = store.list_materials()?;
         let presets = store.list_substrate_presets()?;
-        let element =
-            simulate_element_with_presets(&route, &batch, &steps, &materials, &presets)?;
+        let element = simulate_element_with_presets(&route, &batch, &steps, &materials, &presets)?;
 
         let total = element.steps.len();
         for step in &element.steps {
@@ -300,7 +313,11 @@ pub fn execute_job(
             ),
         )?;
 
-        store.append_log(job_id, "INFO", "Расчёт по всей пластине (раскрой, CP-карта, выход)…")?;
+        store.append_log(
+            job_id,
+            "INFO",
+            "Расчёт по всей пластине (раскрой, CP-карта, выход)…",
+        )?;
         let wafer_params = WaferParams::for_device(&element.device, batch.diameter_mm);
         let wafer = simulate_wafer_with_presets(
             &route,
@@ -327,7 +344,11 @@ pub fn execute_job(
         )?;
 
         let device = &element.device;
-        store.append_log(job_id, "INFO", "Генерация Verilog-A и SPICE для готового транзистора…")?;
+        store.append_log(
+            job_id,
+            "INFO",
+            "Генерация Verilog-A и SPICE для готового транзистора…",
+        )?;
         let artifacts = build_model_artifacts(device)?;
         store.append_log(job_id, "INFO", "Синтаксическая проверка Verilog-A: OK")?;
         store.append_log(job_id, "INFO", "Синтаксическая проверка SPICE: OK")?;
@@ -386,12 +407,7 @@ pub fn execute_job(
             let manifest = bundle
                 .files
                 .iter()
-                .map(|f| {
-                    format!(
-                        "===== {} =====\n{}\n",
-                        f.path, f.content
-                    )
-                })
+                .map(|f| format!("===== {} =====\n{}\n", f.path, f.content))
                 .collect::<Vec<_>>()
                 .join("\n");
             let manifest_path = artifacts_dir.join(format!("{stem}_{}.txt", bundle.directory));

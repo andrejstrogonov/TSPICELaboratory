@@ -51,7 +51,9 @@ impl MaterialInput {
     pub fn validate(&self) -> Result<(), TechError> {
         let slug = self.slug.trim();
         if slug.is_empty() {
-            return Err(TechError::Validation("Slug материала не должен быть пустым".into()));
+            return Err(TechError::Validation(
+                "Slug материала не должен быть пустым".into(),
+            ));
         }
         if !slug
             .chars()
@@ -62,7 +64,9 @@ impl MaterialInput {
             )));
         }
         if self.name.trim().is_empty() {
-            return Err(TechError::Validation("Имя материала не должно быть пустым".into()));
+            return Err(TechError::Validation(
+                "Имя материала не должно быть пустым".into(),
+            ));
         }
         if !MATERIAL_KINDS.contains(&self.kind.as_str()) {
             return Err(TechError::Validation(format!(

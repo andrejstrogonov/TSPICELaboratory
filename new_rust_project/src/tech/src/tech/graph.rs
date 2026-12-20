@@ -11,9 +11,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::materials::Material;
-use super::model::{
-    Artifact, Batch, Job, JobLog, Operation, Route, TechError,
-};
+use super::model::{Artifact, Batch, Job, JobLog, Operation, Route, TechError};
 use super::store::TechStore;
 
 pub type NodeId = usize;
@@ -464,7 +462,9 @@ impl TechGraph {
             .out_edges(route_node, Some(EdgeKind::RouteStep))
             .into_iter()
             .filter_map(|e| match self.node(e.to).map(|n| &n.node) {
-                Some(ModelNode::Operation(op)) => Some((e.position.unwrap_or(i64::MAX), op.clone())),
+                Some(ModelNode::Operation(op)) => {
+                    Some((e.position.unwrap_or(i64::MAX), op.clone()))
+                }
                 _ => None,
             })
             .collect();

@@ -4,8 +4,8 @@
 //! модуль и SPICE `.SUBCKT`. Для мемристивных приборов Verilog-A берётся из
 //! `verification::generate_memory_verilog_a_for_device` (A-6), SPICE — поведенческий subckt.
 
-use tspice_domain::domain::{Device, DeviceKind, EPSILON_0, BOLTZMANN, ELECTRON_CHARGE};
 use super::model::TechError;
+use tspice_domain::domain::{Device, DeviceKind, BOLTZMANN, ELECTRON_CHARGE, EPSILON_0};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelArtifacts {
@@ -30,7 +30,12 @@ fn sanitize_ident(raw: &str) -> String {
     } else {
         trimmed
     };
-    if ident.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(true) {
+    if ident
+        .chars()
+        .next()
+        .map(|c| c.is_ascii_digit())
+        .unwrap_or(true)
+    {
         ident = format!("d_{ident}");
     }
     ident
@@ -74,8 +79,9 @@ fn derive(device: &Device) -> Result<DerivedParams, TechError> {
     let n_m3 = (device.doping_cm3 * 1e6).max(1.0);
     let ni_m3 = (device.ni_cm3 * 1e6).max(1.0);
     let phi_f = vt * (n_m3 / ni_m3).max(1.0).ln();
-    let qb = (2.0 * ELECTRON_CHARGE * EPSILON_0 * device.epsilon_r * n_m3 * (2.0 * phi_f).max(1e-6))
-        .sqrt();
+    let qb =
+        (2.0 * ELECTRON_CHARGE * EPSILON_0 * device.epsilon_r * n_m3 * (2.0 * phi_f).max(1e-6))
+            .sqrt();
     let vth_raw = device.v_fb + 2.0 * phi_f + qb / cox;
     let vth = if vth_raw.is_finite() {
         vth_raw.clamp(0.01, 2.0)
@@ -316,7 +322,10 @@ Bbs b s I = GL * V(b,s) + 0.0 * V(d,s)
 }
 
 /// SPICE `.SUBCKT` для мемристивных приборов.
-pub fn generate_memory_spice_subckt(device: &Device, subckt_name: &str) -> Result<String, TechError> {
+pub fn generate_memory_spice_subckt(
+    device: &Device,
+    subckt_name: &str,
+) -> Result<String, TechError> {
     let p = derive(device)?;
     let sub = sanitize_ident(subckt_name);
     let ron = num(device.low_resistance_ohm, "RON")?;
@@ -504,7 +513,9 @@ pub fn validate_verilog_a(source: &str) -> Result<(), TechError> {
         )));
     }
     if count("analog") == 0 {
-        return Err(TechError::Artifact("Verilog-A: отсутствует analog block".into()));
+        return Err(TechError::Artifact(
+            "Verilog-A: отсутствует analog block".into(),
+        ));
     }
     if !clean.contains("disciplines.vams") {
         return Err(TechError::Artifact(

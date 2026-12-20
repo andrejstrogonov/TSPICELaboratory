@@ -9,17 +9,16 @@ pub struct Grid3D {
 }
 
 impl Grid3D {
-    pub fn new(
-        shape: [usize; 3],
-        origin_m: [f64; 3],
-        spacing_m: [f64; 3],
-    ) -> Result<Self, String> {
+    pub fn new(shape: [usize; 3], origin_m: [f64; 3], spacing_m: [f64; 3]) -> Result<Self, String> {
         if shape.iter().any(|size| *size < 2)
             || origin_m.iter().any(|value| !value.is_finite())
             || spacing_m
                 .iter()
                 .any(|value| !value.is_finite() || *value <= 0.0)
-            || shape.iter().try_fold(1usize, |count, size| count.checked_mul(*size)).is_none()
+            || shape
+                .iter()
+                .try_fold(1usize, |count, size| count.checked_mul(*size))
+                .is_none()
         {
             return Err("Некорректная равномерная 3D-сетка".into());
         }
@@ -167,7 +166,11 @@ impl SparseFieldLevelSet {
                 }
             }
         }
-        while let Some(QueueEntry { distance: value, index }) = queue.pop() {
+        while let Some(QueueEntry {
+            distance: value,
+            index,
+        }) = queue.pop()
+        {
             if accepted[index] || value > distance[index] {
                 continue;
             }
@@ -196,8 +199,13 @@ impl SparseFieldLevelSet {
             .zip(sign)
             .map(|(distance, sign)| distance * sign)
             .collect();
-        let band_width_m =
-            self.band_width_cells as f64 * self.grid.spacing_m.iter().copied().fold(f64::INFINITY, f64::min);
+        let band_width_m = self.band_width_cells as f64
+            * self
+                .grid
+                .spacing_m
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min);
         self.active_indices = self
             .signed_distance_m
             .iter()
@@ -222,14 +230,20 @@ impl SparseFieldLevelSet {
         let max_velocity = normal_velocity_m_s
             .iter()
             .fold(0.0f64, |maximum, value| maximum.max(value.abs()));
-        let min_spacing = self.grid.spacing_m.iter().copied().fold(f64::INFINITY, f64::min);
+        let min_spacing = self
+            .grid
+            .spacing_m
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
         if max_velocity * time_step_s > 0.45 * min_spacing {
             return Err("Нарушено CFL-ограничение sparse-field level set".into());
         }
 
         let previous = self.signed_distance_m.clone();
         for &index in &self.active_indices {
-            let gradient = godunov_gradient(&self.grid, &previous, index, normal_velocity_m_s[index]);
+            let gradient =
+                godunov_gradient(&self.grid, &previous, index, normal_velocity_m_s[index]);
             self.signed_distance_m[index] =
                 previous[index] - time_step_s * normal_velocity_m_s[index] * gradient;
         }
@@ -404,15 +418,16 @@ impl SurfaceKinetics {
         const KB_EV_K: f64 = 8.617_333_262_145e-5;
         let mut next = coverage.to_vec();
         let mut derivative = vec![0.0; coverage.len()];
-        let substeps = ((time_step_s * self
-            .reactions
-            .iter()
-            .map(|reaction| {
-                reaction.desorption_rate_s
-                    + reaction.surface_reaction_rate_s
-                        * (-reaction.reaction_activation_ev / (KB_EV_K * temperature_k)).exp()
-            })
-            .fold(0.0f64, f64::max)
+        let substeps = ((time_step_s
+            * self
+                .reactions
+                .iter()
+                .map(|reaction| {
+                    reaction.desorption_rate_s
+                        + reaction.surface_reaction_rate_s
+                            * (-reaction.reaction_activation_ev / (KB_EV_K * temperature_k)).exp()
+                })
+                .fold(0.0f64, f64::max)
             / 0.2)
             .ceil() as usize)
             .clamp(1, 10_000);
@@ -421,9 +436,8 @@ impl SurfaceKinetics {
             let vacant = (1.0 - next.iter().sum::<f64>()).max(0.0);
             for index in 0..next.len() {
                 let reaction = self.reactions[index];
-                let adsorption = reaction.adsorption_rate_pa_s
-                    * partial_pressures_pa[index]
-                    * vacant;
+                let adsorption =
+                    reaction.adsorption_rate_pa_s * partial_pressures_pa[index] * vacant;
                 let desorption = reaction.desorption_rate_s
                     * (-reaction.desorption_activation_ev / (KB_EV_K * temperature_k)).exp()
                     * next[index];
@@ -477,7 +491,7 @@ mod tests {
             .iter()
             .all(|value| value.is_finite()));
         level_set
-            .advance_sparse_field(&vec![-1e-9; grid.len()], 1e-2)
+            .advance_sparse_field(&vec![-1e-9; grid.len()], 0.4)
             .unwrap();
         assert!(level_set.volume_m3() < volume_before);
     }
@@ -496,7 +510,9 @@ mod tests {
                 2
             ],
         };
-        let next = kinetics.advance(&[0.1, 0.1], &[1.0, 1.0], 300.0, 0.1).unwrap();
+        let next = kinetics
+            .advance(&[0.1, 0.1], &[1.0, 1.0], 300.0, 0.1)
+            .unwrap();
         assert!(next.iter().sum::<f64>() > 0.2);
         assert!(next.iter().sum::<f64>() <= 1.0);
     }

@@ -133,10 +133,8 @@ pub fn solve_thermoelasticity_tet(
             for column in 0..12 {
                 for a in 0..6 {
                     for b in 0..6 {
-                        stiffness[row][column] += b_matrix[a][row]
-                            * elasticity[a][b]
-                            * b_matrix[b][column]
-                            * volume_m3;
+                        stiffness[row][column] +=
+                            b_matrix[a][row] * elasticity[a][b] * b_matrix[b][column] * volume_m3;
                     }
                 }
             }
@@ -145,25 +143,18 @@ pub fn solve_thermoelasticity_tet(
         for row in 0..12 {
             for a in 0..6 {
                 for b in 0..6 {
-                    local_force[row] += b_matrix[a][row]
-                        * elasticity[a][b]
-                        * eigenstrain[b]
-                        * volume_m3;
+                    local_force[row] +=
+                        b_matrix[a][row] * elasticity[a][b] * eigenstrain[b] * volume_m3;
                 }
             }
         }
-        let local_dofs: [usize; 12] = std::array::from_fn(|local| {
-            tetrahedron[local / 3] * 3 + local % 3
-        });
+        let local_dofs: [usize; 12] =
+            std::array::from_fn(|local| tetrahedron[local / 3] * 3 + local % 3);
         for row in 0..12 {
             rhs[local_dofs[row]] += local_force[row];
             for column in 0..12 {
                 if stiffness[row][column] != 0.0 {
-                    triplets.push((
-                        local_dofs[row],
-                        local_dofs[column],
-                        stiffness[row][column],
-                    ));
+                    triplets.push((local_dofs[row], local_dofs[column], stiffness[row][column]));
                 }
             }
         }
@@ -216,8 +207,12 @@ pub fn solve_thermoelasticity_tet(
         }
     }
     let constrained = CsrMatrix::from_triplets(dofs, dofs, &constrained_triplets);
-    let (solution, cg_iterations, relative_residual, _) =
-        conjugate_gradient(&constrained, &modified_rhs, relative_tolerance, max_iterations)?;
+    let (solution, cg_iterations, relative_residual, _) = conjugate_gradient(
+        &constrained,
+        &modified_rhs,
+        relative_tolerance,
+        max_iterations,
+    )?;
     let displacement_m: Vec<[f64; 3]> = solution
         .chunks_exact(3)
         .map(|values| [values[0], values[1], values[2]])
@@ -260,10 +255,11 @@ pub fn solve_thermoelasticity_tet(
                     *shear *= scale;
                 }
                 (equivalent - yield_stress)
-                    / (3.0 * shear_modulus(
-                        effective_modulus(material, time_step_s),
-                        material.poisson_ratio,
-                    ))
+                    / (3.0
+                        * shear_modulus(
+                            effective_modulus(material, time_step_s),
+                            material.poisson_ratio,
+                        ))
             } else {
                 0.0
             }
@@ -325,8 +321,7 @@ fn shape_gradients(
     let mut jacobian = [[0.0; 3]; 3];
     for column in 0..3 {
         for row in 0..3 {
-            jacobian[row][column] =
-                mesh.nodes[tetrahedron[column + 1]][row] - origin[row];
+            jacobian[row][column] = mesh.nodes[tetrahedron[column + 1]][row] - origin[row];
         }
     }
     let determinant = determinant3(jacobian);
@@ -351,8 +346,7 @@ fn tetra_volume(mesh: &TetrahedralMesh, tetrahedron: [usize; 4]) -> Result<f64, 
     let mut jacobian = [[0.0; 3]; 3];
     for column in 0..3 {
         for row in 0..3 {
-            jacobian[row][column] =
-                mesh.nodes[tetrahedron[column + 1]][row] - origin[row];
+            jacobian[row][column] = mesh.nodes[tetrahedron[column + 1]][row] - origin[row];
         }
     }
     let volume = determinant3(jacobian).abs() / 6.0;

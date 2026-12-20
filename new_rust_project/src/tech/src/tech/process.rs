@@ -12,16 +12,20 @@ use std::sync::OnceLock;
 use tspice_domain::domain::{Device, DeviceKind};
 
 use super::materials::Material;
-use super::store::TechStore;
-use super::model::{Batch, Route, RouteStep, TechError};
 use super::model::SubstratePreset;
+use super::model::{Batch, Route, RouteStep, TechError};
 use super::presets::default_substrate_presets;
+use super::store::TechStore;
 
 fn find_material<'a>(materials: &'a [Material], slug: &str) -> Option<&'a Material> {
     materials.iter().find(|m| m.slug == slug)
 }
 
-fn substrate_material(route: &Route, materials: &[Material], presets: &[SubstratePreset]) -> Material {
+fn substrate_material(
+    route: &Route,
+    materials: &[Material],
+    presets: &[SubstratePreset],
+) -> Material {
     let slug = presets
         .iter()
         .find(|p| p.id == route.substrate_size_id)
@@ -67,15 +71,18 @@ pub(crate) fn base_device(
     device
         .geometry
         .insert("substrate_material_id".into(), substrate.id as f64);
-    device
-        .geometry
-        .insert("substrate_thermal_k".into(), substrate.thermal_conductivity_w_mk);
+    device.geometry.insert(
+        "substrate_thermal_k".into(),
+        substrate.thermal_conductivity_w_mk,
+    );
     device
         .geometry
         .insert("substrate_bandgap_ev".into(), substrate.bandgap_ev);
 
     // Меньшие подложки = более старые/крупные техпроцессы.
-    let scale = (300.0 / batch.diameter_mm.max(10.0)).powf(0.5).clamp(0.35, 4.0);
+    let scale = (300.0 / batch.diameter_mm.max(10.0))
+        .powf(0.5)
+        .clamp(0.35, 4.0);
     let base_length_um = match kind {
         DeviceKind::PlanarMosfet => 0.5,
         DeviceKind::FdSoi => 0.05,
@@ -95,17 +102,27 @@ pub(crate) fn base_device(
     device.nd_cm3 = device.doping_cm3;
     device.na_cm3 = 1e17 / scale.sqrt();
     if kind == DeviceKind::Finfet {
-        device.geometry.insert("fin_width_nm".into(), (8.0 * scale).max(2.0));
-        device.geometry.insert("fin_height_nm".into(), (40.0 * scale).max(5.0));
+        device
+            .geometry
+            .insert("fin_width_nm".into(), (8.0 * scale).max(2.0));
+        device
+            .geometry
+            .insert("fin_height_nm".into(), (40.0 * scale).max(5.0));
         device.geometry.insert("fin_count".into(), 2.0);
     }
     if kind == DeviceKind::GaaNanosheet {
-        device.geometry.insert("sheet_thickness_nm".into(), (8.0 * scale).max(2.0));
-        device.geometry.insert("sheet_width_nm".into(), (40.0 * scale).max(5.0));
+        device
+            .geometry
+            .insert("sheet_thickness_nm".into(), (8.0 * scale).max(2.0));
+        device
+            .geometry
+            .insert("sheet_width_nm".into(), (40.0 * scale).max(5.0));
         device.geometry.insert("sheet_count".into(), 3.0);
     }
     if kind == DeviceKind::GaaNanowire {
-        device.geometry.insert("wire_diameter_nm".into(), (10.0 * scale).max(2.0));
+        device
+            .geometry
+            .insert("wire_diameter_nm".into(), (10.0 * scale).max(2.0));
         device.geometry.insert("wire_count".into(), 3.0);
     }
     if kind == DeviceKind::FdSoi {
@@ -118,7 +135,13 @@ pub(crate) fn base_device(
 pub(crate) fn sanitize_stem(raw: &str) -> String {
     let mut out: String = raw
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
         .collect();
     while out.contains("__") {
         out = out.replace("__", "_");
@@ -306,7 +329,10 @@ fn apply_physical_step(
         }
         "hf_dip" => {
             device.tox_nm = (device.tox_nm * 0.9).clamp(0.4, 200.0);
-            format!("HF dip: снят естественный оксид, Tox → {:.3} нм", device.tox_nm)
+            format!(
+                "HF dip: снят естественный оксид, Tox → {:.3} нм",
+                device.tox_nm
+            )
         }
         // 2. Термические процессы и осаждение
         "oxidation" => {
@@ -321,7 +347,10 @@ fn apply_physical_step(
             let growth = 1.0 + (op.duration_min / 150.0) * (0.5 + temp_factor);
             device.body_thickness_nm = (device.body_thickness_nm * growth).clamp(1.0, 500.0);
             device.epsilon_r_ox = (device.epsilon_r_ox * 1.02).clamp(3.9, 25.0);
-            format!("CVD/PECVD: диэлектрик, Tbody → {:.1} нм", device.body_thickness_nm)
+            format!(
+                "CVD/PECVD: диэлектрик, Tbody → {:.1} нм",
+                device.body_thickness_nm
+            )
         }
         "ald" => {
             let growth = 1.0 + (op.duration_min / 400.0);
@@ -380,7 +409,10 @@ fn apply_physical_step(
         }
         "wet_etch" => {
             device.length_um = (device.length_um * 0.97).clamp(0.005, 5.0);
-            format!("Wet Etch: изотропное травление, CD → {:.4} мкм", device.length_um)
+            format!(
+                "Wet Etch: изотропное травление, CD → {:.4} мкм",
+                device.length_um
+            )
         }
         "ashing" => "Ashing/Stripping: резист удалён в O2-плазме".to_string(),
         // 5. Легирование
@@ -390,8 +422,9 @@ fn apply_physical_step(
                 let boost = (1.0 + dose.log10() - 11.0).clamp(0.2, 6.0);
                 device.doping_cm3 = (device.doping_cm3 * boost).clamp(1e13, 1e21);
                 let energy = op.energy_kev.max(0.1);
-                device.body_thickness_nm =
-                    (device.body_thickness_nm * (1.0 + (energy / 300.0).min(0.5))).clamp(1.0, 500.0);
+                device.body_thickness_nm = (device.body_thickness_nm
+                    * (1.0 + (energy / 300.0).min(0.5)))
+                .clamp(1.0, 500.0);
             } else {
                 let boost = (1.0 + (dose.log10() - 11.0) * 0.5).clamp(0.2, 3.0);
                 device.doping_cm3 = (device.doping_cm3 * boost).clamp(1e13, 1e21);
@@ -471,12 +504,16 @@ fn apply_physical_step(
             format!("Salicide NiSi/TiSi2: R_silicide ≈ {:.1} Ом", r)
         }
         "metallization" => {
-            device.geometry.insert("contact_resistance_ohm".into(), 20.0 / temp_factor.max(0.1));
+            device
+                .geometry
+                .insert("contact_resistance_ohm".into(), 20.0 / temp_factor.max(0.1));
             "Металлизация контактов".to_string()
         }
         // 8. Планаризация
         "cmp" => {
-            device.geometry.insert("cmp_uniformity_nm".into(), 5.0 * (1.0 + temp_factor));
+            device
+                .geometry
+                .insert("cmp_uniformity_nm".into(), 5.0 * (1.0 + temp_factor));
             "CMP: планаризация поверхности".to_string()
         }
         // Сквозные
@@ -485,11 +522,15 @@ fn apply_physical_step(
             "Метрология: CD / толщина / overlay проконтролированы".to_string()
         }
         "inspection" => {
-            device.geometry.insert("inspection_defects_checked".into(), 1.0);
+            device
+                .geometry
+                .insert("inspection_defects_checked".into(), 1.0);
             "Инспекция дефектов выполнена".to_string()
         }
         "passivation" => {
-            device.geometry.insert("passivation_nm".into(), 300.0 + op.duration_min * 5.0);
+            device
+                .geometry
+                .insert("passivation_nm".into(), 300.0 + op.duration_min * 5.0);
             "Пассивация Si3N4 и вскрытие площадок".to_string()
         }
         "etest" => {
@@ -502,7 +543,8 @@ fn apply_physical_step(
             "CP (Wafer Probing): кристаллы проверены зондом".to_string()
         }
         "backgrinding" => {
-            device.substrate_thickness_um = (device.substrate_thickness_um * 0.1).clamp(20.0, 925.0);
+            device.substrate_thickness_um =
+                (device.substrate_thickness_um * 0.1).clamp(20.0, 925.0);
             format!(
                 "Backgrinding: толщина подложки → {:.1} мкм",
                 device.substrate_thickness_um
@@ -531,7 +573,8 @@ fn apply_physical_step(
         match op.kind.as_str() {
             "oxidation" | "cvd" | "ald" | "deposition" | "epitaxy" => {
                 if mat.kind == "dielectric" {
-                    device.epsilon_r_ox = (0.5 * device.epsilon_r_ox + 0.5 * mat.epsilon_r).clamp(3.9, 25.0);
+                    device.epsilon_r_ox =
+                        (0.5 * device.epsilon_r_ox + 0.5 * mat.epsilon_r).clamp(3.9, 25.0);
                 }
                 // Полупроводниковый слой, выращиваемый эпитаксией, задаёт канал прибора.
                 if op.kind == "epitaxy" && mat.kind != "dielectric" && mat.kind != "conductor" {
@@ -589,13 +632,7 @@ pub fn simulate_element_with_materials(
     steps: &[RouteStep],
     materials: &[Material],
 ) -> Result<ElementProcessReport, TechError> {
-    simulate_element_with_presets(
-        route,
-        batch,
-        steps,
-        materials,
-        &default_substrate_presets(),
-    )
+    simulate_element_with_presets(route, batch, steps, materials, &default_substrate_presets())
 }
 
 /// Пошаговая физическая модель с явными каталогами материалов и пресетов подложек.
@@ -800,7 +837,10 @@ struct Lcg(u64);
 
 impl Lcg {
     fn next_f64(&mut self) -> f64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         ((self.0 >> 11) as f64) / ((1u64 << 53) as f64)
     }
 }
@@ -889,7 +929,10 @@ pub fn simulate_wafer_with_presets(
                 .iter()
                 .all(|(x, y)| (x * x + y * y).sqrt() <= radius + 1e-9)
             {
-                cells.push(DieCell { cols: col, rows: row });
+                cells.push(DieCell {
+                    cols: col,
+                    rows: row,
+                });
             }
         }
     }
@@ -922,10 +965,7 @@ pub fn simulate_wafer_with_presets(
         cell_at[cell.rows * n_cols + cell.cols] = Some(idx);
     }
     let mut failed_flags = vec![false; cells.len()];
-    let defect_points: Vec<[f32; 2]> = defects
-        .iter()
-        .map(|&(x, y)| [x as f32, y as f32])
-        .collect();
+    let defect_points: Vec<[f32; 2]> = defects.iter().map(|&(x, y)| [x as f32, y as f32]).collect();
     let (defect_grid, _backend) = tspice_physics::defects::classify_defects_for_wafer(
         &defect_points,
         n_cols as u32,
@@ -1055,7 +1095,11 @@ pub fn simulate_wafer_with_presets(
         map_failed,
         defect_count: defects.len(),
         mean_tox_nm,
-        min_tox_nm: if min_tox.is_finite() { min_tox } else { nominal_tox },
+        min_tox_nm: if min_tox.is_finite() {
+            min_tox
+        } else {
+            nominal_tox
+        },
         max_tox_nm: max_tox,
         uniformity_pct,
         zones,

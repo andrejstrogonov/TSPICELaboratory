@@ -38,7 +38,9 @@ pub struct PdkLayerInput {
 impl PdkLayerInput {
     pub fn validate(&self) -> Result<(), TechError> {
         if self.name.trim().is_empty() {
-            return Err(TechError::Validation("Имя слоя PDK не должно быть пустым".into()));
+            return Err(TechError::Validation(
+                "Имя слоя PDK не должно быть пустым".into(),
+            ));
         }
         if !self
             .name
@@ -51,10 +53,14 @@ impl PdkLayerInput {
             )));
         }
         if self.purpose.trim().is_empty() {
-            return Err(TechError::Validation("Назначение (purpose) слоя не должно быть пустым".into()));
+            return Err(TechError::Validation(
+                "Назначение (purpose) слоя не должно быть пустым".into(),
+            ));
         }
         if self.color.trim().is_empty() {
-            return Err(TechError::Validation("Цвет слоя не должен быть пустым".into()));
+            return Err(TechError::Validation(
+                "Цвет слоя не должен быть пустым".into(),
+            ));
         }
         if self.gds < 0 || self.datatype < 0 {
             return Err(TechError::Validation(

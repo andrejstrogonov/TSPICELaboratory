@@ -57,7 +57,10 @@ impl AnnealSchedule {
                     || !point.temperature_k.is_finite()
                     || point.temperature_k <= 0.0
             })
-            || self.points.windows(2).any(|pair| pair[0].time_s >= pair[1].time_s)
+            || self
+                .points
+                .windows(2)
+                .any(|pair| pair[0].time_s >= pair[1].time_s)
             || self.points[0].time_s != 0.0
         {
             return Err("Температурный профиль должен начинаться с t=0 и расти по времени".into());
@@ -141,8 +144,12 @@ pub fn simulate_anneal(
             parameters.vacancy_activation_ev,
             temperature,
         );
-        state.dopant_cm3 =
-            diffuse_implicit(&state.dopant_cm3, &dopant_diffusivity, parameters.dx_m, 0.5 * dt)?;
+        state.dopant_cm3 = diffuse_implicit(
+            &state.dopant_cm3,
+            &dopant_diffusivity,
+            parameters.dx_m,
+            0.5 * dt,
+        )?;
         state.interstitial_cm3 = diffuse_implicit(
             &state.interstitial_cm3,
             &vec![interstitial_diffusivity; cells],
@@ -156,8 +163,12 @@ pub fn simulate_anneal(
             0.5 * dt,
         )?;
         apply_local_reactions(&mut state, grain_boundary_mask, temperature, dt, parameters);
-        state.dopant_cm3 =
-            diffuse_implicit(&state.dopant_cm3, &dopant_diffusivity, parameters.dx_m, 0.5 * dt)?;
+        state.dopant_cm3 = diffuse_implicit(
+            &state.dopant_cm3,
+            &dopant_diffusivity,
+            parameters.dx_m,
+            0.5 * dt,
+        )?;
         state.interstitial_cm3 = diffuse_implicit(
             &state.interstitial_cm3,
             &vec![interstitial_diffusivity; cells],
@@ -215,7 +226,9 @@ fn validate_parameters(parameters: AnnealParameters) -> Result<(), String> {
         || parameters.dx_m <= 0.0
         || parameters.time_steps == 0
         || parameters.time_steps > 1_000_000
-        || nonnegative.iter().any(|value| !value.is_finite() || *value < 0.0)
+        || nonnegative
+            .iter()
+            .any(|value| !value.is_finite() || *value < 0.0)
         || !parameters.interstitial_reference_cm3.is_finite()
         || parameters.interstitial_reference_cm3 <= 0.0
     {
@@ -234,10 +247,7 @@ fn diffuse_implicit(
     dx_m: f64,
     dt_s: f64,
 ) -> Result<Vec<f64>, String> {
-    if concentration.len() != diffusivity_m2_s.len()
-        || concentration.is_empty()
-        || dt_s == 0.0
-    {
+    if concentration.len() != diffusivity_m2_s.len() || concentration.is_empty() || dt_s == 0.0 {
         return Err("Некорректный FVM-шаг диффузии".into());
     }
     let cells = concentration.len();
@@ -262,7 +272,7 @@ fn solve_tridiagonal(
     rhs: &[f64],
 ) -> Result<Vec<f64>, String> {
     let n = rhs.len();
-    let mut c = upper.to_vec();
+    let c = upper.to_vec();
     let mut d = rhs.to_vec();
     let mut b = diagonal.to_vec();
     for row in 1..n {
@@ -281,7 +291,10 @@ fn solve_tridiagonal(
     for row in (0..n - 1).rev() {
         solution[row] = (d[row] - c[row] * solution[row + 1]) / b[row];
     }
-    if solution.iter().any(|value| !value.is_finite() || *value < -1e-10) {
+    if solution
+        .iter()
+        .any(|value| !value.is_finite() || *value < -1e-10)
+    {
         return Err("Неявный FVM-решатель вернул отрицательную концентрацию".into());
     }
     Ok(solution.into_iter().map(|value| value.max(0.0)).collect())
@@ -327,8 +340,8 @@ fn apply_local_reactions(
         state.interstitial_cm3[cell] += 2.0 * dissolved;
 
         if grain_boundary_mask[cell] {
-            let segregated = state.dopant_cm3[cell]
-                * (1.0 - (-parameters.segregation_rate_s * dt_s).exp());
+            let segregated =
+                state.dopant_cm3[cell] * (1.0 - (-parameters.segregation_rate_s * dt_s).exp());
             state.dopant_cm3[cell] -= segregated;
             state.grain_boundary_dopant_cm3[cell] += segregated;
         }
@@ -492,11 +505,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(
-            (result.total_dopant_atoms_per_m2 - 1e18 * 1e-7).abs()
-                / (1e18 * 1e-7)
-                < 1e-10
-        );
+        assert!((result.total_dopant_atoms_per_m2 - 1e18 * 1e-7).abs() / (1e18 * 1e-7) < 1e-10);
         assert!(result.final_state.grain_boundary_dopant_cm3[1] > 0.0);
     }
 
@@ -506,9 +515,6 @@ mod tests {
         let first = run_lattice_kmc(&initial, 1e-9, 1e12, 0.1, 900.0, 77).unwrap();
         let second = run_lattice_kmc(&initial, 1e-9, 1e12, 0.1, 900.0, 77).unwrap();
         assert_eq!(first, second);
-        assert_eq!(
-            first.vacancy_sites.iter().filter(|site| **site).count(),
-            2
-        );
+        assert_eq!(first.vacancy_sites.iter().filter(|site| **site).count(), 2);
     }
 }

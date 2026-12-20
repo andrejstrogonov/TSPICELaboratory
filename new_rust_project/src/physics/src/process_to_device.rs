@@ -246,9 +246,7 @@ pub fn remap_process_fields(
 fn validate_mesh_field(mesh: &UnstructuredMesh, field: &[f64]) -> Result<(), String> {
     mesh.validate()
         .map_err(|error| format!("Некорректная исходная сетка: {error}"))?;
-    if field.len() != mesh.cell_volumes_m3.len()
-        || field.iter().any(|value| !value.is_finite())
-    {
+    if field.len() != mesh.cell_volumes_m3.len() || field.iter().any(|value| !value.is_finite()) {
         return Err("Поле должно иметь одно конечное значение на ячейку".into());
     }
     Ok(())
@@ -340,9 +338,7 @@ pub fn generate_polycrystal(
 }
 
 fn squared_distance(left: [f64; 3], right: [f64; 3]) -> f64 {
-    (0..3)
-        .map(|axis| (left[axis] - right[axis]).powi(2))
-        .sum()
+    (0..3).map(|axis| (left[axis] - right[axis]).powi(2)).sum()
 }
 
 struct GrainRng(u64);

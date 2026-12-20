@@ -135,7 +135,15 @@ impl PdkBundle {
             }
         }
         if self.target == PdkTarget::Virtuoso {
-            for required in ["techfile.tf", "display.drf", "build_oa_pdk.il", "corners.scs", "cds.lib", ".cdsinit", "device.va"] {
+            for required in [
+                "techfile.tf",
+                "display.drf",
+                "build_oa_pdk.il",
+                "corners.scs",
+                "cds.lib",
+                ".cdsinit",
+                "device.va",
+            ] {
                 if self.file(required).is_none() {
                     return Err(TechError::Artifact(format!(
                         "В PDK Virtuoso отсутствует {required}"
@@ -144,7 +152,14 @@ impl PdkBundle {
             }
         }
         if self.target == PdkTarget::Tanner {
-            for required in ["model.va", "corners.lib", "setup_layers.tcl", "testbench.sp", "device.sym", "drc_rules.tcl"] {
+            for required in [
+                "model.va",
+                "corners.lib",
+                "setup_layers.tcl",
+                "testbench.sp",
+                "device.sym",
+                "drc_rules.tcl",
+            ] {
                 if self.file(required).is_none() {
                     return Err(TechError::Artifact(format!(
                         "В PDK Tanner отсутствует {required}"
@@ -190,16 +205,14 @@ fn validate_balanced(content: &str, name: &str) -> Result<(), TechError> {
             '(' => stack.push(')'),
             '{' => stack.push('}'),
             '[' => stack.push(']'),
-            ')' | '}' | ']' => {
-                match stack.pop() {
-                    Some(expected) if expected == ch => {}
-                    _ => {
-                        return Err(TechError::Artifact(format!(
-                            "{name}: несбалансированная скобка '{ch}'"
-                        )))
-                    }
+            ')' | '}' | ']' => match stack.pop() {
+                Some(expected) if expected == ch => {}
+                _ => {
+                    return Err(TechError::Artifact(format!(
+                        "{name}: несбалансированная скобка '{ch}'"
+                    )))
                 }
-            }
+            },
             _ => {}
         }
     }
@@ -232,7 +245,12 @@ fn sanitize_ident(raw: &str) -> String {
     let s = out.trim_matches('_').to_string();
     if s.is_empty() {
         "device".into()
-    } else if s.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+    } else if s
+        .chars()
+        .next()
+        .map(|c| c.is_ascii_digit())
+        .unwrap_or(false)
+    {
         format!("d_{s}")
     } else {
         s
@@ -267,10 +285,12 @@ fn params_for(device: &Device, route: &Route) -> TechParams {
         tspice_domain::domain::DeviceKind::PlanarMosfet => 1.8,
         tspice_domain::domain::DeviceKind::FdSoi => 1.0,
         tspice_domain::domain::DeviceKind::Finfet => 0.75,
-        tspice_domain::domain::DeviceKind::GaaNanosheet | tspice_domain::domain::DeviceKind::GaaNanowire => 0.65,
+        tspice_domain::domain::DeviceKind::GaaNanosheet
+        | tspice_domain::domain::DeviceKind::GaaNanowire => 0.65,
         tspice_domain::domain::DeviceKind::Tfet => 0.5,
         tspice_domain::domain::DeviceKind::Hemt => 5.0,
-        tspice_domain::domain::DeviceKind::Memristor | tspice_domain::domain::DeviceKind::Memtransistor => 1.0,
+        tspice_domain::domain::DeviceKind::Memristor
+        | tspice_domain::domain::DeviceKind::Memtransistor => 1.0,
         tspice_domain::domain::DeviceKind::CadCustom => 1.8,
     };
     let _ = route;
@@ -304,9 +324,18 @@ fn techfile_tf(p: &TechParams, layers: &[PdkLayer]) -> String {
     s.push_str(";; target: virtuoso; do not edit manually — regenerate from PDK bundle\n");
     s.push_str("(technology techLib\n");
     s.push_str("  (techParams\n");
-    s.push_str(&format!("    (processNode \"{:.3}um\")\n", p.min_w_nm as f64 / 1000.0));
-    s.push_str(&format!("    (minWidth \"{:.3}\")\n", p.min_w_nm as f64 / 1000.0));
-    s.push_str(&format!("    (minSpacing \"{:.3}\")\n", p.min_s_nm as f64 / 1000.0));
+    s.push_str(&format!(
+        "    (processNode \"{:.3}um\")\n",
+        p.min_w_nm as f64 / 1000.0
+    ));
+    s.push_str(&format!(
+        "    (minWidth \"{:.3}\")\n",
+        p.min_w_nm as f64 / 1000.0
+    ));
+    s.push_str(&format!(
+        "    (minSpacing \"{:.3}\")\n",
+        p.min_s_nm as f64 / 1000.0
+    ));
     s.push_str(&format!("    (gateOxide \"{:.3}nm\")\n", p.tox_nm));
     s.push_str(&format!("    (gateEpsOx \"{:.2}\")\n", p.eps_ox));
     s.push_str("  )\n");
@@ -406,7 +435,10 @@ fn corners_scs(p: &TechParams) -> String {
     let mut s = String::new();
     s.push_str("// Spectre corners (TT / FF / SS / MC)\n");
     s.push_str(&format!("simulator lang=spectre\n"));
-    s.push_str(&format!("parameters vth0_shift=0 u0_scale=1 tox_nm={:.4} eps_ox={:.3}\n", p.tox_nm, p.eps_ox));
+    s.push_str(&format!(
+        "parameters vth0_shift=0 u0_scale=1 tox_nm={:.4} eps_ox={:.3}\n",
+        p.tox_nm, p.eps_ox
+    ));
     for (name, vth, u0) in p.corners {
         s.push_str(&format!("section {}\n", name.to_ascii_lowercase()));
         s.push_str(&format!("parameters vth0_shift={vth} u0_scale={u0}\n"));
@@ -597,7 +629,10 @@ pub fn generate_pdk_with_layers(
             push("cds.lib", format!("DEFINE {} ./pdk_lib\n", p.lib));
             push(
                 ".cdsinit",
-                format!("load(\"build_oa_pdk.il\" \"rb\")\nload(\"pdk_lib/{}/symbol\")\n", p.cell),
+                format!(
+                    "load(\"build_oa_pdk.il\" \"rb\")\nload(\"pdk_lib/{}/symbol\")\n",
+                    p.cell
+                ),
             );
             push("tech_layers.json", layers_json(layers, &p));
             push("parasitics.sp", parasitics_sp(layers));

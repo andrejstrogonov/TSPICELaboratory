@@ -202,7 +202,9 @@ pub struct OperationInput {
 impl OperationInput {
     pub fn validate(&self) -> Result<(), TechError> {
         if self.name.trim().is_empty() {
-            return Err(TechError::Validation("Имя операции не должно быть пустым".into()));
+            return Err(TechError::Validation(
+                "Имя операции не должно быть пустым".into(),
+            ));
         }
         if !OPERATION_CATEGORIES.contains(&self.category.as_str()) {
             return Err(TechError::Validation(format!(
@@ -277,7 +279,9 @@ impl SubstratePresetInput {
     pub fn validate(&self) -> Result<(), TechError> {
         let id = self.id.trim();
         if id.is_empty() {
-            return Err(TechError::Validation("ID пресета подложки не должен быть пустым".into()));
+            return Err(TechError::Validation(
+                "ID пресета подложки не должен быть пустым".into(),
+            ));
         }
         if !id
             .chars()
@@ -288,7 +292,9 @@ impl SubstratePresetInput {
             )));
         }
         if self.label.trim().is_empty() {
-            return Err(TechError::Validation("Название пресета не должно быть пустым".into()));
+            return Err(TechError::Validation(
+                "Название пресета не должно быть пустым".into(),
+            ));
         }
         if !self.diameter_mm.is_finite() || self.diameter_mm <= 0.0 {
             return Err(TechError::Validation(
@@ -296,7 +302,9 @@ impl SubstratePresetInput {
             ));
         }
         if self.wafer_count <= 0 {
-            return Err(TechError::Validation("Число пластин в партии должно быть > 0".into()));
+            return Err(TechError::Validation(
+                "Число пластин в партии должно быть > 0".into(),
+            ));
         }
         if tspice_domain::domain::DeviceKind::from_str_id(self.device_kind.trim()).is_none() {
             return Err(TechError::Validation(format!(
@@ -305,10 +313,14 @@ impl SubstratePresetInput {
             )));
         }
         if self.tech_node.trim().is_empty() {
-            return Err(TechError::Validation("Технологический узел не должен быть пустым".into()));
+            return Err(TechError::Validation(
+                "Технологический узел не должен быть пустым".into(),
+            ));
         }
         if self.material_slug.trim().is_empty() {
-            return Err(TechError::Validation("Материал подложки не должен быть пустым".into()));
+            return Err(TechError::Validation(
+                "Материал подложки не должен быть пустым".into(),
+            ));
         }
         Ok(())
     }
@@ -356,10 +368,14 @@ pub struct RouteInput {
 impl RouteInput {
     pub fn validate(&self) -> Result<(), TechError> {
         if self.name.trim().is_empty() {
-            return Err(TechError::Validation("Имя маршрута не должно быть пустым".into()));
+            return Err(TechError::Validation(
+                "Имя маршрута не должно быть пустым".into(),
+            ));
         }
         if self.wafer_count <= 0 {
-            return Err(TechError::Validation("Число пластин в партии должно быть > 0".into()));
+            return Err(TechError::Validation(
+                "Число пластин в партии должно быть > 0".into(),
+            ));
         }
         if self.operation_ids.is_empty() {
             return Err(TechError::Validation(
@@ -409,10 +425,14 @@ pub struct BatchInput {
 impl BatchInput {
     pub fn validate(&self) -> Result<(), TechError> {
         if self.lot.trim().is_empty() {
-            return Err(TechError::Validation("Номер партии (lot) не должен быть пустым".into()));
+            return Err(TechError::Validation(
+                "Номер партии (lot) не должен быть пустым".into(),
+            ));
         }
         if self.wafer_count <= 0 {
-            return Err(TechError::Validation("Число пластин в партии должно быть > 0".into()));
+            return Err(TechError::Validation(
+                "Число пластин в партии должно быть > 0".into(),
+            ));
         }
         Ok(())
     }

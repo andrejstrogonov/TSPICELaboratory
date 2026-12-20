@@ -136,8 +136,7 @@ pub fn simulate_bca(config: &BcaConfig) -> Result<ImplantationProfile, String> {
             }
             let alignment = direction[2].abs().powi(2);
             let channeling = 1.0 + config.channeling_strength * alignment;
-            let mean_free_path =
-                channeling / (config.target_atomic_density_m3 * cross_section_m2);
+            let mean_free_path = channeling / (config.target_atomic_density_m3 * cross_section_m2);
             let free_path = -mean_free_path * rng.uniform().ln();
             let next_position = [
                 position[0] + direction[0] * free_path,
@@ -154,8 +153,7 @@ pub fn simulate_bca(config: &BcaConfig) -> Result<ImplantationProfile, String> {
                 terminated = true;
                 break;
             }
-            energy_ev =
-                (energy_ev - config.electronic_stopping_ev_m * free_path).max(0.0);
+            energy_ev = (energy_ev - config.electronic_stopping_ev_m * free_path).max(0.0);
             position = next_position;
             if energy_ev <= config.displacement_energy_ev {
                 continue;
@@ -169,14 +167,10 @@ pub fn simulate_bca(config: &BcaConfig) -> Result<ImplantationProfile, String> {
                 * (-impact_parameter_m / screening_m).exp();
             let scattering_angle =
                 2.0 * (screened_potential_ev / (2.0 * energy_ev.max(1e-9))).atan();
-            let mass_factor = 4.0
-                * config.ion_mass_amu
-                * config.target_mass_amu
+            let mass_factor = 4.0 * config.ion_mass_amu * config.target_mass_amu
                 / (config.ion_mass_amu + config.target_mass_amu).powi(2);
-            let recoil_energy = (mass_factor
-                * energy_ev
-                * (0.5 * scattering_angle).sin().powi(2))
-            .min(energy_ev);
+            let recoil_energy =
+                (mass_factor * energy_ev * (0.5 * scattering_angle).sin().powi(2)).min(energy_ev);
             energy_ev = (energy_ev - recoil_energy).max(0.0);
             if recoil_energy >= 2.0 * config.displacement_energy_ev {
                 let pairs = (0.8 * recoil_energy / (2.0 * config.displacement_energy_ev))
@@ -298,10 +292,7 @@ mod tests {
         let first = simulate_bca(&parameters).unwrap();
         let second = simulate_bca(&parameters).unwrap();
         assert_eq!(first.implanted_dopant_cm3, second.implanted_dopant_cm3);
-        let integrated_dose = first
-            .implanted_dopant_cm3
-            .iter()
-            .sum::<f64>()
+        let integrated_dose = first.implanted_dopant_cm3.iter().sum::<f64>()
             * (parameters.depth_m / parameters.depth_bins as f64 * 100.0);
         assert!(integrated_dose <= parameters.dose_cm2 * (1.0 + 1e-12));
         assert!(integrated_dose > 0.0);
