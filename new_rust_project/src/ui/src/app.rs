@@ -18,6 +18,18 @@ use tspice_solver::domain::{CurveResult, Device, DeviceKind, SweepConfig};
 use tspice_solver::engine;
 use tspice_solver::geometry::{geometry_for_kind, DeviceGeometry};
 use tspice_solver::gpu::GpuRuntime;
+use tspice_solver::neural::{
+    evaluate as evaluate_neural, generate_test_examples, load_checkpoint, predict_field_warm_start,
+    save_checkpoint, train_model as train_unet_model, CheckpointMetadata, EvalMetrics,
+    FieldDataset, SurrogateKind, Tensor4, TrainingConfig, TrainingReport, UnetModel,
+    WarmStartFields, WarmStartParams,
+};
+use tspice_solver::neural_gnn::{
+    check_iv_quality_gates, compute_iv_jacobian, prepare_warm_start as prepare_gnn_warm_start,
+    GraphMeshEncoder, GnnConfig, GnnWarmStart, IvJacobian, OperatingPoint, PhysicsInformedLoss,
+    PinnLossReport, QualityGateReport, SemiconductorGnn,
+};
+use tspice_solver::system_scan::{scan_system, SystemScanReport};
 use tspice_solver::lattice::{
     generate_lattice_for_kind, load_lattice_parquet, save_lattice_parquet, LatticeParams,
     LatticeSnapshot,
@@ -57,6 +69,8 @@ enum Tab {
     Presets,
     Lattice,
     Defects,
+    SystemScan,
+    Neural,
 }
 
 #[derive(Clone)]
@@ -353,6 +367,21 @@ impl Default for BatchForm {
     }
 }
 
+#[derive(Clone)]
+struct GnnDemoState {
+    node_count: usize,
+    edge_count: usize,
+    backend: String,
+    node_fields: Vec<f32>,
+    integrals: [f32; 4],
+    loss: PinnLossReport,
+    jacobian: IvJacobian,
+    warm_start: GnnWarmStart,
+    gate: QualityGateReport,
+    vg_grid: Vec<f64>,
+    id_curve: Vec<f64>,
+}
+
 pub struct TspiceWorkbenchApp {
     device: Device,
     device_name: String,
@@ -436,6 +465,30 @@ pub struct TspiceWorkbenchApp {
     defect_sigma: f32,
     defect_grid_n: usize,
     defect_seed: u64,
+
+    // Полное сканирование компьютера
+    system_report: Option<SystemScanReport>,
+    system_scan_auto_attempted: bool,
+    system_scan_log: Vec<String>,
+
+    // Нейросетевые суррогаты на Rust (U-Net + GNN)
+    neural_kind: SurrogateKind,
+    neural_grid_size: usize,
+    neural_samples: usize,
+    neural_epochs: usize,
+    neural_batch_size: usize,
+    neural_lr: f32,
+    neural_seed: u64,
+    neural_dataset: Option<FieldDataset>,
+    neural_model: Option<UnetModel>,
+    neural_report: Option<TrainingReport>,
+    neural_heldout: Option<EvalMetrics>,
+    neural_prediction: Option<Tensor4>,
+    neural_view_channel: usize,
+    neural_warm: Option<WarmStartFields>,
+    neural_checkpoint_path: String,
+    neural_log: Vec<String>,
+    gnn_demo: Option<GnnDemoState>,
 }
 
 impl Default for TspiceWorkbenchApp {
@@ -515,6 +568,26 @@ impl Default for TspiceWorkbenchApp {
             defect_sigma: 0.12,
             defect_grid_n: 32,
             defect_seed: 0x5EED_2026,
+            system_report: None,
+            system_scan_auto_attempted: false,
+            system_scan_log: Vec::new(),
+            neural_kind: SurrogateKind::Poisson,
+            neural_grid_size: 16,
+            neural_samples: 2,
+            neural_epochs: 2,
+            neural_batch_size: 2,
+            neural_lr: 5e-3,
+            neural_seed: 42,
+            neural_dataset: None,
+            neural_model: None,
+            neural_report: None,
+            neural_heldout: None,
+            neural_prediction: None,
+            neural_view_channel: 0,
+            neural_warm: None,
+            neural_checkpoint_path: "data/neural_poisson.tspunet".into(),
+            neural_log: Vec::new(),
+            gnn_demo: None,
         }
     }
 }
@@ -2693,6 +2766,954 @@ impl TspiceWorkbenchApp {
         self.error = None;
     }
 
+    fn system_scan_action(&mut self) {
+        let report = scan_system();
+        let summary = report.summary();
+        self.system_scan_log.push(format!(
+            "Сканирование #{}, ОС {}: {} GPU, CUDA {} (устройств {})",
+            self.system_scan_log.len() + 1,
+            report.os,
+            report.gpus.len(),
+            if report.cuda.runtime_present { "есть" } else { "нет" },
+            report.cuda.device_count
+        ));
+        if self.system_scan_log.len() > 64 {
+            self.system_scan_log.remove(0);
+        }
+        let status = format!(
+            "Сканирование ПК: {} ядер CPU, {:.2} ГБ ОЗУ, {} GPU, CUDA {}",
+            report.cpu.logical_cores,
+            report.memory.total_gb(),
+            report.gpus.len(),
+            if report.cuda.runtime_present { "доступна" } else { "недоступна" }
+        );
+        self.system_report = Some(report);
+        self.system_scan_auto_attempted = true;
+        self.status = status;
+        self.error = None;
+        let _ = summary;
+    }
+
+    fn neural_log(&mut self, message: impl Into<String>) {
+        self.neural_log.push(message.into());
+        if self.neural_log.len() > 200 {
+            self.neural_log.remove(0);
+        }
+    }
+
+    fn neural_generate_action(&mut self) {
+        self.error = None;
+        let grid = ((self.neural_grid_size.max(16) + 3) / 4) * 4;
+        self.neural_grid_size = grid;
+        let samples = self.neural_samples.max(1);
+        match generate_test_examples(self.neural_kind, samples, grid, self.neural_seed) {
+            Ok(dataset) => {
+                let spec = self.neural_kind.spec();
+                self.neural_dataset = Some(dataset);
+                self.neural_prediction = None;
+                self.neural_heldout = None;
+                self.neural_warm = None;
+                self.neural_log(&format!(
+                    "Синтетика '{}': {} примеров {}×{}, вход {}→выход {} каналов",
+                    self.neural_kind.as_str(),
+                    samples,
+                    grid,
+                    grid,
+                    spec.in_channels,
+                    spec.out_channels
+                ));
+                self.status = format!(
+                    "Сгенерирован датасет '{}': {} примеров {}×{}",
+                    self.neural_kind.as_str(),
+                    samples,
+                    grid,
+                    grid
+                );
+            }
+            Err(e) => {
+                self.error = Some(e.clone());
+                self.status = format!("Ошибка генерации: {e}");
+            }
+        }
+    }
+
+    fn neural_train_action(&mut self) {
+        self.error = None;
+        let Some(dataset) = self.neural_dataset.clone() else {
+            self.error = Some("Сначала сгенерируйте синтетический датасет".into());
+            return;
+        };
+        if dataset.kind != self.neural_kind {
+            self.error = Some("Тип датасета не совпадает с выбранной моделью — сгенерируйте синтетику заново".into());
+            return;
+        }
+        let config = TrainingConfig {
+            epochs: self.neural_epochs,
+            batch_size: self.neural_batch_size.max(1),
+            lr: self.neural_lr,
+            weight_decay: 1e-4,
+            grad_clip: 1.0,
+            seed: self.neural_seed,
+        };
+        match train_unet_model(&dataset, &config) {
+            Ok((model, report)) => {
+                let heldout = generate_test_examples(
+                    dataset.kind,
+                    1,
+                    dataset.inputs.h,
+                    self.neural_seed.wrapping_add(10_000),
+                )
+                .ok()
+                .and_then(|ds| evaluate_neural(&model, &ds).ok());
+                self.neural_log(&format!(
+                    "U-Net '{}' обучена: {} параметров, {} эпох, loss {:.5e}→{:.5e}, {} мс, backend {}",
+                    report.kind,
+                    report.parameter_count,
+                    report.epochs,
+                    report.initial_loss,
+                    report.final_loss,
+                    report.elapsed_ms,
+                    report.backend
+                ));
+                if let Some(metrics) = &heldout {
+                    self.neural_log(&format!(
+                        "Контрольная выборка (held-out): MSE {:.5e}, RMSE {:.5e}, MAE {:.5e}",
+                        metrics.mse, metrics.rmse, metrics.mae
+                    ));
+                }
+                self.neural_report = Some(report);
+                self.neural_heldout = heldout;
+                self.neural_model = Some(model);
+                self.neural_prediction = None;
+                self.neural_warm = None;
+                self.status = "U-Net обучена на Rust (CPU)".into();
+            }
+            Err(e) => {
+                self.error = Some(e.clone());
+                self.status = format!("Ошибка обучения: {e}");
+            }
+        }
+    }
+
+    fn neural_predict_action(&mut self) {
+        self.error = None;
+        let Some(model) = self.neural_model.as_ref() else {
+            self.error = Some("Сначала обучите или загрузите U-Net".into());
+            return;
+        };
+        let Some(dataset) = self.neural_dataset.as_ref() else {
+            self.error = Some("Нет входного датасета для инференса".into());
+            return;
+        };
+        if model.kind() != dataset.kind {
+            self.error = Some("Модель и датасет относятся к разным физическим задачам".into());
+            return;
+        }
+        let result = model.predict(&dataset.inputs);
+        match result {
+            Ok(pred) => {
+                let stats = pred.channel_stats();
+                let summary: Vec<String> = stats
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (mean, min, max))| format!("канал {i}: mean {mean:.4}, [{min:.4}; {max:.4}]"))
+                    .collect();
+                self.neural_log(format!("Инференс U-Net: {:?}, {}", pred.shape(), summary.join("; ")));
+                self.neural_prediction = Some(pred);
+                self.status = "Инференс U-Net выполнен (Rust native)".into();
+            }
+            Err(e) => {
+                self.error = Some(e.clone());
+                self.status = format!("Ошибка инференса: {e}");
+            }
+        }
+    }
+
+    fn neural_save_action(&mut self) {
+        self.error = None;
+        let Some(model) = self.neural_model.as_ref() else {
+            self.error = Some("Нечего сохранять: модель не обучена".into());
+            return;
+        };
+        let metadata = match self.neural_report.as_ref() {
+            Some(report) => CheckpointMetadata::from_report(model, report),
+            None => CheckpointMetadata {
+                kind: model.kind().as_str().to_string(),
+                in_channels: model.in_channels(),
+                out_channels: model.out_channels(),
+                base_channels: model.base_channels(),
+                train_loss: None,
+                epochs: None,
+                training_samples: None,
+                grid_size: Some(self.neural_grid_size),
+            },
+        };
+        let path = self.neural_checkpoint_path.clone();
+        match save_checkpoint(model, &metadata, &path) {
+            Ok(()) => {
+                self.neural_log(format!("Чекпоинт сохранён: {path}"));
+                self.status = format!("Чекпоинт U-Net сохранён: {path}");
+            }
+            Err(e) => {
+                self.error = Some(e.clone());
+                self.status = format!("Ошибка сохранения чекпоинта: {e}");
+            }
+        }
+    }
+
+    fn neural_load_action(&mut self) {
+        self.error = None;
+        let path = self.neural_checkpoint_path.clone();
+        match load_checkpoint(&path) {
+            Ok((model, metadata)) => {
+                if let Some(kind) = SurrogateKind::from_str_id(&metadata.kind) {
+                    self.neural_kind = kind;
+                }
+                if let Some(grid) = metadata.grid_size {
+                    if grid >= 16 && grid % 4 == 0 {
+                        self.neural_grid_size = grid;
+                    }
+                }
+                let report = TrainingReport {
+                    kind: metadata.kind.clone(),
+                    epochs: metadata.epochs.unwrap_or(0),
+                    batch_size: 0,
+                    lr: 0.0,
+                    samples: metadata.training_samples.unwrap_or(0),
+                    grid_size: metadata.grid_size.unwrap_or(0),
+                    parameter_count: model.parameter_count(),
+                    initial_loss: metadata.train_loss.unwrap_or(0.0),
+                    final_loss: metadata.train_loss.unwrap_or(0.0),
+                    epoch_losses: Vec::new(),
+                    elapsed_ms: 0,
+                    backend: model.backend_label(),
+                };
+                self.neural_model = Some(model);
+                self.neural_report = Some(report);
+                self.neural_prediction = None;
+                self.neural_warm = None;
+                self.neural_log(format!(
+                    "Чекпоинт загружен: {path} ({}→{} каналов, base {}, train_loss {:?})",
+                    metadata.in_channels,
+                    metadata.out_channels,
+                    metadata.base_channels,
+                    metadata.train_loss
+                ));
+                self.status = format!("Чекпоинт U-Net загружен: {path}");
+            }
+            Err(e) => {
+                self.error = Some(e.clone());
+                self.status = format!("Ошибка загрузки чекпоинта: {e}");
+            }
+        }
+    }
+
+    fn neural_warm_start_action(&mut self) {
+        self.error = None;
+        let Some(model) = self.neural_model.as_ref() else {
+            self.error = Some("Сначала обучите или загрузите U-Net".into());
+            return;
+        };
+        let nx = 32usize;
+        let ny = 8usize;
+        let nz = 32usize;
+        let x_axis: Vec<f64> = (0..nx).map(|i| i as f64 / (nx - 1) as f64 * 50e-9).collect();
+        let y_axis: Vec<f64> = (0..ny).map(|i| i as f64 / (ny - 1) as f64 * 20e-9).collect();
+        let z_axis: Vec<f64> = (0..nz).map(|i| i as f64 / (nz - 1) as f64 * 25e-9).collect();
+        let result = predict_field_warm_start(
+            model,
+            (&x_axis, &y_axis, &z_axis),
+            &WarmStartParams::default(),
+            self.vg,
+            self.vd,
+            None,
+        );
+        match result {
+            Ok(fields) => {
+                let (min0, max0) = fields.min_max(0);
+                self.neural_log(format!(
+                    "Warm start '{}': shape {:?}, канал 0 [{:.4e}; {:.4e}], backend {}",
+                    fields.kind.as_str(),
+                    fields.shape,
+                    min0,
+                    max0,
+                    fields.backend
+                ));
+                self.neural_warm = Some(fields);
+                self.status = "Warm start 3D для физического решателя сформирован".into();
+            }
+            Err(e) => {
+                self.error = Some(e.clone());
+                self.status = format!("Ошибка warm start: {e}");
+            }
+        }
+    }
+
+    fn neural_gnn_demo_action(&mut self) {
+        self.error = None;
+        let mut coords = Vec::new();
+        for ix in 0..2 {
+            for iy in 0..2 {
+                for iz in 0..2 {
+                    coords.push([ix as f64, iy as f64, iz as f64]);
+                }
+            }
+        }
+        let n = coords.len();
+        let materials: Vec<&str> = (0..n)
+            .map(|i| if i == 0 { "gate_oxide" } else { "channel_body" })
+            .collect();
+        let eps_r: Vec<f64> = (0..n).map(|i| if i == 0 { 3.9 } else { 11.7 }).collect();
+        let mobility: Vec<f64> = (0..n).map(|i| if i == 0 { 10.0 } else { 1000.0 }).collect();
+        let nd_plus: Vec<f64> = (0..n).map(|i| if i == 0 { 0.0 } else { 1e18 }).collect();
+        let na_minus = vec![0.0f64; n];
+        let boundary_types: Vec<&str> = (0..n)
+            .map(|i| if i == 0 { "dirichlet" } else { "interior" })
+            .collect();
+        let contact_potentials: Vec<f64> = (0..n).map(|i| if i == 0 { 0.8 } else { 0.0 }).collect();
+        let op = OperatingPoint {
+            vg: self.vg,
+            vd: self.vd,
+            vb: 0.0,
+            temperature_k: 300.0,
+            device_family: "finfet".into(),
+            vdd_scale: 1.2,
+        };
+        let encoder = GraphMeshEncoder::new(2);
+        let result = encoder
+            .encode(
+                &coords,
+                &materials,
+                &eps_r,
+                &mobility,
+                &nd_plus,
+                &na_minus,
+                &boundary_types,
+                &contact_potentials,
+                &op,
+                None,
+                None,
+                None,
+            )
+            .and_then(|graph| {
+                let model = SemiconductorGnn::new(GnnConfig::compact());
+                let out = model.forward(&graph)?;
+                let loss = PhysicsInformedLoss::default().evaluate(&out, &graph)?;
+                let jacobian = compute_iv_jacobian(
+                    &model,
+                    &graph,
+                    self.vg,
+                    self.vd,
+                    0.0,
+                    300.0,
+                    "finfet",
+                    1.2,
+                )?;
+                let warm_start = prepare_gnn_warm_start(&model, &graph)?;
+                let mut vg_grid = Vec::with_capacity(25);
+                let mut id_curve = Vec::with_capacity(25);
+                for i in 0..25 {
+                    let vg = i as f64 * 0.05;
+                    vg_grid.push(vg);
+                    let g = graph.with_operating_point(&OperatingPoint {
+                        vg,
+                        vd: self.vd,
+                        vb: 0.0,
+                        temperature_k: 300.0,
+                        device_family: "finfet".into(),
+                        vdd_scale: 1.2,
+                    });
+                    id_curve.push(model.forward(&g)?.integrals[0] as f64);
+                }
+                let gate = check_iv_quality_gates(&vg_grid, &id_curve, 5.0);
+                Ok(GnnDemoState {
+                    node_count: graph.num_nodes(),
+                    edge_count: graph.num_edges(),
+                    backend: model.backend_label(),
+                    node_fields: out.node_fields,
+                    integrals: out.integrals,
+                    loss,
+                    jacobian,
+                    warm_start,
+                    gate,
+                    vg_grid,
+                    id_curve,
+                })
+            });
+        match result {
+            Ok(state) => {
+                self.neural_log(format!(
+                    "GNN демо: {} узлов, {} рёбер, Id={:.4e}, PINN total={:.4e}, гейт={}",
+                    state.node_count,
+                    state.edge_count,
+                    state.integrals[0],
+                    state.loss.total,
+                    if state.gate.passed { "пройден" } else { "не пройден" }
+                ));
+                self.gnn_demo = Some(state);
+                self.status = "GNN-суррогат (Rust) выполнен: PINN + якобиан + гейт качества".into();
+            }
+            Err(e) => {
+                self.error = Some(e.clone());
+                self.status = format!("Ошибка GNN: {e}");
+            }
+        }
+    }
+
+    fn system_scan_tab_ui(&mut self, ui: &mut egui::Ui) {
+        if self.system_report.is_none() && !self.system_scan_auto_attempted {
+            self.system_scan_auto_attempted = true;
+            self.system_scan_action();
+        }
+        let report = self.system_report.clone();
+        let log = self.system_scan_log.clone();
+        let mut do_scan = false;
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(320.0);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.heading("Сканирование компьютера");
+                    ui.label(
+                        RichText::new("CPU · память · GPU (wgpu) · CUDA").small(),
+                    );
+                    ui.label(RichText::new(GpuRuntime::status_summary()).small());
+                    if ui.button("Сканировать заново").clicked() {
+                        do_scan = true;
+                    }
+                    ui.separator();
+                    ui.label(RichText::new("Журнал сканирований").strong());
+                    if log.is_empty() {
+                        ui.label(RichText::new("—").small());
+                    }
+                    for line in &log {
+                        ui.label(RichText::new(line).small().monospace());
+                    }
+                });
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let Some(r) = &report else {
+                        ui.label("Нет данных сканирования — нажмите «Сканировать заново».");
+                        return;
+                    };
+                    ui.heading(format!("Отчёт: {} ({}-{})", r.hostname, r.os, r.arch));
+                    ui.label(
+                        RichText::new(format!(
+                            "Unix timestamp: {} · предупреждений: {}",
+                            r.timestamp_unix_s,
+                            r.warnings.len()
+                        ))
+                        .small(),
+                    );
+                    for w in &r.warnings {
+                        ui.label(RichText::new(format!("⚠ {w}")).color(egui::Color32::YELLOW));
+                    }
+                    ui.separator();
+                    ui.heading("CPU");
+                    egui::Grid::new("scan_cpu_grid")
+                        .striped(true)
+                        .num_columns(2)
+                        .show(ui, |ui| {
+                            ui.label("Модель");
+                            ui.monospace(&r.cpu.brand);
+                            ui.end_row();
+                            ui.label("Вендор / архитектура");
+                            ui.monospace(format!("{} / {}", r.cpu.vendor, r.cpu.architecture));
+                            ui.end_row();
+                            ui.label("Ядра (физические / логические)");
+                            ui.monospace(format!("{} / {}", r.cpu.physical_cores, r.cpu.logical_cores));
+                            ui.end_row();
+                            ui.label("Базовая частота [MHz]");
+                            ui.monospace(
+                                r.cpu
+                                    .base_frequency_mhz
+                                    .map(|f| f.to_string())
+                                    .unwrap_or_else(|| "—".into()),
+                            );
+                            ui.end_row();
+                            ui.label("Загрузка (снимок) [%]");
+                            ui.monospace(
+                                r.cpu
+                                    .usage_percent
+                                    .map(|u| format!("{u:.1}"))
+                                    .unwrap_or_else(|| "—".into()),
+                            );
+                            ui.end_row();
+                        });
+                    ui.separator();
+                    ui.heading("Память");
+                    egui::Grid::new("scan_mem_grid")
+                        .striped(true)
+                        .num_columns(2)
+                        .show(ui, |ui| {
+                            ui.label("Всего [ГБ]");
+                            ui.monospace(format!("{:.2}", r.memory.total_gb()));
+                            ui.end_row();
+                            ui.label("Занято [ГБ]");
+                            ui.monospace(format!("{:.2}", r.memory.used_gb()));
+                            ui.end_row();
+                            ui.label("Доступно [ГБ]");
+                            ui.monospace(format!("{:.2}", r.memory.available_gb()));
+                            ui.end_row();
+                            ui.label("Загрузка [%]");
+                            ui.monospace(format!("{:.1}", r.memory.utilization_percent));
+                            ui.end_row();
+                            ui.label("Файл подкачки (всего / доступно) [ГБ]");
+                            ui.monospace(format!(
+                                "{:.2} / {:.2}",
+                                r.memory.pagefile_total_bytes as f64 / 1073741824.0,
+                                r.memory.pagefile_available_bytes as f64 / 1073741824.0
+                            ));
+                            ui.end_row();
+                        });
+                    ui.add(
+                        egui::ProgressBar::new((r.memory.utilization_percent / 100.0).clamp(0.0, 1.0) as f32)
+                            .show_percentage(),
+                    );
+                    ui.separator();
+                    ui.heading(format!("GPU / адаптеры wgpu ({})", r.gpus.len()));
+                    if r.gpus.is_empty() {
+                        ui.label("wgpu-адаптеры не найдены");
+                    }
+                    for (i, gpu) in r.gpus.iter().enumerate() {
+                        let color = if gpu.active {
+                            egui::Color32::from_rgb(120, 230, 140)
+                        } else {
+                            egui::Color32::LIGHT_GRAY
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "#{} {}{}",
+                                i + 1,
+                                gpu.info.summary(),
+                                if gpu.active { " · активен" } else { "" }
+                            ))
+                            .color(color),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "    тип {} · vendor {:#x} · device {:#x} · RTX 40: {} · CUDA-capable: {}",
+                                gpu.info.device_type,
+                                gpu.info.vendor,
+                                gpu.info.device,
+                                if gpu.info.is_rtx40 { "да" } else { "нет" },
+                                if gpu.cuda_capable { "да" } else { "нет" }
+                            ))
+                            .small(),
+                        );
+                    }
+                    ui.separator();
+                    ui.heading("CUDA");
+                    egui::Grid::new("scan_cuda_grid")
+                        .striped(true)
+                        .num_columns(2)
+                        .show(ui, |ui| {
+                            ui.label("Runtime / libcuda");
+                            ui.monospace(if r.cuda.runtime_present { "обнаружен" } else { "не найден" });
+                            ui.end_row();
+                            ui.label("Инициализирована (cuInit)");
+                            ui.monospace(if r.cuda.initialized { "да" } else { "нет" });
+                            ui.end_row();
+                            ui.label("CUDA-устройств");
+                            ui.monospace(r.cuda.device_count.to_string());
+                            ui.end_row();
+                            ui.label("Версия драйвера");
+                            ui.monospace(r.cuda.driver_version.clone().unwrap_or_else(|| "—".into()));
+                            ui.end_row();
+                            ui.label("nvidia-smi");
+                            ui.monospace(if r.cuda.nvidia_smi_available { "доступен" } else { "недоступен" });
+                            ui.end_row();
+                            ui.label("CUDA_PATH / toolkit");
+                            ui.monospace(r.cuda.toolkit_path.clone().unwrap_or_else(|| "—".into()));
+                            ui.end_row();
+                        });
+                    for dev in &r.cuda.devices {
+                        ui.label(RichText::new(format!("CUDA device: {dev}")).monospace());
+                    }
+                    for gpu in &r.cuda.nvidia_smi_gpus {
+                        ui.label(RichText::new(format!("nvidia-smi: {gpu}")).small().monospace());
+                    }
+                    if let Some(err) = &r.cuda.error {
+                        ui.label(RichText::new(format!("CUDA ошибка: {err}")).color(egui::Color32::YELLOW));
+                    }
+                    ui.separator();
+                    egui::CollapsingHeader::new("JSON отчёта")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            let mut json_text = r.to_json_string();
+                            ui.add(
+                                egui::TextEdit::multiline(&mut json_text)
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(18)
+                                    .font(egui::TextStyle::Monospace),
+                            );
+                        });
+                });
+            });
+        });
+        if do_scan {
+            self.system_scan_action();
+        }
+    }
+
+    fn neural_tab_ui(&mut self, ui: &mut egui::Ui) {
+        let mut do_generate = false;
+        let mut do_train = false;
+        let mut do_predict = false;
+        let mut do_save = false;
+        let mut do_load = false;
+        let mut do_warm = false;
+        let mut do_gnn = false;
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(380.0);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.heading("Нейросети на Rust");
+                    ui.label(RichText::new("U-Net суррогаты полей + графовая GNN/PINN").small());
+                    ui.label(
+                        RichText::new(
+                            self.neural_model
+                                .as_ref()
+                                .map(|m| m.backend_label())
+                                .unwrap_or_else(|| "Rust native U-Net (CPU)".into()),
+                        )
+                        .small(),
+                    );
+                    ui.separator();
+                    ui.label(RichText::new("U-Net (синтетическая физика)").strong());
+                    egui::ComboBox::from_id_source("neural_kind_combo")
+                        .selected_text(self.neural_kind.as_str())
+                        .show_ui(ui, |ui| {
+                            for kind in SurrogateKind::ALL {
+                                ui.selectable_value(&mut self.neural_kind, kind, kind.as_str());
+                            }
+                        });
+                    let spec = self.neural_kind.spec();
+                    ui.label(
+                        RichText::new(format!(
+                            "{} → {} каналов · вход {:?} · выход {:?}",
+                            spec.in_channels, spec.out_channels, spec.input_names, spec.output_names
+                        ))
+                        .small(),
+                    );
+                    egui::Grid::new("neural_params_grid")
+                        .num_columns(2)
+                        .spacing(egui::vec2(8.0, 4.0))
+                        .show(ui, |ui| {
+                            ui.label("Размер сетки (кратно 4)");
+                            ui.add(
+                                egui::DragValue::new(&mut self.neural_grid_size)
+                                    .speed(4)
+                                    .clamp_range(16..=64),
+                            );
+                            ui.end_row();
+                            ui.label("Примеров в датасете");
+                            ui.add(egui::DragValue::new(&mut self.neural_samples).clamp_range(1..=16));
+                            ui.end_row();
+                            ui.label("Эпох обучения");
+                            ui.add(egui::DragValue::new(&mut self.neural_epochs).clamp_range(0..=50));
+                            ui.end_row();
+                            ui.label("Batch size");
+                            ui.add(egui::DragValue::new(&mut self.neural_batch_size).clamp_range(1..=8));
+                            ui.end_row();
+                            ui.label("Learning rate");
+                            ui.add(
+                                egui::DragValue::new(&mut self.neural_lr)
+                                    .speed(1e-4)
+                                    .clamp_range(1e-5..=0.05),
+                            );
+                            ui.end_row();
+                            ui.label("Seed");
+                            ui.add(egui::DragValue::new(&mut self.neural_seed));
+                            ui.end_row();
+                        });
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Сгенерировать синтетику").clicked() {
+                            do_generate = true;
+                        }
+                        if ui.button("Обучить U-Net").clicked() {
+                            do_train = true;
+                        }
+                        if ui.button("Инференс").clicked() {
+                            do_predict = true;
+                        }
+                        if ui.button("Warm start 3D").clicked() {
+                            do_warm = true;
+                        }
+                    });
+                    ui.separator();
+                    ui.label("Чекпоинт весов (TSPUNET1)");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.neural_checkpoint_path)
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Сохранить чекпоинт").clicked() {
+                            do_save = true;
+                        }
+                        if ui.button("Загрузить чекпоинт").clicked() {
+                            do_load = true;
+                        }
+                    });
+                    ui.separator();
+                    ui.label(RichText::new("GNN / PINN / гейт качества ВАХ").strong());
+                    ui.label(
+                        RichText::new("Граф сетки: kNN/тетраэдры → message passing → Id/Qg/Qd/Qs").small(),
+                    );
+                    if ui.button("Демо GNN (2×2×2, compact)").clicked() {
+                        do_gnn = true;
+                    }
+                    ui.separator();
+                    ui.label(RichText::new("Журнал").strong());
+                    if self.neural_log.is_empty() {
+                        ui.label(RichText::new("—").small());
+                    }
+                    for line in &self.neural_log {
+                        ui.label(RichText::new(line).small().monospace());
+                    }
+                });
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.heading("Результаты суррогатов (Rust)");
+                    if let Some(ds) = &self.neural_dataset {
+                        let (h, w) = ds.grid_size();
+                        ui.label(format!(
+                            "Датасет '{}': {} примеров {}×{} · вход {:?} · цель {:?}",
+                            ds.kind.as_str(),
+                            ds.samples(),
+                            h,
+                            w,
+                            ds.inputs.shape(),
+                            ds.targets.shape()
+                        ));
+                    } else {
+                        ui.label("Сгенерируйте синтетический датасет.");
+                    }
+                    if let Some(report) = &self.neural_report {
+                        ui.separator();
+                        ui.label(RichText::new("Обучение U-Net").strong());
+                        egui::Grid::new("neural_report_grid")
+                            .striped(true)
+                            .num_columns(2)
+                            .show(ui, |ui| {
+                                for (label, value) in [
+                                    ("Тип", report.kind.clone()),
+                                    ("Параметров", report.parameter_count.to_string()),
+                                    ("Эпох / batch", format!("{} / {}", report.epochs, report.batch_size)),
+                                    ("Learning rate", format!("{:.2e}", report.lr)),
+                                    ("Примеров / сетка", format!("{} / {}", report.samples, report.grid_size)),
+                                    ("Начальный loss", format!("{:.5e}", report.initial_loss)),
+                                    ("Конечный loss", format!("{:.5e}", report.final_loss)),
+                                    ("Время [мс]", report.elapsed_ms.to_string()),
+                                    ("Backend", report.backend.clone()),
+                                ] {
+                                    ui.label(label);
+                                    ui.monospace(value);
+                                    ui.end_row();
+                                }
+                            });
+                        if !report.epoch_losses.is_empty() {
+                            ui.label(RichText::new("Loss по эпохам").small());
+                            ui.monospace(
+                                report
+                                    .epoch_losses
+                                    .iter()
+                                    .map(|v| format!("{v:.4e}"))
+                                    .collect::<Vec<_>>()
+                                    .join(" · "),
+                            );
+                        }
+                    }
+                    if let Some(m) = &self.neural_heldout {
+                        ui.separator();
+                        ui.label(
+                            RichText::new("Точность на контрольной выборке (held-out, NFR-REL-04)")
+                                .strong(),
+                        );
+                        egui::Grid::new("neural_heldout_grid")
+                            .striped(true)
+                            .num_columns(2)
+                            .show(ui, |ui| {
+                                for (label, value) in [
+                                    ("MSE", format!("{:.5e}", m.mse)),
+                                    ("RMSE", format!("{:.5e}", m.rmse)),
+                                    ("MAE", format!("{:.5e}", m.mae)),
+                                    ("Max |err|", format!("{:.5e}", m.max_abs)),
+                                    ("Примеров", m.samples.to_string()),
+                                ] {
+                                    ui.label(label);
+                                    ui.monospace(value);
+                                    ui.end_row();
+                                }
+                            });
+                    }
+                    if let Some(pred) = &self.neural_prediction {
+                        let out_channels = pred.c;
+                        if out_channels > 0 {
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label("Канал визуализации");
+                                ui.add(
+                                    egui::DragValue::new(&mut self.neural_view_channel)
+                                        .clamp_range(0..=out_channels.saturating_sub(1)),
+                                );
+                            });
+                        }
+                        let ch = self.neural_view_channel.min(out_channels.saturating_sub(1));
+                        ui.horizontal(|ui| {
+                            tensor_heatmap_ui(ui, pred, 0, ch, "Предсказание U-Net", 220.0);
+                            if let Some(ds) = &self.neural_dataset {
+                                tensor_heatmap_ui(ui, &ds.targets, 0, ch, "Целевое поле", 220.0);
+                            }
+                        });
+                    }
+                    if let Some(warm) = &self.neural_warm {
+                        ui.separator();
+                        ui.label(RichText::new("Warm start 3D").strong());
+                        ui.monospace(format!(
+                            "kind={} shape={:?} backend={}",
+                            warm.kind.as_str(),
+                            warm.shape,
+                            warm.backend
+                        ));
+                        for ch in 0..warm.shape[0] {
+                            let (min_v, max_v) = warm.min_max(ch);
+                            ui.monospace(format!("канал {ch}: [{min_v:.4e}; {max_v:.4e}]"));
+                        }
+                        warm_slice_ui(ui, warm, 0, 260.0);
+                    }
+                    if let Some(gnn) = &self.gnn_demo {
+                        ui.separator();
+                        ui.heading("GNN-суррогат (Rust)");
+                        ui.monospace(format!(
+                            "{} узлов · {} рёбер · backend: {}",
+                            gnn.node_count, gnn.edge_count, gnn.backend
+                        ));
+                        ui.label(RichText::new("Интегралы [Id, Qg, Qd, Qs]").strong());
+                        ui.monospace(format!(
+                            "Id={:.4e} · Qg={:.4e} · Qd={:.4e} · Qs={:.4e}",
+                            gnn.integrals[0], gnn.integrals[1], gnn.integrals[2], gnn.integrals[3]
+                        ));
+                        ui.label(RichText::new("PINN-лоссы").strong());
+                        egui::Grid::new("gnn_pinn_grid")
+                            .striped(true)
+                            .num_columns(2)
+                            .show(ui, |ui| {
+                                for (label, value) in [
+                                    ("total", gnn.loss.total),
+                                    ("data", gnn.loss.l_data),
+                                    ("poisson", gnn.loss.l_poisson),
+                                    ("continuity", gnn.loss.l_continuity),
+                                    ("bc", gnn.loss.l_bc),
+                                    ("charge", gnn.loss.l_charge),
+                                ] {
+                                    ui.label(label);
+                                    ui.monospace(format!("{value:.4e}"));
+                                    ui.end_row();
+                                }
+                            });
+                        ui.label(RichText::new("Малосигнальный якобиан").strong());
+                        ui.monospace(format!(
+                            "gm={:.4e} · gds={:.4e} · gmb={:.4e} · Cgg={:.4e} · Cgd={:.4e}",
+                            gnn.jacobian.gm,
+                            gnn.jacobian.gds,
+                            gnn.jacobian.gmb,
+                            gnn.jacobian.cgg,
+                            gnn.jacobian.cgd
+                        ));
+                        let gate_color = if gnn.gate.passed {
+                            egui::Color32::from_rgb(110, 230, 130)
+                        } else {
+                            egui::Color32::from_rgb(240, 110, 100)
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "Гейт качества ВАХ: {} (монотонна: {}, скачок C²: {:.3}, ложных экстремумов: {})",
+                                if gnn.gate.passed { "пройден" } else { "не пройден" },
+                                if gnn.gate.is_monotonic { "да" } else { "нет" },
+                                gnn.gate.max_second_derivative_jump,
+                                gnn.gate.spurious_extrema_count
+                            ))
+                            .color(gate_color),
+                        );
+                        for d in &gnn.gate.details {
+                            ui.label(RichText::new(d).small());
+                        }
+                        ui.label(RichText::new("Id(Vg) по графу").strong());
+                        let points: Vec<[f64; 2]> = gnn
+                            .vg_grid
+                            .iter()
+                            .zip(gnn.id_curve.iter())
+                            .map(|(&x, &y)| [x, y])
+                            .collect();
+                        Plot::new("gnn_iv_plot")
+                            .height(220.0)
+                            .legend(Legend::default())
+                            .show(ui, |plot_ui| {
+                                plot_ui.line(
+                                    Line::new(PlotPoints::from(points)).name("Id(Vg)"),
+                                );
+                            });
+                        ui.label(RichText::new("Warm start узловых полей").strong());
+                        ui.monospace(format!(
+                            "psi_0[0]={:.4e} В · n_0[0]={:.4e} см^-3 · p_0[0]={:.4e} см^-3 · T_0[0]={:.1} K",
+                            gnn.warm_start.psi_0.first().copied().unwrap_or(0.0),
+                            gnn.warm_start.n_0.first().copied().unwrap_or(0.0),
+                            gnn.warm_start.p_0.first().copied().unwrap_or(0.0),
+                            gnn.warm_start.temperature_0.first().copied().unwrap_or(0.0)
+                        ));
+                        egui::CollapsingHeader::new("Узловые поля GNN")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                egui::Grid::new("gnn_node_fields_grid")
+                                    .striped(true)
+                                    .num_columns(5)
+                                    .show(ui, |ui| {
+                                        ui.label("#");
+                                        ui.label("psi");
+                                        ui.label("log10 n");
+                                        ui.label("log10 p");
+                                        ui.label("T");
+                                        ui.end_row();
+                                        for (i, chunk) in gnn.node_fields.chunks_exact(4).enumerate() {
+                                            ui.monospace(i.to_string());
+                                            for &v in chunk {
+                                                ui.monospace(format!("{v:.3e}"));
+                                            }
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                    }
+                });
+            });
+        });
+        if do_generate {
+            self.neural_generate_action();
+        }
+        if do_train {
+            self.neural_train_action();
+        }
+        if do_predict {
+            self.neural_predict_action();
+        }
+        if do_save {
+            self.neural_save_action();
+        }
+        if do_load {
+            self.neural_load_action();
+        }
+        if do_warm {
+            self.neural_warm_start_action();
+        }
+        if do_gnn {
+            self.neural_gnn_demo_action();
+        }
+    }
+
     fn lattice_tab_ui(&mut self, ui: &mut egui::Ui) {
         let mut do_generate = false;
         let mut do_save = false;
@@ -3061,6 +4082,8 @@ impl TspiceWorkbenchApp {
                 (Tab::Presets, "Пресеты подложек"),
                 (Tab::Lattice, "Решётка / Parquet"),
                 (Tab::Defects, "Дефекты"),
+                (Tab::SystemScan, "Сканер ПК"),
+                (Tab::Neural, "Нейросети (Rust)"),
             ] {
                 ui.selectable_value(&mut self.tab, tab, label);
             }
@@ -3405,6 +4428,107 @@ fn defect_map_canvas_ui(ui: &mut egui::Ui, map: &DefectMap) {
     painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.0_f32, egui::Color32::DARK_GRAY));
 }
 
+fn tensor_heatmap_ui(
+    ui: &mut egui::Ui,
+    tensor: &Tensor4,
+    sample: usize,
+    channel: usize,
+    title: &str,
+    size: f32,
+) {
+    let [n, c, h, w] = tensor.shape();
+    if n == 0 || c == 0 || h == 0 || w == 0 || sample >= n || channel >= c {
+        return;
+    }
+    let (mut min_v, mut max_v) = (f32::INFINITY, f32::NEG_INFINITY);
+    for y in 0..h {
+        for x in 0..w {
+            let v = tensor.get(sample, channel, y, x);
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+    }
+    let span = (max_v - min_v).max(1e-9);
+    ui.vertical(|ui| {
+        ui.label(RichText::new(title).small());
+        let (response, painter) = ui.allocate_painter(egui::vec2(size, size), egui::Sense::hover());
+        let rect = response.rect;
+        painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(8, 12, 22));
+        let cell_w = rect.width() / w as f32;
+        let cell_h = rect.height() / h as f32;
+        for y in 0..h {
+            for x in 0..w {
+                let v = tensor.get(sample, channel, y, x);
+                let t = (v - min_v) / span;
+                let cell = egui::Rect::from_min_size(
+                    egui::pos2(rect.left() + x as f32 * cell_w, rect.top() + y as f32 * cell_h),
+                    egui::vec2(cell_w + 0.5, cell_h + 0.5),
+                );
+                painter.rect_filled(cell, 0.0, heat_color(t));
+            }
+        }
+        painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.0_f32, egui::Color32::DARK_GRAY));
+        painter.text(
+            egui::pos2(rect.left() + 4.0, rect.bottom() - 4.0),
+            egui::Align2::LEFT_BOTTOM,
+            format!("[{min_v:.3e}; {max_v:.3e}]"),
+            egui::FontId::monospace(10.0),
+            egui::Color32::LIGHT_GRAY,
+        );
+    });
+}
+
+fn warm_slice_ui(ui: &mut egui::Ui, warm: &WarmStartFields, channel: usize, size: f32) {
+    let [c, nx, ny, nz] = warm.shape;
+    if c == 0 || channel >= c || nx == 0 || ny == 0 || nz == 0 {
+        return;
+    }
+    let iy = ny / 2;
+    let is_carriers = warm.kind == SurrogateKind::Carriers;
+    let value_at = |ix: usize, iz: usize| -> f64 {
+        let v = warm.get(channel, ix, iy, iz);
+        if is_carriers && v > 0.0 {
+            v.log10()
+        } else {
+            v
+        }
+    };
+    let (mut min_v, mut max_v) = (f64::INFINITY, f64::NEG_INFINITY);
+    for ix in 0..nx {
+        for iz in 0..nz {
+            let v = value_at(ix, iz);
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+    }
+    let span = (max_v - min_v).max(1e-9);
+    ui.vertical(|ui| {
+        ui.label(
+            RichText::new(format!(
+                "Срез Y={iy} канала {channel}{} · [{min_v:.3e}; {max_v:.3e}]",
+                if is_carriers { " (log10)" } else { "" }
+            ))
+            .small(),
+        );
+        let (response, painter) = ui.allocate_painter(egui::vec2(size, size), egui::Sense::hover());
+        let rect = response.rect;
+        painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(8, 12, 22));
+        let cell_w = rect.width() / nx as f32;
+        let cell_h = rect.height() / nz as f32;
+        for ix in 0..nx {
+            for iz in 0..nz {
+                let t = ((value_at(ix, iz) - min_v) / span) as f32;
+                let cell = egui::Rect::from_min_size(
+                    egui::pos2(rect.left() + ix as f32 * cell_w, rect.top() + iz as f32 * cell_h),
+                    egui::vec2(cell_w + 0.5, cell_h + 0.5),
+                );
+                painter.rect_filled(cell, 0.0, heat_color(t));
+            }
+        }
+        painter.rect_stroke(rect, 4.0, egui::Stroke::new(1.0_f32, egui::Color32::DARK_GRAY));
+    });
+}
+
 fn num_field(ui: &mut egui::Ui, label: &str, value: &mut f64) {
     ui.label(label);
     ui.add(egui::DragValue::new(value).speed(0.01).max_decimals(6));
@@ -3465,6 +4589,8 @@ impl eframe::App for TspiceWorkbenchApp {
             Tab::Presets => self.presets_tab_ui(ui),
             Tab::Lattice => self.lattice_tab_ui(ui),
             Tab::Defects => self.defects_tab_ui(ui),
+            Tab::SystemScan => self.system_scan_tab_ui(ui),
+            Tab::Neural => self.neural_tab_ui(ui),
         });
     }
 }
@@ -3555,5 +4681,63 @@ mod tests {
         app.error = None;
         app.defect_map_from_lattice_action();
         assert!(app.error.is_some());
+    }
+
+    #[test]
+    fn workbench_has_system_scan_and_neural_defaults() {
+        let app = TspiceWorkbenchApp::default();
+        assert!(app.system_report.is_none());
+        assert!(!app.system_scan_auto_attempted);
+        assert_eq!(app.neural_kind, SurrogateKind::Poisson);
+        assert!(app.neural_grid_size >= 16);
+        assert_eq!(app.neural_grid_size % 4, 0);
+    }
+
+    #[test]
+    fn workbench_system_scan_action_populates_report() {
+        let mut app = TspiceWorkbenchApp::default();
+        app.system_scan_action();
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert!(app.system_scan_auto_attempted);
+        let report = app.system_report.clone().expect("scan report");
+        assert!(report.cpu.logical_cores >= 1);
+        assert!(report.memory.total_bytes > 0);
+        assert!(!app.system_scan_log.is_empty());
+        let json = report.to_json_string();
+        assert!(json.contains("\"cpu\""));
+        assert!(json.contains("\"cuda\""));
+    }
+
+    #[test]
+    fn workbench_neural_generate_train_and_gnn_demo_actions_work() {
+        let mut app = TspiceWorkbenchApp::default();
+        app.neural_kind = SurrogateKind::Poisson;
+        app.neural_samples = 1;
+        app.neural_grid_size = 16;
+        app.neural_epochs = 0;
+        app.neural_batch_size = 1;
+        app.neural_seed = 7;
+        app.neural_generate_action();
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert!(app.neural_dataset.is_some());
+
+        app.neural_train_action();
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert!(app.neural_model.is_some());
+        assert!(app.neural_report.is_some());
+        assert!(app.neural_heldout.is_some());
+
+        app.neural_predict_action();
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert!(app.neural_prediction.is_some());
+
+        app.neural_gnn_demo_action();
+        assert!(app.error.is_none(), "{:?}", app.error);
+        let demo = app.gnn_demo.clone().expect("gnn demo");
+        assert_eq!(demo.node_count, 8);
+        assert!(demo.edge_count > 0);
+        assert_eq!(demo.id_curve.len(), 25);
+        assert!(demo.loss.total.is_finite());
+        assert!(demo.jacobian.gm.is_finite());
     }
 }

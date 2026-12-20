@@ -257,6 +257,32 @@ impl GpuAdapterInfo {
             "is_rtx40": self.is_rtx40,
         })
     }
+
+    /// Перечисляет все GPU/адаптеры, видимые wgpu, без создания устройства.
+    pub fn scan_adapters() -> Vec<GpuAdapterInfo> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
+        let mut result = Vec::new();
+        for adapter in instance.enumerate_adapters(wgpu::Backends::all()) {
+            let info = adapter.get_info();
+            let lower = info.name.to_ascii_lowercase();
+            let entry = GpuAdapterInfo {
+                vram_bytes: estimate_vram_bytes(&info, &adapter),
+                supports_f64: adapter.features().contains(wgpu::Features::SHADER_F64),
+                is_rtx40: lower.contains("rtx 40") || lower.contains("rtx40"),
+                name: info.name,
+                backend: format!("{:?}", info.backend),
+                device_type: format!("{:?}", info.device_type),
+                vendor: info.vendor,
+                device: info.device,
+            };
+            if !result.iter().any(|a: &GpuAdapterInfo| {
+                a.name == entry.name && a.backend == entry.backend && a.device == entry.device
+            }) {
+                result.push(entry);
+            }
+        }
+        result
+    }
 }
 
 /// Параметры f32-ядра поля кристаллической решётки.

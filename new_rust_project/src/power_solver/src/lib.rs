@@ -20,6 +20,9 @@ pub mod geometry;
 pub mod parquet;
 pub mod lattice;
 pub mod defects;
+pub mod system_scan;
+pub mod neural;
+pub mod neural_gnn;
 
 pub mod fem;
 pub mod quantum_poisson;
@@ -46,3 +49,15 @@ pub use geometry::{all_geometries, geometry_for_kind, DeviceGeometry, GeometryLa
 pub use lattice::{generate_lattice, generate_lattice_for_kind, LatticeParams, LatticeSnapshot};
 pub use defects::{calculate_defects, compute_defect_map, DefectMap, DefectParams, DefectReport};
 pub use parquet::{parquet_file_info, read_parquet, write_parquet, ParquetFileInfo, ParquetTable};
+pub use system_scan::{scan_system, CpuInfo, CudaStatus, GpuScanEntry, MemoryInfo, SystemScanReport};
+pub use neural::{
+    all_model_specs, create_test_example, evaluate, generate_test_examples, load_checkpoint,
+    model_spec, predict_field_warm_start, save_checkpoint, train_model, CheckpointMetadata,
+    EvalMetrics, FieldDataset, ModelSpec, SurrogateKind, Tensor4, TrainingConfig, TrainingReport,
+    UnetModel, WarmStartFields, WarmStartParams,
+};
+pub use neural_gnn::{
+    check_iv_quality_gates, compute_iv_jacobian, prepare_warm_start, GraphData, GraphMeshEncoder,
+    GnnConfig, GnnOutput, GnnWarmStart, IvJacobian, OperatingPoint, PhysicsInformedLoss,
+    QualityGateReport, SemiconductorGnn,
+};
