@@ -339,11 +339,7 @@ pub fn solve_memory_transport(
         .iter()
         .map(|value| value[1].abs() as f64)
         .fold(0.0, f64::max);
-    let mean_sigma = profile_a
-        .iter()
-        .map(|value| value[3] as f64)
-        .sum::<f64>()
-        / path_nodes as f64;
+    let mean_sigma = profile_a.iter().map(|value| value[3] as f64).sum::<f64>() / path_nodes as f64;
     let c_high = params.vacancy_concentration_cm3 * 1e6;
     let c_low = (c_high * 1e-3).max(1.0);
     let width = 1.5 / (path_nodes - 1) as f64;
@@ -356,11 +352,8 @@ pub fn solve_memory_transport(
                 })
                 .sum::<f64>()
             / path_nodes as f64;
-    let concentration_final_mean = profile_b
-        .iter()
-        .map(|value| value[0] as f64)
-        .sum::<f64>()
-        / path_nodes as f64;
+    let concentration_final_mean =
+        profile_b.iter().map(|value| value[0] as f64).sum::<f64>() / path_nodes as f64;
     let mass_error = if concentration_initial_mean > 0.0 {
         (concentration_final_mean - concentration_initial_mean) / concentration_initial_mean
     } else {
@@ -368,7 +361,10 @@ pub fn solve_memory_transport(
     };
     let mut metrics = HashMap::new();
     metrics.insert("HOPPING_CURRENT_A".into(), current_a);
-    metrics.insert("HOPPING_CURRENT_DENSITY_A_M2".into(), signed_current_density);
+    metrics.insert(
+        "HOPPING_CURRENT_DENSITY_A_M2".into(),
+        signed_current_density,
+    );
     metrics.insert("HOPPING_CONDUCTIVITY_MEAN_S_M".into(), mean_sigma);
     metrics.insert("MAX_ELECTRIC_FIELD_V_M".into(), max_field);
     metrics.insert("MAX_VACANCY_FLUX_M2_S".into(), max_flux);

@@ -189,18 +189,36 @@ impl SystemScanReport {
                     "GPU: {}{}{}{}\n",
                     gpu.info.summary(),
                     if gpu.active { " [активна]" } else { "" },
-                    if gpu.info.is_rtx40 { " [RTX 40]" } else if gpu.info.is_rtx30 { " [RTX 30]" } else { "" },
+                    if gpu.info.is_rtx40 {
+                        " [RTX 40]"
+                    } else if gpu.info.is_rtx30 {
+                        " [RTX 30]"
+                    } else {
+                        ""
+                    },
                     if gpu.cuda_capable { " [CUDA]" } else { "" }
                 ));
             }
         }
         out.push_str(&format!(
             "CUDA: runtime={}, инициализация={}, устройств={}, драйвер={}, nvidia-smi={}{}\n",
-            if self.cuda.runtime_present { "да" } else { "нет" },
-            if self.cuda.initialized { "да" } else { "нет" },
+            if self.cuda.runtime_present {
+                "да"
+            } else {
+                "нет"
+            },
+            if self.cuda.initialized {
+                "да"
+            } else {
+                "нет"
+            },
             self.cuda.device_count,
             self.cuda.driver_version.as_deref().unwrap_or("н/д"),
-            if self.cuda.nvidia_smi_available { "да" } else { "нет" },
+            if self.cuda.nvidia_smi_available {
+                "да"
+            } else {
+                "нет"
+            },
             self.cuda
                 .error
                 .as_ref()
@@ -254,11 +272,16 @@ fn scan_gpus() -> Vec<GpuScanEntry> {
         .map(|info| {
             let is_active = active
                 .as_ref()
-                .map(|a| a.name == info.name && a.backend == info.backend && a.device == info.device)
+                .map(|a| {
+                    a.name == info.name && a.backend == info.backend && a.device == info.device
+                })
                 .unwrap_or(false);
             let lower = info.name.to_ascii_lowercase();
             GpuScanEntry {
-                cuda_capable: lower.contains("nvidia") || lower.contains("geforce") || lower.contains("quadro") || lower.contains("tesla"),
+                cuda_capable: lower.contains("nvidia")
+                    || lower.contains("geforce")
+                    || lower.contains("quadro")
+                    || lower.contains("tesla"),
                 info,
                 active: is_active,
             }
@@ -300,10 +323,7 @@ mod platform {
     #[link(name = "kernel32")]
     extern "system" {
         fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
-        fn GetLogicalProcessorInformation(
-            buffer: *mut c_void,
-            return_length: *mut u32,
-        ) -> i32;
+        fn GetLogicalProcessorInformation(buffer: *mut c_void, return_length: *mut u32) -> i32;
         fn GetActiveProcessorCount(group_number: u16) -> u32;
         fn GetSystemTimes(
             idle_time: *mut FileTime,
@@ -451,18 +471,22 @@ mod platform {
     }
 
     pub(super) fn cpu_info() -> CpuInfo {
-        let brand = registry_string(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Unknown x86_64 CPU".to_string());
-        let vendor = registry_string(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "VendorIdentifier")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Unknown".to_string());
-        let base_frequency_mhz = registry_dword(
+        let brand = registry_string(
             r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
-            "~MHz",
-        );
+            "ProcessorNameString",
+        )
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Unknown x86_64 CPU".to_string());
+        let vendor = registry_string(
+            r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+            "VendorIdentifier",
+        )
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Unknown".to_string());
+        let base_frequency_mhz =
+            registry_dword(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "~MHz");
         let logical_cores = unsafe {
             let count = GetActiveProcessorCount(0xFFFF);
             if count > 0 {
@@ -648,7 +672,10 @@ mod platform {
         let cu_device_get_name: Option<extern "system" fn(*mut u8, i32, i32) -> i32> =
             std::mem::transmute(GetProcAddress(handle, b"cuDeviceGetName\0".as_ptr()));
         if cu_init.is_none() || cu_device_get_count.is_none() {
-            status.error = Some(format!("{}: отсутствуют символы cuInit/cuDeviceGetCount", dll));
+            status.error = Some(format!(
+                "{}: отсутствуют символы cuInit/cuDeviceGetCount",
+                dll
+            ));
             FreeLibrary(handle);
             return status;
         }
@@ -672,9 +699,9 @@ mod platform {
                         let mut buf = [0u8; 256];
                         if get_name(buf.as_mut_ptr(), buf.len() as i32, dev) == 0 {
                             let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-                            status.devices.push(
-                                String::from_utf8_lossy(&buf[..end]).trim().to_string(),
-                            );
+                            status
+                                .devices
+                                .push(String::from_utf8_lossy(&buf[..end]).trim().to_string());
                         }
                     }
                 }
@@ -795,9 +822,13 @@ mod platform {
     pub(super) fn cuda_status() -> CudaStatus {
         let mut status = CudaStatus::default();
         status.toolkit_path = std::env::var("CUDA_PATH").ok().filter(|s| !s.is_empty());
-        status.runtime_present = ["/usr/lib/x86_64-linux-gnu/libcuda.so.1", "/usr/lib/libcuda.so.1", "/usr/local/cuda/lib64/libcuda.so"]
-            .iter()
-            .any(|p| std::path::Path::new(p).exists());
+        status.runtime_present = [
+            "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
+            "/usr/lib/libcuda.so.1",
+            "/usr/local/cuda/lib64/libcuda.so",
+        ]
+        .iter()
+        .any(|p| std::path::Path::new(p).exists());
         if let Ok(output) = std::process::Command::new("nvidia-smi")
             .args([
                 "--query-gpu=name,memory.total,driver_version,compute_cap",
@@ -862,7 +893,9 @@ mod tests {
         assert!(report.cpu.physical_cores >= 1);
         assert!(report.memory.total_bytes > 0);
         assert!(report.memory.used_bytes <= report.memory.total_bytes);
-        assert!(report.memory.utilization_percent >= 0.0 && report.memory.utilization_percent <= 100.0);
+        assert!(
+            report.memory.utilization_percent >= 0.0 && report.memory.utilization_percent <= 100.0
+        );
         assert!(!report.hostname.is_empty());
         assert!(report.to_json().get("cpu").is_some());
         assert!(report.summary().contains("CPU:"));

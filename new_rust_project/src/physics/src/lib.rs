@@ -15,5 +15,6 @@ pub mod reduced_pde;
 pub mod system_scan;
 pub mod tcad;
 pub mod tcad_linear;
+pub mod tcad_mna;
 pub mod tcad_trajectory;
 pub mod verification;

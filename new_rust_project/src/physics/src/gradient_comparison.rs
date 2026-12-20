@@ -92,7 +92,10 @@ pub enum JacobianError {
     /// Попытка использовать численные разности для схемной линеаризации Ньютона.
     NumericalDiffForbiddenForNewton,
     /// Сработал gate проверки монотонности или C²-непрерывности (эффект Рунге, НФТ.5.2).
-    SmoothnessGateRejected { reason: String, max_oscillation_score: f64 },
+    SmoothnessGateRejected {
+        reason: String,
+        max_oscillation_score: f64,
+    },
     /// Ошибка разбора поведенческого выражения при setup.
     BytecodeCompileError(String),
     /// Вырожденный или нечисловой якобиан (singular matrix / timestep too small).
@@ -418,7 +421,8 @@ pub struct AutomaticDifferentiationModel {
 impl AutomaticDifferentiationModel {
     fn eval_branch_dual(&self, vg: Dual, vd: Dual, vs: Dual, dt: f64) -> (Dual, Dual) {
         let v_dev = vd.sub(vs);
-        let v_gate_mod = Dual::constant(1.0).add(vg.mul(Dual::constant(0.25)).tanh().mul(Dual::constant(0.3)));
+        let v_gate_mod =
+            Dual::constant(1.0).add(vg.mul(Dual::constant(0.25)).tanh().mul(Dual::constant(0.3)));
 
         // Неявный шаг интегрирования внутреннего состояния w(t) через idt()/ddt()
         let ron = Dual::constant(self.ron);
@@ -427,14 +431,19 @@ impl AutomaticDifferentiationModel {
         let r_approx = roff.add(ron.sub(roff).mul(w0));
         let i_est = v_dev.div(r_approx);
 
-        let k_drift = Dual::constant(self.mobility_v * self.ron / (self.thickness_m * self.thickness_m));
+        let k_drift =
+            Dual::constant(self.mobility_v * self.ron / (self.thickness_m * self.thickness_m));
         let window = Dual::constant((1.0 - (2.0 * self.w_prev - 1.0).powi(2)).max(0.05));
         let dw_dt = k_drift.mul(i_est).mul(window).mul(v_gate_mod);
 
         let w_new_raw = w0.add(dw_dt.mul(Dual::constant(dt.max(1e-12))));
         // Гладкий ограничитель [0, 1] через сигмоиду
         let sig = Dual::constant(1.0).div(
-            Dual::constant(1.0).add(Dual::constant(6.0).mul(Dual::constant(0.5).sub(w_new_raw)).exp()),
+            Dual::constant(1.0).add(
+                Dual::constant(6.0)
+                    .mul(Dual::constant(0.5).sub(w_new_raw))
+                    .exp(),
+            ),
         );
 
         let r_eff = roff.add(ron.sub(roff).mul(sig));
@@ -442,7 +451,9 @@ impl AutomaticDifferentiationModel {
 
         // Динамический ток смещения ddt(Q) = (Q(t) - Q(t-dt)) / dt
         let qg = Dual::constant(self.c_par).mul(vg.sub(vs));
-        let i_disp = qg.sub(Dual::constant(self.q_prev)).div(Dual::constant(dt.max(1e-12)));
+        let i_disp = qg
+            .sub(Dual::constant(self.q_prev))
+            .div(Dual::constant(dt.max(1e-12)));
         let i_total = i_static.add(i_disp);
 
         (i_total, qg)
@@ -519,7 +530,11 @@ pub struct SymbolicAndBytecodeModel {
 
 impl SymbolicAndBytecodeModel {
     /// Однократная компиляция символьного описания при setup.
-    pub fn compile(ops: Vec<BytecodeOp>, clip_limit: f64, cox_eff: f64) -> Result<Self, JacobianError> {
+    pub fn compile(
+        ops: Vec<BytecodeOp>,
+        clip_limit: f64,
+        cox_eff: f64,
+    ) -> Result<Self, JacobianError> {
         if ops.is_empty() {
             return Err(JacobianError::BytecodeCompileError(
                 "Пустой поток инструкций B-source".to_string(),
@@ -533,7 +548,13 @@ impl SymbolicAndBytecodeModel {
     }
 
     /// Предустановленный байт-код для поведенческой ВАХ TFET/HEMT: I0 * softplus(k1*Vgs - k2) * tanh(k3*Vds).
-    pub fn compile_behavioral_fet(i_scale: f64, k_vg: f64, v_shift: f64, k_vd: f64, cox_eff: f64) -> Self {
+    pub fn compile_behavioral_fet(
+        i_scale: f64,
+        k_vg: f64,
+        v_shift: f64,
+        k_vd: f64,
+        cox_eff: f64,
+    ) -> Self {
         Self {
             ops: vec![
                 BytecodeOp::PushConst(i_scale),
@@ -578,26 +599,42 @@ impl SymbolicAndBytecodeModel {
                 BytecodeOp::LoadVgs => stack.push(self.soft_clip(vgs)),
                 BytecodeOp::LoadVds => stack.push(self.soft_clip(vds)),
                 BytecodeOp::Add => {
-                    let b = stack.pop().ok_or_else(|| JacobianError::BytecodeCompileError("Stack underflow".into()))?;
-                    let a = stack.pop().ok_or_else(|| JacobianError::BytecodeCompileError("Stack underflow".into()))?;
+                    let b = stack.pop().ok_or_else(|| {
+                        JacobianError::BytecodeCompileError("Stack underflow".into())
+                    })?;
+                    let a = stack.pop().ok_or_else(|| {
+                        JacobianError::BytecodeCompileError("Stack underflow".into())
+                    })?;
                     stack.push(self.soft_clip(a.add(b)));
                 }
                 BytecodeOp::Sub => {
-                    let b = stack.pop().ok_or_else(|| JacobianError::BytecodeCompileError("Stack underflow".into()))?;
-                    let a = stack.pop().ok_or_else(|| JacobianError::BytecodeCompileError("Stack underflow".into()))?;
+                    let b = stack.pop().ok_or_else(|| {
+                        JacobianError::BytecodeCompileError("Stack underflow".into())
+                    })?;
+                    let a = stack.pop().ok_or_else(|| {
+                        JacobianError::BytecodeCompileError("Stack underflow".into())
+                    })?;
                     stack.push(self.soft_clip(a.sub(b)));
                 }
                 BytecodeOp::Mul => {
-                    let b = stack.pop().ok_or_else(|| JacobianError::BytecodeCompileError("Stack underflow".into()))?;
-                    let a = stack.pop().ok_or_else(|| JacobianError::BytecodeCompileError("Stack underflow".into()))?;
+                    let b = stack.pop().ok_or_else(|| {
+                        JacobianError::BytecodeCompileError("Stack underflow".into())
+                    })?;
+                    let a = stack.pop().ok_or_else(|| {
+                        JacobianError::BytecodeCompileError("Stack underflow".into())
+                    })?;
                     stack.push(self.soft_clip(a.mul(b)));
                 }
                 BytecodeOp::Tanh => {
-                    let a = stack.pop().ok_or_else(|| JacobianError::BytecodeCompileError("Stack underflow".into()))?;
+                    let a = stack.pop().ok_or_else(|| {
+                        JacobianError::BytecodeCompileError("Stack underflow".into())
+                    })?;
                     stack.push(a.tanh());
                 }
                 BytecodeOp::Softplus => {
-                    let a = stack.pop().ok_or_else(|| JacobianError::BytecodeCompileError("Stack underflow".into()))?;
+                    let a = stack.pop().ok_or_else(|| {
+                        JacobianError::BytecodeCompileError("Stack underflow".into())
+                    })?;
                     let c = a.val.clamp(-30.0, 30.0);
                     let e = c.exp();
                     let val = if c > 20.0 { c } else { e.ln_1p() };
@@ -681,7 +718,11 @@ where
 
     /// Проверяет сетку смещений на монотонность (gm >= 0, gds >= 0) и отсутствие
     /// высокочастотных осцилляций второй производной (эффект Рунге, НФТ.5.2).
-    pub fn run_smoothness_gate(&mut self, vg_grid: &[f64], vd_fixed: f64) -> Result<SmoothnessGateReport, JacobianError> {
+    pub fn run_smoothness_gate(
+        &mut self,
+        vg_grid: &[f64],
+        vd_fixed: f64,
+    ) -> Result<SmoothnessGateReport, JacobianError> {
         if vg_grid.len() < 4 {
             return Err(JacobianError::SmoothnessGateRejected {
                 reason: "Недостаточно точек для проверки C²-гладкости".to_string(),
@@ -760,7 +801,9 @@ where
     ) -> Result<DeviceJacobian, JacobianError> {
         if purpose == EvaluationPurpose::CircuitNewtonLinearization && !self.gate_verified {
             return Err(JacobianError::SmoothnessGateRejected {
-                reason: "Использование NeuralAutodiff в шаге Ньютона без пройденного gate запрещено".to_string(),
+                reason:
+                    "Использование NeuralAutodiff в шаге Ньютона без пройденного gate запрещено"
+                        .to_string(),
                 max_oscillation_score: f64::INFINITY,
             });
         }
@@ -895,7 +938,9 @@ mod tests {
         let solver = NewtonRaphsonDaeConsumer::default();
 
         let analytic = AnalyticCModel::default();
-        let res_ana = solver.solve_load_line(&analytic, 0.9, 1.2, 1_000.0, 1e-9).unwrap();
+        let res_ana = solver
+            .solve_load_line(&analytic, 0.9, 1.2, 1_000.0, 1e-9)
+            .unwrap();
         assert!(res_ana.final_residual <= 1e-11);
 
         let ad = AutomaticDifferentiationModel {
@@ -907,11 +952,15 @@ mod tests {
             q_prev: 0.0,
             c_par: 1e-15,
         };
-        let res_ad = solver.solve_load_line(&ad, 0.8, 1.0, 2_000.0, 1e-6).unwrap();
+        let res_ad = solver
+            .solve_load_line(&ad, 0.8, 1.0, 2_000.0, 1e-6)
+            .unwrap();
         assert!(res_ad.final_residual <= 1e-11);
 
         let sym = SymbolicAndBytecodeModel::compile_behavioral_fet(1e-3, 4.0, 1.2, 3.0, 1e-14);
-        let res_sym = solver.solve_load_line(&sym, 0.8, 1.2, 1_500.0, 1e-9).unwrap();
+        let res_sym = solver
+            .solve_load_line(&sym, 0.8, 1.2, 1_500.0, 1e-9)
+            .unwrap();
         assert!(res_sym.final_residual <= 1e-11);
     }
 
@@ -936,7 +985,10 @@ mod tests {
 
         let grid: Vec<f64> = (0..25).map(|i| i as f64 * 0.05).collect();
         let gate_res = oscillatory_nn.run_smoothness_gate(&grid, 0.5);
-        assert!(matches!(gate_res, Err(JacobianError::SmoothnessGateRejected { .. })));
+        assert!(matches!(
+            gate_res,
+            Err(JacobianError::SmoothnessGateRejected { .. })
+        ));
 
         let solver = NewtonRaphsonDaeConsumer::default();
         assert!(matches!(

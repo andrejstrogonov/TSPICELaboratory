@@ -412,11 +412,11 @@ fn vector_dot(left: &[f32], right: &[f32]) -> f32 {
     left.iter().zip(right).map(|(a, b)| a * b).sum()
 }
 
-fn vector_norm(vector: &[f32]) -> f32 {
+pub(crate) fn vector_norm(vector: &[f32]) -> f32 {
     vector_dot(vector, vector).sqrt()
 }
 
-fn fgmres<F>(
+pub(crate) fn fgmres<F>(
     rhs: &[f32],
     restart: usize,
     max_iterations: usize,
@@ -1578,8 +1578,12 @@ impl TcadProblem {
                 }
                 damping *= 0.5;
             }
-            let Some((mut candidate_state, mut candidate_vector, mut candidate_residual, mut candidate_norm)) =
-                accepted
+            let Some((
+                mut candidate_state,
+                mut candidate_vector,
+                mut candidate_residual,
+                mut candidate_norm,
+            )) = accepted
             else {
                 return Err(TcadError::Gpu(format!(
                     "GPU Newton line search не уменьшил невязку после итерации {iteration}: {current_norm} (цель {convergence_target})"
@@ -1611,8 +1615,7 @@ impl TcadProblem {
                     for (value, scale) in accelerated_residual.iter_mut().zip(&residual_scales) {
                         *value /= scale;
                     }
-                    let accelerated_norm =
-                        runtime.tcad_norm_inf_gpu_f32(&accelerated_residual)?;
+                    let accelerated_norm = runtime.tcad_norm_inf_gpu_f32(&accelerated_residual)?;
                     if accelerated_norm < candidate_norm {
                         candidate_state = accelerated_state;
                         candidate_vector = accelerated_vector;
@@ -3439,5 +3442,66 @@ mod tests {
         assert!(mixed_report.terminal_current_a.is_finite());
         assert!(mixed_report.source_current_a.is_finite());
         assert!(mixed_state.potential_v[0].is_finite());
+
+        let mut multi_problem = problem.clone();
+        let mut faces = square_cell_mesh().faces;
+        faces[2].boundary_id = Some(2);
+        faces[3].boundary_id = Some(2);
+        multi_problem.mesh = UnstructuredMesh::from_faces(
+            MeshDimension::TwoD,
+            vec![[0.5, 0.5, 0.0]],
+            vec![1.0],
+            faces,
+        )
+        .unwrap();
+        multi_problem.boundaries.insert(
+            2,
+            BoundaryCondition::OhmicContact {
+                potential_v: 0.0,
+                species_density_m3: vec![1e6],
+            },
+        );
+        let mna = crate::tcad_mna::MnaCircuit::new(
+            3,
+            std::collections::BTreeMap::from([(1, 1), (2, 2)]),
+            vec![
+                crate::tcad_mna::MnaElement::VoltageSource {
+                    from_node: 1,
+                    to_node: 0,
+                    source: CircuitVoltageSource::Dc { voltage_v: 0.0 },
+                },
+                crate::tcad_mna::MnaElement::VoltageSource {
+                    from_node: 2,
+                    to_node: 0,
+                    source: CircuitVoltageSource::Dc { voltage_v: 0.0 },
+                },
+            ],
+        )
+        .unwrap();
+        let previous_mna = crate::tcad_mna::MnaTransientState {
+            node_voltages_v: vec![0.0; 3],
+            branch_currents_a: vec![0.0; 2],
+        };
+        let (mna_state, mna_report) = multi_problem
+            .solve_mixed_mode_mna_gpu(
+                &state,
+                &step,
+                CoupledNewtonConfig {
+                    max_iterations: 12,
+                    residual_tolerance: 1e-2,
+                    linear_tolerance: 1e-3,
+                    krylov_restart: 8,
+                    krylov_max_iterations: 50,
+                    damping: 1.0,
+                    temperature_floor_k: 50.0,
+                },
+                &mna,
+                &previous_mna,
+                0.15,
+            )
+            .unwrap();
+        assert!(mna_report.newton.converged, "{:?}", mna_report.newton);
+        assert_eq!(mna_report.terminal_voltages_v.len(), 2);
+        assert!(mna_state.potential_v[0].is_finite());
     }
 }

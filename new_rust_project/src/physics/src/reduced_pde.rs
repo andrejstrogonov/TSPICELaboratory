@@ -270,8 +270,7 @@ fn solve_single_1d_poisson_newton(
             let rho = Q_E * (p_val - n_val - na_m3);
             let drho_dpsi = -Q_E * (p_val + n_val) / vt;
 
-            let f0 = eps_semi * (psi[0] - psi[1]) / dz
-                + c_ox * (psi[0] - (vg_eff - device.v_fb))
+            let f0 = eps_semi * (psi[0] - psi[1]) / dz + c_ox * (psi[0] - (vg_eff - device.v_fb))
                 - 0.5 * dz * rho;
 
             a[0] = 0.0;
@@ -502,12 +501,8 @@ pub fn solve_pde_characteristics(
     }
 
     // 3. Единый батчевый вызов 1D решателя Пуассона
-    let (_psi_s, q_inv_batch, q_g_batch) = solver.solve_batch(
-        device,
-        &vg_eff_batch,
-        &v_ch_batch,
-        config.poisson_nodes,
-    )?;
+    let (_psi_s, q_inv_batch, q_g_batch) =
+        solver.solve_batch(device, &vg_eff_batch, &v_ch_batch, config.poisson_nodes)?;
 
     // 4. Интегрирование токов по плавному каналу (gradual channel approximation)
     let mu_m2_vs = device.electron_mobility_cm2_vs * 1e-4;

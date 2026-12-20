@@ -12,10 +12,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use tspice_domain::domain::{DeviceKind, DomainError};
-use tspice_domain::geometry::geometry_for_kind;
 use crate::gpu::{DieGridParams, GpuRuntime};
 use crate::lattice::LatticeSnapshot;
+use tspice_domain::domain::{DeviceKind, DomainError};
+use tspice_domain::geometry::geometry_for_kind;
 
 pub const KB_EV_PER_K: f64 = 8.617_333_262e-5;
 
@@ -195,7 +195,8 @@ pub fn calculate_defects(params: &DefectParams) -> Result<DefectReport, DomainEr
     let t_process = params.process_temperature_k;
     let t_op = params.operating_temperature_k;
 
-    let vacancy_process = n_sites * (-params.vacancy_formation_ev / (KB_EV_PER_K * t_process)).exp();
+    let vacancy_process =
+        n_sites * (-params.vacancy_formation_ev / (KB_EV_PER_K * t_process)).exp();
     let interstitial_process =
         n_sites * (-params.interstitial_formation_ev / (KB_EV_PER_K * t_process)).exp();
     let frenkel_process = n_sites
@@ -214,14 +215,19 @@ pub fn calculate_defects(params: &DefectParams) -> Result<DefectReport, DomainEr
     let rho_mismatch = 0.1 * mismatch * mismatch / (a_cm * a_cm);
     let stress_term = 1.0e6 * (params.stress_mpa.max(0.0) / 100.0).powi(2);
     let dislocation_density = rho_mismatch + stress_term;
-    let stacking_fault_probability =
-        (1.0 - (-dislocation_density * 1e-11).exp()).clamp(0.0, 1.0);
+    let stacking_fault_probability = (1.0 - (-dislocation_density * 1e-11).exp()).clamp(0.0, 1.0);
 
     let critical_defect_size_nm = (params.min_feature_nm / 3.0).max(1.0);
-    let killer_density = params.process_defect_density_cm2.max(0.0) * params.killer_fraction.clamp(0.0, 1.0);
-    let (yield_poisson, yield_murphy, yield_seeds, yield_negative_binomial) =
-        yield_models(params.die_area_cm2, params.process_defect_density_cm2.max(0.0), params.clustering_alpha);
-    let yield_defect_limited = (-(params.die_area_cm2 * killer_density)).exp().clamp(0.0, 1.0);
+    let killer_density =
+        params.process_defect_density_cm2.max(0.0) * params.killer_fraction.clamp(0.0, 1.0);
+    let (yield_poisson, yield_murphy, yield_seeds, yield_negative_binomial) = yield_models(
+        params.die_area_cm2,
+        params.process_defect_density_cm2.max(0.0),
+        params.clustering_alpha,
+    );
+    let yield_defect_limited = (-(params.die_area_cm2 * killer_density))
+        .exp()
+        .clamp(0.0, 1.0);
 
     let dominant = if dislocation_density > 1.0e8 {
         "dislocations (mismatch/stress)"
@@ -298,10 +304,7 @@ pub fn defect_density_grid(
 ) -> (Vec<f32>, String) {
     if let Some(gpu) = GpuRuntime::global() {
         let grid = gpu.defect_density_grid_f32(defects, strength, width, height, sigma);
-        (
-            grid,
-            format!("GPU wgpu ({})", gpu.info().name),
-        )
+        (grid, format!("GPU wgpu ({})", gpu.info().name))
     } else {
         (
             cpu_density_grid(defects, strength, width, height, sigma),
@@ -346,7 +349,12 @@ pub fn synthesize_defect_points(
     let mut rng = seed ^ 0xA5A5_5A5A_1234_5678;
     let clusters = cluster_count.max(1).min(64);
     let centers: Vec<[f32; 2]> = (0..clusters)
-        .map(|_| [0.05 + 0.9 * lcg_unit(&mut rng), 0.05 + 0.9 * lcg_unit(&mut rng)])
+        .map(|_| {
+            [
+                0.05 + 0.9 * lcg_unit(&mut rng),
+                0.05 + 0.9 * lcg_unit(&mut rng),
+            ]
+        })
         .collect();
     let mut points = Vec::with_capacity(defect_count);
     let mut strengths = Vec::with_capacity(defect_count);
@@ -380,7 +388,8 @@ pub fn compute_defect_map(
     sigma: f32,
     seed: u64,
 ) -> DefectMap {
-    let (points, strengths) = synthesize_defect_points(defect_count, cluster_count, clustering, seed);
+    let (points, strengths) =
+        synthesize_defect_points(defect_count, cluster_count, clustering, seed);
     let (density, backend) = defect_density_grid(&points, &strengths, width, height, sigma);
     let max_density = density.iter().cloned().fold(0.0f32, f32::max);
     let mean_density = if density.is_empty() {
@@ -432,7 +441,10 @@ pub fn defect_map_from_lattice(
     let mut points = Vec::with_capacity(snapshot.defects.len());
     let mut strengths = Vec::with_capacity(snapshot.defects.len());
     for d in &snapshot.defects {
-        points.push([(d.x_nm as f32 / extent_x).clamp(0.0, 1.0), (d.y_nm as f32 / extent_y).clamp(0.0, 1.0)]);
+        points.push([
+            (d.x_nm as f32 / extent_x).clamp(0.0, 1.0),
+            (d.y_nm as f32 / extent_y).clamp(0.0, 1.0),
+        ]);
         strengths.push(d.strength.abs().max(0.05));
     }
     let (density, backend) = defect_density_grid(&points, &strengths, width, height, sigma);

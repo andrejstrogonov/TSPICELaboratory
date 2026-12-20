@@ -358,11 +358,7 @@ pub fn solve_quantum_fields(
         )
     })?;
     let electric_field = gpu
-        .electric_field_magnitude_f32(
-            &solution.potential_v,
-            shape,
-            [dx, dy, dz],
-        )
+        .electric_field_magnitude_f32(&solution.potential_v, shape, [dx, dy, dz])
         .ok_or_else(|| {
             DomainError::Unsupported(
                 "GPU не смог вычислить модуль градиента Quantum-Poisson".into(),
@@ -390,10 +386,7 @@ pub fn solve_quantum_fields(
         electric_field: FieldResult {
             values: electric_field,
             shape,
-            backend: format!(
-                "GPU wgpu FP32 ({} · ∇φ)",
-                gpu.info().name
-            ),
+            backend: format!("GPU wgpu FP32 ({} · ∇φ)", gpu.info().name),
             metrics: potential_metrics,
             description: "Модуль поля |E| = |∇φ| [В/м]".into(),
         },

@@ -4,11 +4,11 @@
 use std::f64::consts::PI;
 
 /// Физические константы (СИ)
-const Q_E: f64 = 1.602_176_634e-19;      // Заряд электрона [Кл]
-const HBAR: f64 = 1.054_571_817e-34;     // Приведённая постоянная Планка [Дж·с]
-const M0: f64 = 9.109_383_7015e-31;      // Масса свободного электрона [кг]
-const KB: f64 = 1.380_649e-23;           // Постоянная Больцмана [Дж/К]
-const EPS0: f64 = 8.854_187_8128e-12;    // Электрическая постоянная [Ф/м]
+const Q_E: f64 = 1.602_176_634e-19; // Заряд электрона [Кл]
+const HBAR: f64 = 1.054_571_817e-34; // Приведённая постоянная Планка [Дж·с]
+const M0: f64 = 9.109_383_7015e-31; // Масса свободного электрона [кг]
+const KB: f64 = 1.380_649e-23; // Постоянная Больцмана [Дж/К]
+const EPS0: f64 = 8.854_187_8128e-12; // Электрическая постоянная [Ф/м]
 
 /// Семейство полупроводникового прибора
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,15 +208,24 @@ pub enum QuantumSolverError {
     UnsupportedDeviceFamily(DeviceFamily),
     InvalidGridDimensions(String),
     InvalidPhysicalParameter(String),
-    CudaOutOfMemory { required_bytes: usize, available_bytes: usize },
-    LinearSolverDiverged { residual: f64 },
+    CudaOutOfMemory {
+        required_bytes: usize,
+        available_bytes: usize,
+    },
+    LinearSolverDiverged {
+        residual: f64,
+    },
 }
 
 impl std::fmt::Display for QuantumSolverError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             QuantumSolverError::UnsupportedDeviceFamily(fam) => {
-                write!(f, "Семейство {:?} не поддерживает квантовый расчёт носителей", fam)
+                write!(
+                    f,
+                    "Семейство {:?} не поддерживает квантовый расчёт носителей",
+                    fam
+                )
             }
             QuantumSolverError::InvalidGridDimensions(msg) => {
                 write!(f, "Некорректные размеры сетки: {}", msg)
@@ -233,7 +242,11 @@ impl std::fmt::Display for QuantumSolverError {
                 required_bytes, available_bytes
             ),
             QuantumSolverError::LinearSolverDiverged { residual } => {
-                write!(f, "Линейный решатель CG не сошёлся (невязка {:.3e})", residual)
+                write!(
+                    f,
+                    "Линейный решатель CG не сошёлся (невязка {:.3e})",
+                    residual
+                )
             }
         }
     }
@@ -703,7 +716,9 @@ where
     }
 
     if final_res.is_nan() || final_res.is_infinite() {
-        return Err(QuantumSolverError::LinearSolverDiverged { residual: final_res });
+        return Err(QuantumSolverError::LinearSolverDiverged {
+            residual: final_res,
+        });
     }
 
     Ok((x, max_iters, final_res))
@@ -817,7 +832,11 @@ fn solve_1d_schrodinger_z(
         modes.push((energy, psi_wave));
     }
 
-    modes.sort_by(|lhs, rhs| lhs.0.partial_cmp(&rhs.0).unwrap_or(std::cmp::Ordering::Equal));
+    modes.sort_by(|lhs, rhs| {
+        lhs.0
+            .partial_cmp(&rhs.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     modes.truncate(num_subbands.min(m_inner));
     modes
 }
@@ -931,8 +950,7 @@ pub fn solve_quantum_charge_distribution(
         let mut hole_equilibrium_m3 = vec![0.0; total];
         for ix in 0..nx {
             let frac_x = ix as f64 / ((nx - 1) as f64);
-            let fermi_level_j =
-                -Q_E * (cfg.v_source + frac_x * (cfg.v_drain - cfg.v_source));
+            let fermi_level_j = -Q_E * (cfg.v_source + frac_x * (cfg.v_drain - cfg.v_source));
             for iy in 0..ny {
                 let column = ix * ny + iy;
                 for band in 0..num_subbands {
@@ -947,8 +965,7 @@ pub fn solve_quantum_charge_distribution(
                 }
                 for iz in 0..nz {
                     let id = system.idx(ix, iy, iz);
-                    hole_equilibrium_m3[id] =
-                        ni_m3 * (-psi[id] / vt).clamp(-35.0, 35.0).exp();
+                    hole_equilibrium_m3[id] = ni_m3 * (-psi[id] / vt).clamp(-35.0, 35.0).exp();
                 }
             }
         }
@@ -997,8 +1014,13 @@ pub fn solve_quantum_charge_distribution(
         // Шаг 4 · Линейное решение с изоляцией ошибок CUDA OutOfMemory (NFR-REL-03)
         let (psi_solved, cg_iters, cg_res) = if active_backend == ComputeBackend::CudaFp64 {
             let accel = gpu.expect("GPU accelerator must exist when CudaFp64 is active");
-            match accel.solve_poisson_stencil_fp64(&system, &rhs, &psi, cfg.cg_tol, cfg.cg_max_iters)
-            {
+            match accel.solve_poisson_stencil_fp64(
+                &system,
+                &rhs,
+                &psi,
+                cfg.cg_tol,
+                cfg.cg_max_iters,
+            ) {
                 Ok(res) => res,
                 Err(QuantumSolverError::CudaOutOfMemory {
                     required_bytes,

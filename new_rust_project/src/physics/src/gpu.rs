@@ -335,8 +335,7 @@ const WG_TCAD_DENSE_SOLVE_F32: &str = include_str!("../shaders/tcad_dense_solve.
 const WG_TCAD_JACOBIAN_FD_F32: &str = include_str!("../shaders/tcad_jacobian_fd.wgsl");
 const WG_TCAD_NORM_INF_F32: &str = include_str!("../shaders/tcad_norm_inf.wgsl");
 const WG_TCAD_NEWTON_UPDATE_F32: &str = include_str!("../shaders/tcad_newton_update.wgsl");
-const WG_TCAD_MIXED_MODE_KCL_F32: &str =
-    include_str!("../shaders/tcad_mixed_mode_kcl.wgsl");
+const WG_TCAD_MIXED_MODE_KCL_F32: &str = include_str!("../shaders/tcad_mixed_mode_kcl.wgsl");
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GpuAdapterInfo {
@@ -379,7 +378,11 @@ impl GpuAdapterInfo {
             self.backend,
             self.device_type,
             self.vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-            if self.supports_f64 { " · FP64" } else { " · FP32" }
+            if self.supports_f64 {
+                " · FP64"
+            } else {
+                " · FP32"
+            }
         )
     }
 
@@ -654,13 +657,7 @@ impl GpuRuntime {
         writable_binding: u32,
         workgroups: u32,
     ) {
-        self.run_kernel_multi(
-            label,
-            shader,
-            bindings,
-            &[writable_binding],
-            workgroups,
-        );
+        self.run_kernel_multi(label, shader, bindings, &[writable_binding], workgroups);
     }
 
     fn run_kernel_multi(
@@ -779,7 +776,11 @@ impl GpuRuntime {
         let params_f_buf = self.storage_buffer("lattice-params-f", bytemuck_slice(&params_f));
         let params_u_buf = self.storage_buffer("lattice-params-u", bytemuck_slice(&params_u));
         let out_size = coords.len() * 16;
-        let out_buf = self.create_buffer("lattice-out", &vec![0u8; out_size], wgpu::BufferUsages::STORAGE);
+        let out_buf = self.create_buffer(
+            "lattice-out",
+            &vec![0u8; out_size],
+            wgpu::BufferUsages::STORAGE,
+        );
         let workgroups = ((coords.len() + 63) / 64) as u32;
         self.run_kernel(
             "lattice-field",
@@ -823,7 +824,12 @@ impl GpuRuntime {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut defects_flat = Vec::with_capacity(defects.len().max(1) * 4);
         for (i, d) in defects.iter().enumerate() {
-            defects_flat.extend_from_slice(&[d[0], d[1], 0.0, strength.get(i).copied().unwrap_or(1.0)]);
+            defects_flat.extend_from_slice(&[
+                d[0],
+                d[1],
+                0.0,
+                strength.get(i).copied().unwrap_or(1.0),
+            ]);
         }
         if defects_flat.is_empty() {
             defects_flat.extend_from_slice(&[0.0; 4]);
@@ -834,7 +840,11 @@ impl GpuRuntime {
         let params_f_buf = self.storage_buffer("density-params-f", bytemuck_slice(&params_f));
         let params_u_buf = self.storage_buffer("density-params-u", bytemuck_slice(&params_u));
         let total = width * height;
-        let out_buf = self.create_buffer("density-out", &vec![0u8; total * 4], wgpu::BufferUsages::STORAGE);
+        let out_buf = self.create_buffer(
+            "density-out",
+            &vec![0u8; total * 4],
+            wgpu::BufferUsages::STORAGE,
+        );
         let workgroups = ((total + 63) / 64) as u32;
         self.run_kernel(
             "defect-density-grid",
@@ -856,11 +866,7 @@ impl GpuRuntime {
     }
 
     /// Отмечает кристаллы пластины, поражённые дефектами (флаги по сетке n_cols × n_rows).
-    pub fn classify_defects_grid(
-        &self,
-        defects: &[[f32; 2]],
-        grid: DieGridParams,
-    ) -> Vec<u32> {
+    pub fn classify_defects_grid(&self, defects: &[[f32; 2]], grid: DieGridParams) -> Vec<u32> {
         let total = (grid.n_cols as usize) * (grid.n_rows as usize);
         if defects.is_empty() || total == 0 {
             return vec![0; total];
@@ -875,7 +881,11 @@ impl GpuRuntime {
         let defects_buf = self.storage_buffer("classify-defects", bytemuck_slice(&defects_flat));
         let params_f_buf = self.storage_buffer("classify-params-f", bytemuck_slice(&params_f));
         let params_u_buf = self.storage_buffer("classify-params-u", bytemuck_slice(&params_u));
-        let out_buf = self.create_buffer("classify-out", &vec![0u8; total * 4], wgpu::BufferUsages::STORAGE);
+        let out_buf = self.create_buffer(
+            "classify-out",
+            &vec![0u8; total * 4],
+            wgpu::BufferUsages::STORAGE,
+        );
         let workgroups = ((defects.len() + 63) / 64) as u32;
         self.run_kernel(
             "classify-defects",
@@ -918,7 +928,11 @@ impl GpuRuntime {
         let col_buf = self.storage_buffer("csr-colidx", bytemuck_slice(&col_idx_u32));
         let val_buf = self.storage_buffer("csr-values", bytemuck_slice(values));
         let x_buf = self.storage_buffer("csr-x", bytemuck_slice(&x[..nrows]));
-        let out_buf = self.create_buffer("csr-out", &vec![0u8; nrows * 8], wgpu::BufferUsages::STORAGE);
+        let out_buf = self.create_buffer(
+            "csr-out",
+            &vec![0u8; nrows * 8],
+            wgpu::BufferUsages::STORAGE,
+        );
         let params_u: [u32; 4] = [nrows as u32, values.len() as u32, 0, 0];
         let params_buf = self.storage_buffer("csr-params", bytemuck_slice(&params_u));
         let workgroups = ((nrows + 63) / 64) as u32;
@@ -972,10 +986,17 @@ impl GpuRuntime {
         let params_f_buf = self.storage_buffer("stencil-params-f", bytemuck_slice(&params_f));
         let eps_buf = self.storage_buffer("stencil-eps", bytemuck_slice(&desc.eps_r[..total]));
         let dir_mask_buf = self.storage_buffer("stencil-dir-mask", bytemuck_slice(&dir_mask));
-        let dir_val_buf = self.storage_buffer("stencil-dir-val", bytemuck_slice(&desc.dirichlet_values[..total]));
+        let dir_val_buf = self.storage_buffer(
+            "stencil-dir-val",
+            bytemuck_slice(&desc.dirichlet_values[..total]),
+        );
         let robin_buf = self.storage_buffer("stencil-robin", bytemuck_slice(&robin_mask));
         let x_buf = self.storage_buffer("stencil-x", bytemuck_slice(&x[..total]));
-        let out_buf = self.create_buffer("stencil-out", &vec![0u8; total * 8], wgpu::BufferUsages::STORAGE);
+        let out_buf = self.create_buffer(
+            "stencil-out",
+            &vec![0u8; total * 8],
+            wgpu::BufferUsages::STORAGE,
+        );
         let workgroups = ((total + 63) / 64) as u32;
         self.run_kernel(
             "stencil-apply-f64",
@@ -1014,7 +1035,9 @@ impl GpuRuntime {
         if total == 0
             || potential_v.len() != total
             || shape.iter().any(|&axis| axis > u32::MAX as usize)
-            || spacing_m.iter().any(|&spacing| !spacing.is_finite() || spacing <= 0.0)
+            || spacing_m
+                .iter()
+                .any(|&spacing| !spacing.is_finite() || spacing <= 0.0)
         {
             return None;
         }
@@ -1054,9 +1077,7 @@ impl GpuRuntime {
         Some(
             bytes
                 .chunks_exact(4)
-                .map(|chunk| {
-                    f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64
-                })
+                .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64)
                 .collect(),
         )
     }
@@ -1141,7 +1162,11 @@ impl GpuRuntime {
         );
         let profile_a = read_vec4_f32(&self.read_buffer_bytes(&profile_a_buf, profile_size));
         let profile_b = read_vec4_f32(&self.read_buffer_bytes(&profile_b_buf, profile_size));
-        if profile_b.first().map(|value| value[3] < 0.0).unwrap_or(true) {
+        if profile_b
+            .first()
+            .map(|value| value[3] < 0.0)
+            .unwrap_or(true)
+        {
             return Err("Для устойчивой миграции GPU-схеме требуется более 100000 шагов".into());
         }
 
@@ -1189,7 +1214,7 @@ impl GpuRuntime {
         step: &crate::tcad::TcadStep,
     ) -> Result<crate::tcad::TcadResidual, crate::tcad::TcadError> {
         use crate::tcad::{
-            BoundaryCondition, SpeciesKind, TcadError, TunnelingModel, TransportModel,
+            BoundaryCondition, SpeciesKind, TcadError, TransportModel, TunnelingModel,
         };
 
         let cells = problem.mesh.cell_volumes_m3.len();
@@ -1513,12 +1538,12 @@ impl GpuRuntime {
         append_segment!(31, &previous_trap_occupancy);
         append_segment!(32, &trap_density);
 
-        let residual_count = cells.checked_mul(equation_stride).ok_or_else(|| {
-            TcadError::InvalidState("Размер TCAD residual переполнен".into())
-        })?;
-        let terminal_current_count = faces.checked_mul(species_count).ok_or_else(|| {
-            TcadError::InvalidState("Размер контактных токов переполнен".into())
-        })?;
+        let residual_count = cells
+            .checked_mul(equation_stride)
+            .ok_or_else(|| TcadError::InvalidState("Размер TCAD residual переполнен".into()))?;
+        let terminal_current_count = faces
+            .checked_mul(species_count)
+            .ok_or_else(|| TcadError::InvalidState("Размер контактных токов переполнен".into()))?;
         let output_count = residual_count
             .checked_add(terminal_current_count)
             .ok_or_else(|| TcadError::InvalidState("Размер GPU TCAD output переполнен".into()))?;
@@ -1526,13 +1551,9 @@ impl GpuRuntime {
         if residual_count > u32::MAX as usize
             || mesh_u.len() > u32::MAX as usize
             || data_f.len() > u32::MAX as usize
-            || [
-                mesh_u.len() * 4,
-                data_f.len() * 4,
-                output_count * 4,
-            ]
-            .iter()
-            .any(|&bytes| bytes > self.device.limits().max_storage_buffer_binding_size as usize)
+            || [mesh_u.len() * 4, data_f.len() * 4, output_count * 4]
+                .iter()
+                .any(|&bytes| bytes > self.device.limits().max_storage_buffer_binding_size as usize)
         {
             return Err(TcadError::Gpu(
                 "Сетка TCAD превышает лимит GPU storage buffer".into(),
@@ -1649,7 +1670,13 @@ impl GpuRuntime {
         params_u[4] = mesh_u.len() as u32;
         mesh_u.extend_from_slice(&problem.mesh.cell_face_offsets);
         params_u[5] = mesh_u.len() as u32;
-        mesh_u.extend(problem.mesh.cell_face_refs.iter().map(|reference| *reference as u32));
+        mesh_u.extend(
+            problem
+                .mesh
+                .cell_face_refs
+                .iter()
+                .map(|reference| *reference as u32),
+        );
         params_u[6] = mesh_u.len() as u32;
         for face in &problem.mesh.faces {
             mesh_u.push(face.owner);

@@ -9,9 +9,9 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::gpu::{GpuRuntime, LatticeFieldParams as GpuLatticeParams};
 use tspice_domain::domain::{DeviceKind, DomainError};
 use tspice_domain::geometry::{geometry_for_kind, DeviceGeometry};
-use crate::gpu::{GpuRuntime, LatticeFieldParams as GpuLatticeParams};
 use tspice_domain::parquet::{read_parquet, write_parquet, ColumnData, ParquetTable};
 
 pub const MAX_LATTICE_SITES: usize = 250_000;
@@ -100,7 +100,11 @@ impl LatticeSnapshot {
             .map(|&v| v as f64)
             .fold(f64::NEG_INFINITY, f64::max);
         let mean_nearest_defect_nm = if n > 0 {
-            self.nearest_defect_nm.iter().map(|&v| v as f64).sum::<f64>() / n as f64
+            self.nearest_defect_nm
+                .iter()
+                .map(|&v| v as f64)
+                .sum::<f64>()
+                / n as f64
         } else {
             0.0
         };
@@ -112,7 +116,11 @@ impl LatticeSnapshot {
             mean_strain,
             max_abs_strain,
             mean_energy,
-            max_energy: if max_energy.is_finite() { max_energy } else { 0.0 },
+            max_energy: if max_energy.is_finite() {
+                max_energy
+            } else {
+                0.0
+            },
             mean_nearest_defect_nm,
         };
     }
@@ -334,18 +342,9 @@ pub fn generate_lattice(
 pub fn snapshot_to_table(snapshot: &LatticeSnapshot) -> ParquetTable {
     let mut table = ParquetTable::new();
     let n = snapshot.len();
-    table.add_f32(
-        "site_x",
-        snapshot.coords_nm.iter().map(|p| p[0]).collect(),
-    );
-    table.add_f32(
-        "site_y",
-        snapshot.coords_nm.iter().map(|p| p[1]).collect(),
-    );
-    table.add_f32(
-        "site_z",
-        snapshot.coords_nm.iter().map(|p| p[2]).collect(),
-    );
+    table.add_f32("site_x", snapshot.coords_nm.iter().map(|p| p[0]).collect());
+    table.add_f32("site_y", snapshot.coords_nm.iter().map(|p| p[1]).collect());
+    table.add_f32("site_z", snapshot.coords_nm.iter().map(|p| p[2]).collect());
     table.add_f32("strain_x", snapshot.strain_x.clone());
     table.add_f32("strain_y", snapshot.strain_y.clone());
     table.add_f32("defect_energy", snapshot.defect_energy.clone());
@@ -421,9 +420,7 @@ pub fn table_to_snapshot(table: &ParquetTable) -> Result<LatticeSnapshot, Domain
             "parquet: колонки решётки имеют разную длину".into(),
         ));
     }
-    let coords_nm = (0..n)
-        .map(|i| [site_x[i], site_y[i], site_z[i]])
-        .collect();
+    let coords_nm = (0..n).map(|i| [site_x[i], site_y[i], site_z[i]]).collect();
     let metadata: BTreeMap<_, _> = table.metadata.clone();
     let device_kind = metadata
         .get("tspice.device_kind")
@@ -499,7 +496,10 @@ pub fn table_to_snapshot(table: &ParquetTable) -> Result<LatticeSnapshot, Domain
 }
 
 /// Записать снимок решётки в Apache Parquet.
-pub fn save_lattice_parquet(path: impl AsRef<Path>, snapshot: &LatticeSnapshot) -> Result<usize, DomainError> {
+pub fn save_lattice_parquet(
+    path: impl AsRef<Path>,
+    snapshot: &LatticeSnapshot,
+) -> Result<usize, DomainError> {
     let table = snapshot_to_table(snapshot);
     write_parquet(path, &table)
 }
@@ -575,10 +575,8 @@ mod tests {
             },
         )
         .unwrap();
-        let path = std::env::temp_dir().join(format!(
-            "tspice_lattice_{}.parquet",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("tspice_lattice_{}.parquet", std::process::id()));
         let bytes = save_lattice_parquet(&path, &snap).expect("save");
         assert!(bytes > 64);
         let loaded = load_lattice_parquet(&path).expect("load");

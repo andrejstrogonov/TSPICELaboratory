@@ -142,7 +142,10 @@ impl DeviceParameters {
                 }
             }
             DeviceFamily::GaaNanosheet => {
-                let t = *self.geometry_fields.get("sheet_thickness_nm").unwrap_or(&8.0);
+                let t = *self
+                    .geometry_fields
+                    .get("sheet_thickness_nm")
+                    .unwrap_or(&8.0);
                 let p = *self.geometry_fields.get("sheet_pitch_nm").unwrap_or(&30.0);
                 if p < t {
                     return Err(DomainValidationError {
@@ -152,8 +155,14 @@ impl DeviceParameters {
                 }
             }
             DeviceFamily::Memristor | DeviceFamily::Memtransistor => {
-                let r_on = *self.geometry_fields.get("low_resistance_ohm").unwrap_or(&100.0);
-                let r_off = *self.geometry_fields.get("high_resistance_ohm").unwrap_or(&1e5);
+                let r_on = *self
+                    .geometry_fields
+                    .get("low_resistance_ohm")
+                    .unwrap_or(&100.0);
+                let r_off = *self
+                    .geometry_fields
+                    .get("high_resistance_ohm")
+                    .unwrap_or(&1e5);
                 if r_on >= r_off {
                     return Err(DomainValidationError {
                         field: "low_resistance_ohm".into(),
@@ -308,7 +317,12 @@ impl fmt::Display for RuntimeError {
         match self {
             Self::DomainValidation(e) => write!(f, "{}", e),
             Self::UnsupportedPhysicsForFamily { family, reason } => {
-                write!(f, "Unsupported operation for '{}': {}", family.as_str(), reason)
+                write!(
+                    f,
+                    "Unsupported operation for '{}': {}",
+                    family.as_str(),
+                    reason
+                )
             }
             Self::MeshBudgetExceeded { nodes, max_nodes } => {
                 write!(f, "Mesh budget exceeded: {} > {}", nodes, max_nodes)
@@ -605,9 +619,9 @@ pub fn build_route_plan(request: &TaskRequest) -> Result<ExecutionRoutePlan, Run
                 DeviceFamily::PlanarMosfet | DeviceFamily::FdSoi => {
                     vec![SolverCode::S08LeastSquaresBsim4]
                 }
-                DeviceFamily::Finfet
-                | DeviceFamily::GaaNanosheet
-                | DeviceFamily::GaaNanowire => vec![SolverCode::S09LeastSquaresCmg],
+                DeviceFamily::Finfet | DeviceFamily::GaaNanosheet | DeviceFamily::GaaNanowire => {
+                    vec![SolverCode::S09LeastSquaresCmg]
+                }
                 DeviceFamily::Memristor | DeviceFamily::Memtransistor => {
                     vec![SolverCode::S11VerilogAOpenVaf]
                 }
@@ -683,11 +697,7 @@ impl HybridRuntimeDispatcher {
         (ComputeBackend::CudaPyTorchFp64, None)
     }
 
-    pub fn dispatch<F>(
-        &self,
-        request: TaskRequest,
-        mut on_progress: F,
-    ) -> SolverTaskRecord
+    pub fn dispatch<F>(&self, request: TaskRequest, mut on_progress: F) -> SolverTaskRecord
     where
         F: FnMut(ProgressTelemetryEvent),
     {
@@ -734,7 +744,11 @@ impl HybridRuntimeDispatcher {
 
         on_progress(ProgressTelemetryEvent {
             progress_pct: 5,
-            stage: format!("Routed {} via {}", plan.algorithm_tag, active_backend.as_str()),
+            stage: format!(
+                "Routed {} via {}",
+                plan.algorithm_tag,
+                active_backend.as_str()
+            ),
             backend: active_backend,
             vram_used_mb: if active_backend == ComputeBackend::CudaPyTorchFp64 {
                 plan.estimated_memory_bytes as f64 / (1024.0 * 1024.0)
@@ -771,12 +785,10 @@ impl HybridRuntimeDispatcher {
                     vram_used_mb: 0.0,
                 });
 
-                match self.executor.execute_route(
-                    &plan,
-                    &request,
-                    active_backend,
-                    &mut on_progress,
-                ) {
+                match self
+                    .executor
+                    .execute_route(&plan, &request, active_backend, &mut on_progress)
+                {
                     Ok(out) => out,
                     Err(err) => {
                         return SolverTaskRecord {

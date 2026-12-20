@@ -9,9 +9,9 @@
 
 use serde_json::{json, Value};
 
-use tspice_domain::domain::DeviceKind;
 use crate::gpu::GpuAdapterInfo;
 use crate::system_scan::SystemScanReport;
+use tspice_domain::domain::DeviceKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NvidiaGeneration {
@@ -70,7 +70,11 @@ pub fn classify_nvidia_generation(
         if cc.starts_with("8.6") {
             return Some(NvidiaGeneration::AmpereRtx30);
         }
-        if cc.starts_with("8.") || cc.starts_with("7.") || cc.starts_with("9.") || cc.starts_with("6.") {
+        if cc.starts_with("8.")
+            || cc.starts_with("7.")
+            || cc.starts_with("9.")
+            || cc.starts_with("6.")
+        {
             return Some(NvidiaGeneration::Other);
         }
     }
@@ -81,7 +85,11 @@ pub fn classify_nvidia_generation(
     if lower.contains("rtx 30") || lower.contains("rtx30") || lower.contains("ampere") {
         return Some(NvidiaGeneration::AmpereRtx30);
     }
-    if lower.contains("nvidia") || lower.contains("geforce") || lower.contains("quadro") || lower.contains("tesla") {
+    if lower.contains("nvidia")
+        || lower.contains("geforce")
+        || lower.contains("quadro")
+        || lower.contains("tesla")
+    {
         return Some(NvidiaGeneration::Other);
     }
     None
@@ -258,7 +266,10 @@ impl HardwareAssessment {
         match (&self.active_gpu_name, self.nvidia_generation) {
             (Some(name), Some(generation)) => format!("{name} · {}", generation.label()),
             (Some(name), None) => name.clone(),
-            (None, Some(generation)) => format!("{} (обнаружена, но wgpu-адаптер не активен)", generation.label()),
+            (None, Some(generation)) => format!(
+                "{} (обнаружена, но wgpu-адаптер не активен)",
+                generation.label()
+            ),
             (None, None) => "GPU не обнаружена".to_string(),
         }
     }
@@ -308,7 +319,9 @@ impl ComputeControlReport {
     }
 
     pub fn should_use_gpu(&self, kind: CalculationKind) -> bool {
-        self.recommendation(kind).map(|r| r.use_gpu).unwrap_or(false)
+        self.recommendation(kind)
+            .map(|r| r.use_gpu)
+            .unwrap_or(false)
     }
 
     pub fn recommended_backend(&self, kind: CalculationKind) -> Option<RecommendedBackend> {
@@ -333,7 +346,9 @@ impl ComputeControlReport {
 
     pub fn profile_label(&self) -> &'static str {
         match self.profile.as_str() {
-            "gpu_first_fp64_f32" => "GPU-first: FP64 на GPU для FEM/Quantum + FP32 на GPU для решётки/дефектов",
+            "gpu_first_fp64_f32" => {
+                "GPU-first: FP64 на GPU для FEM/Quantum + FP32 на GPU для решётки/дефектов"
+            }
             "gpu_fp32_cpu_fp64" => "Гибрид: FP32 на GPU, FP64-расчёты на CPU",
             "gpu_fp32_only" => "GPU только для f32-задач, остальное на CPU",
             _ => "CPU-only: все расчёты на CPU",
@@ -357,7 +372,11 @@ impl ComputeControlReport {
                 "NVIDIA compute capability: {} · драйвер: {} · FP64 wgpu: {}\n",
                 cc,
                 self.assessment.driver_version.as_deref().unwrap_or("н/д"),
-                if self.assessment.active_gpu_fp64 { "да" } else { "нет" }
+                if self.assessment.active_gpu_fp64 {
+                    "да"
+                } else {
+                    "нет"
+                }
             ));
         }
         out.push_str("Рекомендации:\n");
@@ -450,10 +469,7 @@ fn quantum_nodes(grid: (usize, usize, usize)) -> usize {
     grid.0.saturating_mul(grid.1).saturating_mul(grid.2)
 }
 
-fn shrink_quantum_grid(
-    mut grid: (usize, usize, usize),
-    max_nodes: usize,
-) -> (usize, usize, usize) {
+fn shrink_quantum_grid(mut grid: (usize, usize, usize), max_nodes: usize) -> (usize, usize, usize) {
     let (min_x, min_y, min_z) = if grid.1 > 1 {
         (QUANTUM_MIN_DIM, QUANTUM_MIN_Y_3D, QUANTUM_MIN_DIM)
     } else {
@@ -529,11 +545,8 @@ pub fn plan_quantum_execution(
         requested_grid.2.max(QUANTUM_MIN_DIM),
     );
 
-    let ram_budget_bytes = (assessment.ram_available_gb.max(0.125)
-        * 1024.0
-        * 1024.0
-        * 1024.0
-        * 0.35) as f64;
+    let ram_budget_bytes =
+        (assessment.ram_available_gb.max(0.125) * 1024.0 * 1024.0 * 1024.0 * 0.35) as f64;
     let max_nodes_ram = ((ram_budget_bytes / QUANTUM_BYTES_PER_NODE).floor() as usize)
         .clamp(QUANTUM_MIN_DIM * QUANTUM_MIN_DIM, QUANTUM_MAX_NODES);
     let fitted = shrink_quantum_grid(initial, max_nodes_ram);
@@ -543,11 +556,7 @@ pub fn plan_quantum_execution(
 
     let fp64_gpu_ready = assessment.gpu_runtime_ready && assessment.active_gpu_fp64;
     let gpu_threshold_nodes = 1;
-    let vram_budget_bytes = assessment.active_gpu_vram_gb.max(0.0)
-        * 1024.0
-        * 1024.0
-        * 1024.0
-        * 0.5;
+    let vram_budget_bytes = assessment.active_gpu_vram_gb.max(0.0) * 1024.0 * 1024.0 * 1024.0 * 0.5;
     let fits_vram = estimated_memory_bytes <= vram_budget_bytes;
     let use_gpu = fp64_gpu_ready && total_nodes >= gpu_threshold_nodes && fits_vram;
 
@@ -686,11 +695,8 @@ fn is_nvidia_name(name: &str) -> bool {
 }
 
 fn assess_hardware(report: &SystemScanReport) -> HardwareAssessment {
-    let active_gpu: Option<&GpuAdapterInfo> = report
-        .gpus
-        .iter()
-        .find(|g| g.active)
-        .map(|g| &g.info);
+    let active_gpu: Option<&GpuAdapterInfo> =
+        report.gpus.iter().find(|g| g.active).map(|g| &g.info);
     let smi_gpus = parse_nvidia_smi_gpus(&report.cuda.nvidia_smi_gpus);
     let mut detected_nvidia_names: Vec<String> = smi_gpus.iter().map(|g| g.name.clone()).collect();
     for gpu in &report.gpus {
@@ -744,7 +750,8 @@ fn assess_hardware(report: &SystemScanReport) -> HardwareAssessment {
     let nvidia_series = active_gpu
         .and_then(|gpu| gpu.nvidia_series())
         .or_else(|| generation.and_then(|g| g.series()));
-    let rtx40 = generation == Some(NvidiaGeneration::AdaRtx40) || active_gpu.map(|g| g.is_rtx40).unwrap_or(false);
+    let rtx40 = generation == Some(NvidiaGeneration::AdaRtx40)
+        || active_gpu.map(|g| g.is_rtx40).unwrap_or(false);
     let rtx30 = generation == Some(NvidiaGeneration::AmpereRtx30)
         || active_gpu.map(|g| g.is_rtx30).unwrap_or(false)
         || nvidia_series == Some(30);
@@ -848,11 +855,9 @@ fn build_recommendations(
 ) -> Vec<CalculationRecommendation> {
     let gpu_ready = assessment.gpu_runtime_ready;
     let vram_ok_f32 = gpu_ready && assessment.active_gpu_vram_gb >= 0.4;
-    let fp64_capable = gpu_ready && assessment.active_gpu_fp64 && assessment.active_gpu_vram_gb >= 0.75;
-    let gpu_name = assessment
-        .active_gpu_name
-        .as_deref()
-        .unwrap_or("GPU");
+    let fp64_capable =
+        gpu_ready && assessment.active_gpu_fp64 && assessment.active_gpu_vram_gb >= 0.75;
+    let gpu_name = assessment.active_gpu_name.as_deref().unwrap_or("GPU");
     let series_note = gpu_series_note(assessment);
     let gpu_label = assessment.gpu_label();
 
@@ -971,7 +976,10 @@ fn build_recommendations(
                 false,
                 vram_mb,
                 None,
-                format!("GPU wgpu f32 недоступна или VRAM < 0.4 ГБ — расчёт на CPU. {}", series_note),
+                format!(
+                    "GPU wgpu f32 недоступна или VRAM < 0.4 ГБ — расчёт на CPU. {}",
+                    series_note
+                ),
                 "GPU wgpu f32 при появлении адаптера".to_string(),
             ));
         }
@@ -1135,14 +1143,19 @@ mod tests {
         report.cuda.runtime_present = true;
         report.cuda.initialized = true;
         report.cuda.device_count = 1;
-        report.cuda.nvidia_smi_gpus = vec![
-            "NVIDIA GeForce RTX 4070 Ti SUPER, 16376 MiB, 550.54, 8.9".to_string(),
-        ];
+        report.cuda.nvidia_smi_gpus =
+            vec!["NVIDIA GeForce RTX 4070 Ti SUPER, 16376 MiB, 550.54, 8.9".to_string()];
         let control = build_compute_control(&report);
         assert_eq!(control.profile, "gpu_first_fp64_f32");
-        assert_eq!(control.assessment.nvidia_generation, Some(NvidiaGeneration::AdaRtx40));
+        assert_eq!(
+            control.assessment.nvidia_generation,
+            Some(NvidiaGeneration::AdaRtx40)
+        );
         assert_eq!(control.assessment.nvidia_series, Some(40));
-        assert_eq!(control.assessment.compute_capability.as_deref(), Some("8.9"));
+        assert_eq!(
+            control.assessment.compute_capability.as_deref(),
+            Some("8.9")
+        );
         assert!(control.assessment.rtx40);
         assert!(!control.assessment.rtx30);
         for kind in [
@@ -1170,19 +1183,14 @@ mod tests {
     #[test]
     fn rtx30_without_fp64_uses_gpu_for_f32_and_cpu_for_fp64() {
         let mut report = base_report();
-        report.gpus.push(gpu_entry(
-            "NVIDIA GeForce RTX 3060",
-            12,
-            false,
-            true,
-            false,
-        ));
+        report
+            .gpus
+            .push(gpu_entry("NVIDIA GeForce RTX 3060", 12, false, true, false));
         report.cuda.runtime_present = true;
         report.cuda.initialized = true;
         report.cuda.device_count = 1;
-        report.cuda.nvidia_smi_gpus = vec![
-            "NVIDIA GeForce RTX 3060, 12288 MiB, 560.94, 8.6".to_string(),
-        ];
+        report.cuda.nvidia_smi_gpus =
+            vec!["NVIDIA GeForce RTX 3060, 12288 MiB, 560.94, 8.6".to_string()];
         let control = build_compute_control(&report);
         assert_eq!(control.profile, "gpu_fp32_cpu_fp64");
         assert_eq!(
@@ -1208,10 +1216,7 @@ mod tests {
             control.recommended_backend(CalculationKind::DefectMap),
             Some(RecommendedBackend::GpuWgpuFp32)
         );
-        assert!(control
-            .warnings
-            .iter()
-            .any(|w| w.contains("shader-f64")));
+        assert!(control.warnings.iter().any(|w| w.contains("shader-f64")));
     }
 
     #[test]
@@ -1220,10 +1225,7 @@ mod tests {
         let control = build_compute_control(&report);
         assert_eq!(control.profile, "cpu_only");
         assert!(control.gpu_calculations().is_empty());
-        assert_eq!(
-            control.cpu_calculations().len(),
-            CalculationKind::ALL.len()
-        );
+        assert_eq!(control.cpu_calculations().len(), CalculationKind::ALL.len());
         assert!(control
             .warnings
             .iter()
@@ -1252,8 +1254,16 @@ mod tests {
         assert!(plan.use_gpu, "малую 2D-сетку также нужно считать на GPU");
         assert!(plan.scheme_label.contains("2D"));
         assert!(plan.backend_label.contains("GPU"));
-        assert!(plan.reason.contains("GPU-first"), "reason was: {}", plan.reason);
-        assert!(plan.reason.contains("RTX 40"), "reason was: {}", plan.reason);
+        assert!(
+            plan.reason.contains("GPU-first"),
+            "reason was: {}",
+            plan.reason
+        );
+        assert!(
+            plan.reason.contains("RTX 40"),
+            "reason was: {}",
+            plan.reason
+        );
     }
 
     #[test]
@@ -1273,7 +1283,10 @@ mod tests {
         let plan = control.plan_quantum(DeviceKind::Finfet, (64, 16, 64));
         assert_eq!(plan.dimension, "3d");
         assert_eq!(plan.grid_shape, (64, 16, 64));
-        assert!(plan.use_gpu, "крупная 3D-сетка на RTX 40 должна идти на GPU FP64");
+        assert!(
+            plan.use_gpu,
+            "крупная 3D-сетка на RTX 40 должна идти на GPU FP64"
+        );
         assert!(plan.reason.contains("GPU wgpu FP64"));
         assert!(plan.reason.contains("GPU-first"));
     }
@@ -1281,16 +1294,15 @@ mod tests {
     #[test]
     fn quantum_plan_falls_back_to_cpu_without_fp64_and_shrinks_large_grid() {
         let mut report = base_report();
-        report.gpus.push(gpu_entry(
-            "NVIDIA GeForce RTX 3060",
-            12,
-            false,
-            true,
-            false,
-        ));
+        report
+            .gpus
+            .push(gpu_entry("NVIDIA GeForce RTX 3060", 12, false, true, false));
         let control = build_compute_control(&report);
         let plan = control.plan_quantum(DeviceKind::Finfet, (64, 16, 64));
-        assert!(!plan.use_gpu, "без shader-f64 FP64-расчёт должен идти на CPU");
+        assert!(
+            !plan.use_gpu,
+            "без shader-f64 FP64-расчёт должен идти на CPU"
+        );
         assert!(plan.reason.contains("не поддерживает shader-f64"));
 
         let mut low_mem = base_report();
@@ -1300,7 +1312,11 @@ mod tests {
         let low_control = build_compute_control(&low_mem);
         let small = low_control.plan_quantum(DeviceKind::Finfet, (256, 64, 256));
         assert!(small.total_nodes < 256 * 64 * 256);
-        assert!(small.reason.contains("Сетка уменьшена"), "reason was: {}", small.reason);
+        assert!(
+            small.reason.contains("Сетка уменьшена"),
+            "reason was: {}",
+            small.reason
+        );
         assert!(small.grid_shape.0 >= 5 && small.grid_shape.1 >= 3 && small.grid_shape.2 >= 5);
     }
 }

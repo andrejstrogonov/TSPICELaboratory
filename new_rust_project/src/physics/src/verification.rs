@@ -104,14 +104,20 @@ impl fmt::Display for VerificationError {
             Self::OpenVafCompilationFailed(msg) => {
                 write!(f, "OpenVAF compilation failed: {}", msg)
             }
-            Self::TimeoutExceeded { elapsed_s, budget_s } => {
+            Self::TimeoutExceeded {
+                elapsed_s,
+                budget_s,
+            } => {
                 write!(
                     f,
                     "Verification budget exceeded: {:.2}s > {:.2}s (NFR-PERF-04)",
                     elapsed_s, budget_s
                 )
             }
-            Self::DegenerateHysteresisLoop { loop_area_a_v, reason } => {
+            Self::DegenerateHysteresisLoop {
+                loop_area_a_v,
+                reason,
+            } => {
                 write!(
                     f,
                     "Degenerate hysteresis loop (area={:.4e} A*V): {}",
@@ -253,10 +259,7 @@ pub trait NgspiceRunner {
 
 /// Этап 2б: Симулятор Micro-Cap 12 для сквозного прогона нетлиста (FR-EXT-06).
 pub trait MicroCapRunner {
-    fn run_full_netlist(
-        &self,
-        netlist_text: &str,
-    ) -> Result<Vec<IvCurve>, VerificationError>;
+    fn run_full_netlist(&self, netlist_text: &str) -> Result<Vec<IvCurve>, VerificationError>;
 }
 
 // ============================================================================
@@ -604,7 +607,10 @@ pub struct TwoStageVerificationOrchestrator<'a> {
 }
 
 impl<'a> TwoStageVerificationOrchestrator<'a> {
-    pub fn run(&self, req: &VerificationRequest) -> Result<VerificationRunRecord, VerificationError> {
+    pub fn run(
+        &self,
+        req: &VerificationRequest,
+    ) -> Result<VerificationRunRecord, VerificationError> {
         let start_time = Instant::now();
         let budget = if req.budget_s > 0.0 {
             req.budget_s
@@ -613,7 +619,10 @@ impl<'a> TwoStageVerificationOrchestrator<'a> {
         };
 
         let mut logs = Vec::new();
-        logs.push(format!("[A-6] Старт сессии верификации для task_id={}", req.task_id));
+        logs.push(format!(
+            "[A-6] Старт сессии верификации для task_id={}",
+            req.task_id
+        ));
 
         // --------------------------------------------------------------------
         // Этап 1: Предварительный фит (BSIM4 шаги 1..6)
@@ -690,14 +699,19 @@ impl<'a> TwoStageVerificationOrchestrator<'a> {
 
         if req.device_kind.requires_verilog_a() {
             let primary_curve = final_curves.first().ok_or_else(|| {
-                VerificationError::InvalidInput("Micro-Cap не вернул кривых для анализа петли.".into())
+                VerificationError::InvalidInput(
+                    "Micro-Cap не вернул кривых для анализа петли.".into(),
+                )
             })?;
             let report = validate_hysteresis_portrait(
                 primary_curve,
                 req.reference_loop_area_a_v,
                 MAX_HYSTERESIS_DEVIATION_PCT,
             );
-            logs.push(format!("[Валидатор гистерезиса] {}", report.diagnostic_message));
+            logs.push(format!(
+                "[Валидатор гистерезиса] {}",
+                report.diagnostic_message
+            ));
 
             loop_area_opt = Some(report.loop_area_a_v);
             degenerate = report.degenerate;

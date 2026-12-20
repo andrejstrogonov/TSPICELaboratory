@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 const EPSILON_0: f64 = 8.854_187_812_8e-12; // Ф/м
-const K_BOLTZMANN: f64 = 1.380_649e-23;    // Дж/К
+const K_BOLTZMANN: f64 = 1.380_649e-23; // Дж/К
 const Q_ELECTRON: f64 = 1.602_176_634e-19; // Кл
 
 /// Семейство полупроводникового прибора.
@@ -206,7 +206,9 @@ impl fmt::Display for ExtractionError {
             Self::InvalidGeometry(m) => write!(f, "Некорректная геометрия прибора: {}", m),
             Self::MissingTransferCurve(m) => write!(f, "Отсутствует передаточная ВАХ Id-Vg: {}", m),
             Self::InsufficientPoints(m) => write!(f, "Недостаточно точек кривой: {}", m),
-            Self::NonPositiveSlope(m) => write!(f, "Не удалось определить положительную крутизну gm: {}", m),
+            Self::NonPositiveSlope(m) => {
+                write!(f, "Не удалось определить положительную крутизну gm: {}", m)
+            }
         }
     }
 }
@@ -246,7 +248,11 @@ pub fn numerical_derivative(x: &[f64], y: &[f64]) -> Vec<f64> {
     for i in 0..n {
         if i == 0 {
             let dx = x[1] - x[0];
-            dy_dx[0] = if dx.abs() > 1e-18 { (y[1] - y[0]) / dx } else { 0.0 };
+            dy_dx[0] = if dx.abs() > 1e-18 {
+                (y[1] - y[0]) / dx
+            } else {
+                0.0
+            };
         } else if i == n - 1 {
             let dx = x[n - 1] - x[n - 2];
             dy_dx[n - 1] = if dx.abs() > 1e-18 {
@@ -355,7 +361,11 @@ impl RegimeResiduals {
         if self.above_threshold_pct_errors.is_empty() {
             return 0.0;
         }
-        let sum_abs: f64 = self.above_threshold_pct_errors.iter().map(|e| e.abs()).sum();
+        let sum_abs: f64 = self
+            .above_threshold_pct_errors
+            .iter()
+            .map(|e| e.abs())
+            .sum();
         sum_abs / self.above_threshold_pct_errors.len() as f64
     }
 
@@ -455,21 +465,21 @@ impl Bsim4ParameterSet {
 
     pub fn bounds() -> [(f64, f64); 15] {
         [
-            (-2.0, 2.5),      // 0: VTH0
-            (0.01, 2.5),      // 1: K1
-            (-0.5, 0.5),      // 2: K2
-            (0.0, 10.0),      // 3: DVT0
-            (0.05, 5.0),      // 4: DVT1
-            (1e-4, 0.5),      // 5: U0 [м²/(В·с)]
-            (-1e-8, 5e-8),    // 6: UA
-            (-1e-17, 1e-16),  // 7: UB
-            (-0.5, 0.5),      // 8: UC
-            (0.0, 5000.0),    // 9: RDSW [Ом·мкм]
-            (1e4, 5e5),       // 10: VSAT [м/с]
-            (0.01, 10.0),     // 11: PCLM
-            (0.0, 2.0),       // 12: PDIBL
-            (0.0, 1e-8),      // 13: CGSO [Ф/м]
-            (0.0, 1e-8),      // 14: CGDO [Ф/м]
+            (-2.0, 2.5),     // 0: VTH0
+            (0.01, 2.5),     // 1: K1
+            (-0.5, 0.5),     // 2: K2
+            (0.0, 10.0),     // 3: DVT0
+            (0.05, 5.0),     // 4: DVT1
+            (1e-4, 0.5),     // 5: U0 [м²/(В·с)]
+            (-1e-8, 5e-8),   // 6: UA
+            (-1e-17, 1e-16), // 7: UB
+            (-0.5, 0.5),     // 8: UC
+            (0.0, 5000.0),   // 9: RDSW [Ом·мкм]
+            (1e4, 5e5),      // 10: VSAT [м/с]
+            (0.01, 10.0),    // 11: PCLM
+            (0.0, 2.0),      // 12: PDIBL
+            (0.0, 1e-8),     // 13: CGSO [Ф/м]
+            (0.0, 1e-8),     // 14: CGDO [Ф/м]
         ]
     }
 
@@ -510,7 +520,8 @@ impl Bsim4ParameterSet {
             _ => 0.0,
         };
 
-        let vth_eff = self.vth0 + 0.05 * self.k1 - 0.01 * self.k2 - sce_rolloff - dibl_shift + box_shift;
+        let vth_eff =
+            self.vth0 + 0.05 * self.k1 - 0.01 * self.k2 - sce_rolloff - dibl_shift + box_shift;
 
         // Гладкое эффективное перенапряжение (softplus / log(1 + exp)) для C²-гладкости
         let n_vt = nfactor.max(1.0) * vt;
@@ -526,17 +537,13 @@ impl Bsim4ParameterSet {
         let v_dsat = (v_gst_eff * self.vsat * l_m)
             / (v_gst_eff + self.vsat * l_m / mu_eff.max(1e-6)).max(1e-9);
         let m_smooth = 4.0;
-        let vd_eff = vd
-            / (1.0 + (vd / v_dsat.max(1e-4)).powf(m_smooth)).powf(1.0 / m_smooth);
+        let vd_eff = vd / (1.0 + (vd / v_dsat.max(1e-4)).powf(m_smooth)).powf(1.0 / m_smooth);
 
         // Модуляция длины канала (CLM)
         let clm_factor = 1.0 + self.pclm * (vd - vd_eff).max(0.0) / l_um.max(0.01);
 
-        let id_intrinsic = mu_eff
-            * cox
-            * (w_m / l_m)
-            * (v_gst_eff * vd_eff - 0.5 * vd_eff * vd_eff)
-            * clm_factor;
+        let id_intrinsic =
+            mu_eff * cox * (w_m / l_m) * (v_gst_eff * vd_eff - 0.5 * vd_eff * vd_eff) * clm_factor;
 
         // Учёт последовательного сопротивления исток/сток RDSW [Ом·мкм]
         let r_series = self.rdsw / w_um.max(1e-3);
@@ -559,7 +566,9 @@ fn evaluate_residuals(
     let mut res = RegimeResiduals::default();
 
     for sweep in &input.id_vg_graphs {
-        let w_um = sweep.instance_width_um.unwrap_or_else(|| device.effective_width_um());
+        let w_um = sweep
+            .instance_width_um
+            .unwrap_or_else(|| device.effective_width_um());
         let l_um = sweep.instance_length_um.unwrap_or(device.length_um);
         let vd = sweep.bias_v;
 
@@ -591,7 +600,9 @@ fn evaluate_residuals(
     }
 
     for sweep in &input.id_vd_graphs {
-        let w_um = sweep.instance_width_um.unwrap_or_else(|| device.effective_width_um());
+        let w_um = sweep
+            .instance_width_um
+            .unwrap_or_else(|| device.effective_width_um());
         let l_um = sweep.instance_length_um.unwrap_or(device.length_um);
         let vg = sweep.bias_v;
 
@@ -640,8 +651,9 @@ fn optimize_parameter_subset(
     let k = active_indices.len();
     let mut lambda = 1e-2_f64;
 
-    let mut current_res = evaluate_residuals(&Bsim4ParameterSet::from_vec(x), device, input, nfactor)
-        .combined_vector();
+    let mut current_res =
+        evaluate_residuals(&Bsim4ParameterSet::from_vec(x), device, input, nfactor)
+            .combined_vector();
     if current_res.is_empty() {
         return;
     }
@@ -663,9 +675,13 @@ fn optimize_parameter_subset(
                 continue;
             }
 
-            let res_plus =
-                evaluate_residuals(&Bsim4ParameterSet::from_vec(&x_plus), device, input, nfactor)
-                    .combined_vector();
+            let res_plus = evaluate_residuals(
+                &Bsim4ParameterSet::from_vec(&x_plus),
+                device,
+                input,
+                nfactor,
+            )
+            .combined_vector();
             for row in 0..m {
                 jac[row][col] = (res_plus[row] - current_res[row]) / actual_step;
             }
@@ -703,9 +719,13 @@ fn optimize_parameter_subset(
             x_trial[param_idx] = next_val;
         }
 
-        let trial_res =
-            evaluate_residuals(&Bsim4ParameterSet::from_vec(&x_trial), device, input, nfactor)
-                .combined_vector();
+        let trial_res = evaluate_residuals(
+            &Bsim4ParameterSet::from_vec(&x_trial),
+            device,
+            input,
+            nfactor,
+        )
+        .combined_vector();
         let trial_cost: f64 = trial_res.iter().map(|r| r * r).sum();
 
         if trial_cost < current_cost {
@@ -977,8 +997,18 @@ pub fn build_smooth_capacitance_model(
 
     let (c_min, c_max, v_fb) = if let Some(cv) = cv_graphs.first() {
         if !cv.cgg_f.is_empty() {
-            let min_c = cv.cgg_f.iter().copied().fold(f64::INFINITY, f64::min).max(0.0);
-            let max_c = cv.cgg_f.iter().copied().fold(f64::NEG_INFINITY, f64::max).max(min_c);
+            let min_c = cv
+                .cgg_f
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min)
+                .max(0.0);
+            let max_c = cv
+                .cgg_f
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max)
+                .max(min_c);
             let mid_c = 0.5 * (min_c + max_c);
             let v_mid = interpolate_x_for_y(&cv.vg, &cv.cgg_f, mid_c).unwrap_or(vth0);
             (min_c, max_c, v_mid)
@@ -1057,12 +1087,12 @@ pub fn extract_compact_model(
 
     // Последовательность из 6 шагов с фиксацией найденных параметров
     let step_groups: [&[usize]; 6] = [
-        &[0, 1, 2],       // 1. Длинный канал: VTH0, K1, K2
-        &[3, 4],          // 2. Короткий канал: DVT0, DVT1
-        &[5, 6, 7, 8],    // 3. Подвижность: U0, UA, UB, UC
-        &[9, 10],         // 4. Сопротивление / скорость: RDSW, VSAT
-        &[11, 12],        // 5. Выходные: PCLM, PDIBL
-        &[13, 14],        // 6. Затворные ёмкости: CGSO, CGDO
+        &[0, 1, 2],    // 1. Длинный канал: VTH0, K1, K2
+        &[3, 4],       // 2. Короткий канал: DVT0, DVT1
+        &[5, 6, 7, 8], // 3. Подвижность: U0, UA, UB, UC
+        &[9, 10],      // 4. Сопротивление / скорость: RDSW, VSAT
+        &[11, 12],     // 5. Выходные: PCLM, PDIBL
+        &[13, 14],     // 6. Затворные ёмкости: CGSO, CGDO
     ];
 
     for group in step_groups {
@@ -1097,8 +1127,7 @@ pub fn extract_compact_model(
     let smooth_cap = build_smooth_capacitance_model(device, &input.cv_graphs, fitted.vth0);
 
     // Шаг 7: Генерация итоговой карты / JSON-отчёта
-    let emit_model_card =
-        device.device_type == DeviceType::PlanarMosfet || input.force_level_mode;
+    let emit_model_card = device.device_type == DeviceType::PlanarMosfet || input.force_level_mode;
 
     if emit_model_card {
         let level = match strategy {

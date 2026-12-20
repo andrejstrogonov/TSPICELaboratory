@@ -14,14 +14,15 @@
 
 pub mod engine;
 pub mod tcad_ml;
+pub use tcad_ml::{graph_from_tcad, predict_tcad_warm_start};
 pub use tspice_domain::{domain, geometry, io, parquet};
 pub use tspice_neural_gpu::{neural, neural_gnn};
 pub use tspice_physics::{
     compute_control, defects, extraction, fem, gpu, gradient_comparison, hybrid_runtime, lattice,
-    memory_state, memory_transport, quantum_poisson, reduced_pde, system_scan, tcad, verification,
+    memory_state, memory_transport, negf, quantum_poisson, reduced_pde, system_scan, tcad,
+    tcad_linear, tcad_mna, verification,
 };
 pub use tspice_tech::tech;
-pub use tcad_ml::{graph_from_tcad, predict_tcad_warm_start};
 
 #[cfg(feature = "python")]
 pub mod python_bridge;

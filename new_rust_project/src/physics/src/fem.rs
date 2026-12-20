@@ -51,7 +51,11 @@ impl fmt::Display for FemError {
                 requested_nodes, max_nodes, estimated_bytes, available_bytes
             ),
             FemError::InvalidGridShape(shape) => {
-                write!(f, "Некорректная размерность сетки {:?}: требуется >= 2 по каждой оси", shape)
+                write!(
+                    f,
+                    "Некорректная размерность сетки {:?}: требуется >= 2 по каждой оси",
+                    shape
+                )
             }
             FemError::CudaOutOfMemory {
                 required_bytes,
@@ -441,8 +445,7 @@ fn tetrahedron_gradients_and_volume(p: [[f64; 3]; 4]) -> Option<([[f64; 3]; 4], 
     let v2 = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]];
     let v3 = [p[3][0] - p[0][0], p[3][1] - p[0][1], p[3][2] - p[0][2]];
 
-    let det = v1[0] * (v2[1] * v3[2] - v2[2] * v3[1])
-        - v1[1] * (v2[0] * v3[2] - v2[2] * v3[0])
+    let det = v1[0] * (v2[1] * v3[2] - v2[2] * v3[1]) - v1[1] * (v2[0] * v3[2] - v2[2] * v3[0])
         + v1[2] * (v2[0] * v3[1] - v2[1] * v3[0]);
 
     let volume = det.abs() / 6.0;
@@ -477,10 +480,7 @@ fn tetrahedron_gradients_and_volume(p: [[f64; 3]; 4]) -> Option<([[f64; 3]; 4], 
     Some((grads, volume))
 }
 
-pub fn assemble_tetrahedral_stiffness(
-    mesh: &TetrahedralMesh,
-    element_coeffs: &[f64],
-) -> CsrMatrix {
+pub fn assemble_tetrahedral_stiffness(mesh: &TetrahedralMesh, element_coeffs: &[f64]) -> CsrMatrix {
     let n_nodes = mesh.nodes.len();
     let mut triplets = Vec::with_capacity(mesh.tetrahedra.len() * 16);
 
@@ -562,9 +562,7 @@ fn conjugate_gradient_impl(
 
     for iter in 1..=max_iter {
         let ap = gpu
-            .and_then(|g| {
-                g.csr_matvec_f64(&matrix.row_ptr, &matrix.col_idx, &matrix.values, &p)
-            })
+            .and_then(|g| g.csr_matvec_f64(&matrix.row_ptr, &matrix.col_idx, &matrix.values, &p))
             .unwrap_or_else(|| matrix.matvec(&p));
         let p_ap = dot(&p, &ap);
         if p_ap.abs() <= 1e-36 {
@@ -611,7 +609,17 @@ pub fn solve_dirichlet(
     dirichlet_mask: &[bool],
     dirichlet_values: &[f64],
     hw: &HardwareCapabilities,
-) -> Result<(Vec<f64>, ComputeBackend, Option<String>, usize, f64, Vec<IterationRecord>), FemError> {
+) -> Result<
+    (
+        Vec<f64>,
+        ComputeBackend,
+        Option<String>,
+        usize,
+        f64,
+        Vec<IterationRecord>,
+    ),
+    FemError,
+> {
     let n = matrix.nrows;
     let mut mod_rhs = rhs.to_vec();
 
@@ -655,7 +663,8 @@ pub fn solve_dirichlet(
             // Перехват CUDA OOM (NFR-REL-03) и автоматический переход на CPU
             used_backend = ComputeBackend::CpuScipy;
             fallback_reason = Some(
-                "CUDA OutOfMemory: очищен кэш VRAM, выполнено переключение на cpu_scipy".to_string(),
+                "CUDA OutOfMemory: очищен кэш VRAM, выполнено переключение на cpu_scipy"
+                    .to_string(),
             );
         } else {
             match crate::gpu::GpuRuntime::global() {
