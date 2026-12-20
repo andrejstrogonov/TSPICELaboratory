@@ -41,6 +41,60 @@ pub fn solve_thermoelasticity_tet(
     relative_tolerance: f64,
     max_iterations: usize,
 ) -> Result<MechanicsResult, FemError> {
+    solve_thermoelasticity_tet_with_gpu(
+        mesh,
+        element_materials,
+        nodal_temperature_k,
+        chemical_state,
+        fixed_displacements,
+        time_step_s,
+        relative_tolerance,
+        max_iterations,
+        None,
+    )
+}
+
+pub fn solve_thermoelasticity_tet_gpu(
+    mesh: &TetrahedralMesh,
+    element_materials: &[ElasticMaterial],
+    nodal_temperature_k: &[f64],
+    chemical_state: &[f64],
+    fixed_displacements: &[FixedDisplacement],
+    time_step_s: f64,
+    relative_tolerance: f64,
+    max_iterations: usize,
+) -> Result<MechanicsResult, FemError> {
+    let gpu = crate::gpu::GpuRuntime::global()
+        .filter(|runtime| runtime.supports_f64())
+        .ok_or_else(|| {
+            FemError::InvalidPhysicsInput(
+                "GPU FP64 недоступен для thermoelastic FEM".into(),
+            )
+        })?;
+    solve_thermoelasticity_tet_with_gpu(
+        mesh,
+        element_materials,
+        nodal_temperature_k,
+        chemical_state,
+        fixed_displacements,
+        time_step_s,
+        relative_tolerance,
+        max_iterations,
+        Some(gpu),
+    )
+}
+
+fn solve_thermoelasticity_tet_with_gpu(
+    mesh: &TetrahedralMesh,
+    element_materials: &[ElasticMaterial],
+    nodal_temperature_k: &[f64],
+    chemical_state: &[f64],
+    fixed_displacements: &[FixedDisplacement],
+    time_step_s: f64,
+    relative_tolerance: f64,
+    max_iterations: usize,
+    gpu: Option<&crate::gpu::GpuRuntime>,
+) -> Result<MechanicsResult, FemError> {
     let node_count = mesh.nodes.len();
     let element_count = mesh.tetrahedra.len();
     let dofs = node_count.checked_mul(3).ok_or_else(|| {
@@ -207,12 +261,20 @@ pub fn solve_thermoelasticity_tet(
         }
     }
     let constrained = CsrMatrix::from_triplets(dofs, dofs, &constrained_triplets);
-    let (solution, cg_iterations, relative_residual, _) = conjugate_gradient(
-        &constrained,
-        &modified_rhs,
-        relative_tolerance,
-        max_iterations,
-    )?;
+    let (solution, cg_iterations, relative_residual, _) = match gpu {
+        Some(_) => crate::fem::conjugate_gradient_gpu_matvec(
+            &constrained,
+            &modified_rhs,
+            relative_tolerance,
+            max_iterations,
+        )?,
+        None => conjugate_gradient(
+            &constrained,
+            &modified_rhs,
+            relative_tolerance,
+            max_iterations,
+        )?,
+    };
     let displacement_m: Vec<[f64; 3]> = solution
         .chunks_exact(3)
         .map(|values| [values[0], values[1], values[2]])
@@ -470,5 +532,48 @@ mod tests {
         assert!(result.relative_residual <= 1e-9);
         assert!(result.von_mises_pa[0] > 0.0);
         assert!(result.displacement_m[3][2] > 0.0);
+    }
+
+    #[test]
+    fn thermoelastic_cg_uses_gpu_csr_matvec_when_fp64_is_available() {
+        let Some(_gpu) = crate::gpu::GpuRuntime::global().filter(|gpu| gpu.supports_f64()) else {
+            return;
+        };
+        let mesh = one_tetrahedron();
+        let result = solve_thermoelasticity_tet_gpu(
+            &mesh,
+            &[ElasticMaterial {
+                young_modulus_pa: 130e9,
+                poisson_ratio: 0.28,
+                thermal_expansion_per_k: 2.6e-6,
+                reference_temperature_k: 300.0,
+                chemical_expansion_strain: 0.01,
+                relaxation_time_s: None,
+                equilibrium_modulus_fraction: 1.0,
+                yield_stress_pa: None,
+            }],
+            &[400.0; 4],
+            &[0.2; 4],
+            &[
+                FixedDisplacement {
+                    node: 0,
+                    displacement_m: [0.0; 3],
+                },
+                FixedDisplacement {
+                    node: 1,
+                    displacement_m: [0.0; 3],
+                },
+                FixedDisplacement {
+                    node: 2,
+                    displacement_m: [0.0; 3],
+                },
+            ],
+            1.0,
+            1e-8,
+            2000,
+        )
+        .unwrap();
+        assert!(result.relative_residual <= 1e-8);
+        assert!(result.von_mises_pa[0].is_finite());
     }
 }

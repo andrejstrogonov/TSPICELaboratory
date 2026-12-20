@@ -87,6 +87,27 @@ pub fn simulate_anneal(
     schedule: &AnnealSchedule,
     parameters: AnnealParameters,
 ) -> Result<AnnealResult, String> {
+    simulate_anneal_with_backend(initial, grain_boundary_mask, schedule, parameters, None)
+}
+
+pub fn simulate_anneal_gpu(
+    initial: &AnnealState,
+    grain_boundary_mask: &[bool],
+    schedule: &AnnealSchedule,
+    parameters: AnnealParameters,
+) -> Result<AnnealResult, String> {
+    let gpu = crate::gpu::GpuRuntime::global()
+        .ok_or_else(|| "GPU недоступен для уравнений отжига".to_string())?;
+    simulate_anneal_with_backend(initial, grain_boundary_mask, schedule, parameters, Some(gpu))
+}
+
+fn simulate_anneal_with_backend(
+    initial: &AnnealState,
+    grain_boundary_mask: &[bool],
+    schedule: &AnnealSchedule,
+    parameters: AnnealParameters,
+    gpu: Option<&crate::gpu::GpuRuntime>,
+) -> Result<AnnealResult, String> {
     schedule.validate()?;
     validate_parameters(parameters)?;
     let cells = initial.dopant_cm3.len();
@@ -144,42 +165,48 @@ pub fn simulate_anneal(
             parameters.vacancy_activation_ev,
             temperature,
         );
-        state.dopant_cm3 = diffuse_implicit(
+        state.dopant_cm3 = diffuse_with_backend(
             &state.dopant_cm3,
             &dopant_diffusivity,
             parameters.dx_m,
             0.5 * dt,
+            gpu,
         )?;
-        state.interstitial_cm3 = diffuse_implicit(
+        state.interstitial_cm3 = diffuse_with_backend(
             &state.interstitial_cm3,
             &vec![interstitial_diffusivity; cells],
             parameters.dx_m,
             0.5 * dt,
+            gpu,
         )?;
-        state.vacancy_cm3 = diffuse_implicit(
+        state.vacancy_cm3 = diffuse_with_backend(
             &state.vacancy_cm3,
             &vec![vacancy_diffusivity; cells],
             parameters.dx_m,
             0.5 * dt,
+            gpu,
         )?;
         apply_local_reactions(&mut state, grain_boundary_mask, temperature, dt, parameters);
-        state.dopant_cm3 = diffuse_implicit(
+        state.dopant_cm3 = diffuse_with_backend(
             &state.dopant_cm3,
             &dopant_diffusivity,
             parameters.dx_m,
             0.5 * dt,
+            gpu,
         )?;
-        state.interstitial_cm3 = diffuse_implicit(
+        state.interstitial_cm3 = diffuse_with_backend(
             &state.interstitial_cm3,
             &vec![interstitial_diffusivity; cells],
             parameters.dx_m,
             0.5 * dt,
+            gpu,
         )?;
-        state.vacancy_cm3 = diffuse_implicit(
+        state.vacancy_cm3 = diffuse_with_backend(
             &state.vacancy_cm3,
             &vec![vacancy_diffusivity; cells],
             parameters.dx_m,
             0.5 * dt,
+            gpu,
         )?;
     }
     let scale = parameters.dx_m * 100.0;
@@ -204,6 +231,19 @@ pub fn simulate_anneal(
         total_dopant_atoms_per_m2,
         total_point_defects_per_m2,
     })
+}
+
+fn diffuse_with_backend(
+    concentration: &[f64],
+    diffusivity_m2_s: &[f64],
+    dx_m: f64,
+    dt_s: f64,
+    gpu: Option<&crate::gpu::GpuRuntime>,
+) -> Result<Vec<f64>, String> {
+    match gpu {
+        Some(gpu) => gpu.diffuse_implicit_f32(concentration, diffusivity_m2_s, dx_m, dt_s),
+        None => diffuse_implicit(concentration, diffusivity_m2_s, dx_m, dt_s),
+    }
 }
 
 fn validate_parameters(parameters: AnnealParameters) -> Result<(), String> {
@@ -507,6 +547,59 @@ mod tests {
         .unwrap();
         assert!((result.total_dopant_atoms_per_m2 - 1e18 * 1e-7).abs() / (1e18 * 1e-7) < 1e-10);
         assert!(result.final_state.grain_boundary_dopant_cm3[1] > 0.0);
+    }
+
+    #[test]
+    fn gpu_anneal_uses_conservative_implicit_diffusion() {
+        if crate::gpu::GpuRuntime::global().is_none() {
+            return;
+        }
+        let initial = AnnealState {
+            dopant_cm3: vec![1e18, 0.0, 0.0, 0.0],
+            interstitial_cm3: vec![0.0; 4],
+            vacancy_cm3: vec![0.0; 4],
+            cluster_311_cm3: vec![0.0; 4],
+            grain_boundary_dopant_cm3: vec![0.0; 4],
+        };
+        let result = simulate_anneal_gpu(
+            &initial,
+            &[false; 4],
+            &AnnealSchedule {
+                points: vec![
+                    ThermalPoint {
+                        time_s: 0.0,
+                        temperature_k: 1000.0,
+                    },
+                    ThermalPoint {
+                        time_s: 0.1,
+                        temperature_k: 1000.0,
+                    },
+                ],
+            },
+            AnnealParameters {
+                dx_m: 1e-9,
+                time_steps: 1,
+                dopant_diffusion_prefactor_m2_s: 1e-14,
+                dopant_activation_ev: 3.0,
+                interstitial_diffusion_prefactor_m2_s: 0.0,
+                interstitial_activation_ev: 0.0,
+                vacancy_diffusion_prefactor_m2_s: 0.0,
+                vacancy_activation_ev: 0.0,
+                ted_enhancement: 0.0,
+                interstitial_reference_cm3: 1e18,
+                recombination_prefactor_cm3_s: 0.0,
+                recombination_activation_ev: 0.0,
+                cluster_prefactor_cm3_s: 0.0,
+                cluster_activation_ev: 0.0,
+                cluster_dissociation_rate_s: 0.0,
+                segregation_rate_s: 0.0,
+            },
+        )
+        .unwrap();
+        let initial_total = initial.dopant_cm3.iter().sum::<f64>();
+        let final_total = result.final_state.dopant_cm3.iter().sum::<f64>();
+        assert!((initial_total - final_total).abs() / initial_total < 1e-6);
+        assert!(result.final_state.dopant_cm3[1] > 0.0);
     }
 
     #[test]

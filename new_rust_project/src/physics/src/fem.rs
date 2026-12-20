@@ -540,6 +540,22 @@ pub fn conjugate_gradient(
     conjugate_gradient_impl(matrix, rhs, tol, max_iter, None)
 }
 
+pub fn conjugate_gradient_gpu_matvec(
+    matrix: &CsrMatrix,
+    rhs: &[f64],
+    tol: f64,
+    max_iter: usize,
+) -> Result<(Vec<f64>, usize, f64, Vec<IterationRecord>), FemError> {
+    let gpu = crate::gpu::GpuRuntime::global()
+        .filter(|runtime| runtime.supports_f64())
+        .ok_or_else(|| {
+            FemError::InvalidPhysicsInput(
+                "GPU FP64 недоступен для итерационного FEM-решателя".into(),
+            )
+        })?;
+    conjugate_gradient_impl(matrix, rhs, tol, max_iter, Some(gpu))
+}
+
 fn conjugate_gradient_impl(
     matrix: &CsrMatrix,
     rhs: &[f64],

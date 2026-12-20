@@ -504,6 +504,67 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+const WG_PROCESS_ANNEAL_REACTIONS: &str = r#"
+@group(0) @binding(0) var<storage, read> bulk: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> boundary: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> params: array<f32>;
+@group(0) @binding(3) var<storage, read_write> next_bulk: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> next_boundary: array<vec4<f32>>;
+
+fn recombination_extent(maximum: f32, interstitial: f32, vacancy: f32) -> f32 {
+    var low = 0.0;
+    var high = maximum;
+    for (var iteration = 0u; iteration < 32u; iteration = iteration + 1u) {
+        let middle = 0.5 * (low + high);
+        let residual = middle - params[0] * (interstitial - middle) * (vacancy - middle);
+        if (residual > 0.0) { high = middle; } else { low = middle; }
+    }
+    return 0.5 * (low + high);
+}
+
+fn cluster_extent(maximum: f32, interstitial: f32) -> f32 {
+    var low = 0.0;
+    var high = maximum;
+    for (var iteration = 0u; iteration < 32u; iteration = iteration + 1u) {
+        let middle = 0.5 * (low + high);
+        let remaining = interstitial - 2.0 * middle;
+        let residual = middle - params[1] * remaining * remaining;
+        if (residual > 0.0) { high = middle; } else { low = middle; }
+    }
+    return 0.5 * (low + high);
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let index = gid.x;
+    if (index >= arrayLength(&bulk)) { return; }
+    var fields = bulk[index];
+    var surface = boundary[index];
+    let interstitial_before = fields.y;
+    let vacancy_before = fields.z;
+    let recombined = recombination_extent(
+        min(interstitial_before, vacancy_before),
+        interstitial_before,
+        vacancy_before
+    );
+    fields.y = max(interstitial_before - recombined, 0.0);
+    fields.z = max(vacancy_before - recombined, 0.0);
+    let clustered = cluster_extent(0.5 * fields.y, fields.y);
+    fields.y = max(fields.y - 2.0 * clustered, 0.0);
+    fields.w = fields.w + clustered;
+    let dissolved = fields.w * (1.0 - exp(-params[2]));
+    fields.w = fields.w - dissolved;
+    fields.y = fields.y + 2.0 * dissolved;
+    if (surface.y > 0.5) {
+        let segregated = fields.x * (1.0 - exp(-params[3]));
+        fields.x = fields.x - segregated;
+        surface.x = surface.x + segregated;
+    }
+    next_bulk[index] = fields;
+    next_boundary[index] = surface;
+}
+"#;
+
 const WG_DENSITY: &str = r#"
 @group(0) @binding(0) var<storage, read> defects: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read> params_f: array<f32>;
@@ -3025,6 +3086,236 @@ impl GpuRuntime {
         zero_counts.copy_from_slice(&decode_u32(&self.read_buffer_bytes(&counts, 16)));
         Ok((zero_histogram, displacement_counts, zero_counts))
     }
+
+    pub fn diffuse_implicit_f32(
+        &self,
+        concentration: &[f64],
+        diffusivity_m2_s: &[f64],
+        dx_m: f64,
+        time_step_s: f64,
+    ) -> Result<Vec<f64>, String> {
+        let cells = concentration.len();
+        if cells < 2
+            || cells != diffusivity_m2_s.len()
+            || cells > u32::MAX as usize
+            || !dx_m.is_finite()
+            || dx_m <= 0.0
+            || !time_step_s.is_finite()
+            || time_step_s < 0.0
+            || concentration
+                .iter()
+                .any(|value| !value.is_finite() || *value < 0.0 || *value > f32::MAX as f64)
+            || diffusivity_m2_s
+                .iter()
+                .any(|value| !value.is_finite() || *value < 0.0 || *value > f32::MAX as f64)
+        {
+            return Err("Некорректные данные GPU-диффузии".into());
+        }
+        if time_step_s == 0.0
+            || diffusivity_m2_s.iter().all(|diffusivity| *diffusivity == 0.0)
+        {
+            return Ok(concentration.to_vec());
+        }
+        let coefficient_bytes = cells
+            .checked_mul(std::mem::size_of::<[f32; 4]>())
+            .ok_or_else(|| "Anneal tridiagonal system exceeds GPU limits".to_string())?;
+        if coefficient_bytes > self.device.limits().max_storage_buffer_binding_size as usize {
+            return Err("Anneal system exceeds GPU storage buffer limit".into());
+        }
+        let rhs: Vec<f32> = concentration.iter().map(|value| *value as f32).collect();
+        let diffusivity: Vec<f32> = diffusivity_m2_s
+            .iter()
+            .map(|value| *value as f32)
+            .collect();
+        let params = [dx_m as f32, time_step_s as f32];
+        if params.iter().any(|value| !value.is_finite() || *value <= 0.0) {
+            return Err("Шаг anneal не представим в f32 GPU".into());
+        }
+        let zero_coefficients = vec![[0.0f32; 4]; cells];
+        let mut output = vec![0.0f32; cells];
+        let workgroups = ((cells + 63) / 64) as u32;
+        let _guard = self.lock.lock().unwrap_or_else(|error| error.into_inner());
+        let concentration_buffer = self.storage_buffer("anneal-concentration", bytemuck_slice(&rhs));
+        let diffusivity_buffer =
+            self.storage_buffer("anneal-diffusivity", bytemuck_slice(&diffusivity));
+        let params_f = self.storage_buffer("anneal-parameters", bytemuck_slice(&params));
+        let coefficient_a = self.storage_buffer(
+            "anneal-pcr-a",
+            bytemuck_slice(&zero_coefficients),
+        );
+        let coefficient_b = self.storage_buffer(
+            "anneal-pcr-b",
+            bytemuck_slice(&zero_coefficients),
+        );
+        self.run_kernel(
+            "anneal-build-tridiagonal",
+            WG_PROCESS_ANNEAL_INIT,
+            &[
+                (0, &concentration_buffer),
+                (1, &diffusivity_buffer),
+                (2, &params_f),
+                (3, &coefficient_a),
+            ],
+            3,
+            workgroups,
+        );
+
+        let layout = self
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("anneal-pcr-layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("anneal-pcr"),
+            source: wgpu::ShaderSource::Wgsl(WG_PROCESS_ANNEAL_PCR.into()),
+        });
+        let pipeline_layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("anneal-pcr-pipeline-layout"),
+                bind_group_layouts: &[&layout],
+                push_constant_ranges: &[],
+            });
+        let pipeline = self
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("anneal-pcr-pipeline"),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: "main",
+            });
+        let mut stage_strides = Vec::new();
+        let mut stride = 1usize;
+        while stride < cells {
+            stage_strides.push(stride as u32);
+            stride = stride
+                .checked_mul(2)
+                .ok_or_else(|| "Anneal PCR stride overflow".to_string())?;
+        }
+        let stage_parameters: Vec<wgpu::Buffer> = stage_strides
+            .iter()
+            .map(|stride| {
+                self.storage_buffer(
+                    "anneal-pcr-stage",
+                    bytemuck_slice(&[cells as u32, *stride]),
+                )
+            })
+            .collect();
+        let make_group = |label: &'static str,
+                          source: &wgpu::Buffer,
+                          target: &wgpu::Buffer,
+                          stage: &wgpu::Buffer| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: source.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: stage.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: target.as_entire_binding(),
+                    },
+                ],
+            })
+        };
+        let forward_groups: Vec<wgpu::BindGroup> = stage_parameters
+            .iter()
+            .map(|stage| make_group("anneal-pcr-forward", &coefficient_a, &coefficient_b, stage))
+            .collect();
+        let reverse_groups: Vec<wgpu::BindGroup> = stage_parameters
+            .iter()
+            .map(|stage| make_group("anneal-pcr-reverse", &coefficient_b, &coefficient_a, stage))
+            .collect();
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("anneal-pcr-encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("anneal-pcr-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipeline);
+            for stage in 0..stage_strides.len() {
+                pass.set_bind_group(
+                    0,
+                    if stage % 2 == 0 {
+                        &forward_groups[stage]
+                    } else {
+                        &reverse_groups[stage]
+                    },
+                    &[],
+                );
+                pass.dispatch_workgroups(workgroups, 1, 1);
+            }
+        }
+        self.queue.submit(Some(encoder.finish()));
+        let final_coefficients = if stage_strides.len() % 2 == 0 {
+            &coefficient_a
+        } else {
+            &coefficient_b
+        };
+        let output_buffer =
+            self.create_buffer("anneal-solution", bytemuck_slice(&output), wgpu::BufferUsages::STORAGE);
+        self.run_kernel(
+            "anneal-extract-solution",
+            WG_PROCESS_ANNEAL_FINISH,
+            &[(0, final_coefficients), (1, &output_buffer)],
+            1,
+            workgroups,
+        );
+        let bytes = self.read_buffer_bytes(&output_buffer, cells * 4);
+        output = bytes
+            .chunks_exact(4)
+            .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            .collect();
+        if output.iter().any(|value| !value.is_finite() || *value < -1e-5) {
+            return Err("GPU PCR diffusion returned invalid concentration".into());
+        }
+        Ok(output
+            .into_iter()
+            .map(|value| f64::from(value.max(0.0)))
+            .collect())
+    }
 }
 
 fn estimate_vram_bytes(info: &wgpu::AdapterInfo, adapter: &wgpu::Adapter) -> u64 {
@@ -3226,6 +3517,19 @@ mod tests {
         let last = (6 * dimensions[1] + 2) * dimensions[2] + 2;
         assert!((distance[first] + 3.2e-9).abs() < 2e-15);
         assert!((distance[last] - 2.8e-9).abs() < 2e-15);
+    }
+
+    #[test]
+    fn gpu_anneal_pcr_matches_two_cell_no_flux_solution() {
+        let Some(gpu) = GpuRuntime::global() else {
+            return;
+        };
+        let result = gpu
+            .diffuse_implicit_f32(&[1.0, 0.0], &[1.0, 1.0], 1.0, 0.5)
+            .unwrap();
+        assert!((result[0] - 0.75).abs() < 1e-6);
+        assert!((result[1] - 0.25).abs() < 1e-6);
+        assert!((result.iter().sum::<f64>() - 1.0).abs() < 1e-6);
     }
 
     #[test]
