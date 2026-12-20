@@ -309,7 +309,7 @@ pub enum CircuitVoltageSource {
 }
 
 impl CircuitVoltageSource {
-    fn voltage_at(self, time_s: f32) -> f32 {
+    pub(crate) fn voltage_at(self, time_s: f32) -> f32 {
         match self {
             Self::Dc { voltage_v } => voltage_v,
             Self::Pulse {
@@ -338,7 +338,7 @@ impl CircuitVoltageSource {
         }
     }
 
-    fn validate(self) -> Result<(), TcadError> {
+    pub(crate) fn validate(self) -> Result<(), TcadError> {
         match self {
             Self::Dc { voltage_v } if voltage_v.is_finite() => Ok(()),
             Self::Pulse {
@@ -1484,6 +1484,7 @@ impl TcadProblem {
         let initial_norm = runtime.tcad_norm_inf_gpu_f32(&residual)?;
         let mut current_norm = initial_norm;
         let mut update_norm = 0.0;
+        let mut anderson = crate::tcad_linear::AndersonAccelerator::new(4)?;
         if initial_norm <= f32::MIN_POSITIVE {
             return Ok((
                 state,
@@ -1577,13 +1578,49 @@ impl TcadProblem {
                 }
                 damping *= 0.5;
             }
-            let Some((candidate_state, candidate_vector, candidate_residual, candidate_norm)) =
+            let Some((mut candidate_state, mut candidate_vector, mut candidate_residual, mut candidate_norm)) =
                 accepted
             else {
                 return Err(TcadError::Gpu(format!(
                     "GPU Newton line search не уменьшил невязку после итерации {iteration}: {current_norm} (цель {convergence_target})"
                 )));
             };
+            let current_scaled: Vec<f32> = state_vector
+                .iter()
+                .zip(&scales)
+                .map(|(value, scale)| value / scale)
+                .collect();
+            let fixed_point_scaled: Vec<f32> = candidate_vector
+                .iter()
+                .zip(&scales)
+                .map(|(value, scale)| value / scale)
+                .collect();
+            if let Some(accelerated_scaled) =
+                anderson.accelerate(&current_scaled, &fixed_point_scaled)
+            {
+                let accelerated_vector: Vec<f32> = accelerated_scaled
+                    .iter()
+                    .zip(&scales)
+                    .map(|(value, scale)| value * scale)
+                    .collect();
+                if let Ok(accelerated_state) =
+                    TcadState::from_newton_vector(self, &accelerated_vector)
+                {
+                    let accelerated_raw = self.evaluate_residual_gpu(&accelerated_state, step)?;
+                    let mut accelerated_residual = accelerated_raw.flatten_newton(self)?;
+                    for (value, scale) in accelerated_residual.iter_mut().zip(&residual_scales) {
+                        *value /= scale;
+                    }
+                    let accelerated_norm =
+                        runtime.tcad_norm_inf_gpu_f32(&accelerated_residual)?;
+                    if accelerated_norm < candidate_norm {
+                        candidate_state = accelerated_state;
+                        candidate_vector = accelerated_vector;
+                        candidate_residual = accelerated_residual;
+                        candidate_norm = accelerated_norm;
+                    }
+                }
+            }
             update_norm = runtime.tcad_norm_inf_gpu_f32(&update)? * damping;
             state = candidate_state;
             state_vector = candidate_vector;
@@ -2119,7 +2156,7 @@ impl TcadProblem {
 }
 
 impl TcadState {
-    fn flatten_newton(&self, problem: &TcadProblem) -> Vec<f32> {
+    pub(crate) fn flatten_newton(&self, problem: &TcadProblem) -> Vec<f32> {
         let cells = problem.mesh.cell_volumes_m3.len();
         let species_count = problem.species.len();
         let trap_count = problem.traps.len();
@@ -2139,7 +2176,7 @@ impl TcadState {
         values
     }
 
-    fn newton_scales(&self, problem: &TcadProblem) -> Vec<f32> {
+    pub(crate) fn newton_scales(&self, problem: &TcadProblem) -> Vec<f32> {
         let cells = problem.mesh.cell_volumes_m3.len();
         let species_count = problem.species.len();
         let trap_count = problem.traps.len();
@@ -2189,7 +2226,10 @@ impl TcadState {
         Ok(perturbed)
     }
 
-    fn from_newton_vector(problem: &TcadProblem, values: &[f32]) -> Result<Self, TcadError> {
+    pub(crate) fn from_newton_vector(
+        problem: &TcadProblem,
+        values: &[f32],
+    ) -> Result<Self, TcadError> {
         let cells = problem.mesh.cell_volumes_m3.len();
         let species_count = problem.species.len();
         let trap_count = problem.traps.len();
@@ -2270,7 +2310,7 @@ impl TcadState {
 }
 
 impl TcadStep {
-    fn validate(&self, problem: &TcadProblem) -> Result<(), TcadError> {
+    pub(crate) fn validate(&self, problem: &TcadProblem) -> Result<(), TcadError> {
         let cells = problem.mesh.cell_volumes_m3.len();
         if !self.duration_s.is_finite() || self.duration_s < 0.0 {
             return Err(TcadError::InvalidState(
@@ -2338,7 +2378,7 @@ impl TcadStep {
 }
 
 impl TcadResidual {
-    fn newton_scales(
+    pub(crate) fn newton_scales(
         &self,
         problem: &TcadProblem,
         state: &TcadState,
@@ -2479,7 +2519,7 @@ impl TcadResidual {
         Ok(scales)
     }
 
-    fn flatten_newton(&self, problem: &TcadProblem) -> Result<Vec<f32>, TcadError> {
+    pub(crate) fn flatten_newton(&self, problem: &TcadProblem) -> Result<Vec<f32>, TcadError> {
         let cells = problem.mesh.cell_volumes_m3.len();
         let species_count = problem.species.len();
         let trap_count = problem.traps.len();
