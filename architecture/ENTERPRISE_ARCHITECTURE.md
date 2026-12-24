@@ -14,7 +14,7 @@
 
 | Слой | Ответственность | Реализация | Диаграмма |
 |---|---|---|---|
-| Presentation | ввод параметров, графики ВАХ/ВФХ, 3D-сцена, телеметрия GPU | PyQt6 (`src/main.py`, `TransistorWorkbench`, 4 × QThread Worker) | `../src/ui`, `../src/ui` |
+| Presentation | ввод параметров, графики ВАХ/ВФХ, 3D-сцена, телеметрия GPU | PyQt6 (`src/main.py`, `TransistorWorkbench`, 4 × QThread Worker) | `../src`, `../src/ui` |
 | API-контракт | серверный режим, OpenAPI | `specifications/BACKEND.yaml` (`/api/v1`) | `enterprise/L2_CONTAINERS.puml` |
 | Application | валидация, очередь задач, ORM, транзакции, права | Django (`django-app/`) | `enterprise/L2_CONTAINERS.puml` |
 | Domain (pure) | инварианты структур, метрики, экспорт карт | `src/model.py`, `src/extractors.py` | `enterprise/L4_CLASSES_DOMAIN.puml` |
