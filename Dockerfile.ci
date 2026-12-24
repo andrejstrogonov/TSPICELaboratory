@@ -1,0 +1,22 @@
+# Runtime-образ собранного бинарника TSPICE Laboratory (egui/eframe).
+# Бинарник собирается на CI-агенте (cargo build --release), здесь только упаковка.
+FROM debian:bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    xvfb \
+    libxcb1 libxkbcommon0 libx11-6 libxcursor1 libxi6 libxrandr2 \
+    libxinerama1 libxxf86vm1 libxcb-shape0 libxcb-xfixes0 \
+    libgl1 libegl1 libgles2 libdrm2 libexpat1 \
+    libasound2 libpulse0 libwayland-client0 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY target/release/tspice_laboratory /usr/local/bin/tspice_laboratory
+
+EXPOSE 9100
+
+# Приложение GUI: в контейнере работает под виртуальным X-сервером.
+# Порт 9100 зарезервирован под health/metrics-эндпоинт последующих версий.
+CMD ["xvfb-run", "-a", "tspice_laboratory"]
