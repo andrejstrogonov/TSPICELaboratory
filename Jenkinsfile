@@ -144,36 +144,42 @@ pipeline {
     post {
         always {
             script {
-                def statuses = [:]
                 try {
-                    currentBuild.rawBuild.execution.nodes.each { node ->
-                        statuses[node.displayName] = (node.result ?: 'IN_PROGRESS').toString()
+                    def statuses = [:]
+                    try {
+                        currentBuild.rawBuild.execution.nodes.each { node ->
+                            statuses[node.displayName] = (node.result ?: 'IN_PROGRESS').toString()
+                        }
+                    } catch (e) {
+                        echo "Could not collect stage statuses: ${e.message}"
+                    }
+                    // JsonOutput входит в Groovy-рантайм Jenkins и не требует
+                    // плагина pipeline-utility-steps (writeJSON может отсутствовать).
+                    def payload = groovy.json.JsonOutput.toJson([
+                        job     : env.JOB_NAME,
+                        build   : env.BUILD_NUMBER.toInteger(),
+                        result  : currentBuild.currentResult,
+                        version : env.VERSION,
+                        commit  : sh(script: 'git rev-parse HEAD', returnStdout: true).trim(),
+                        stages  : statuses
+                    ])
+                    writeFile file: 'build-status.json', text: payload
+                    archiveArtifacts artifacts: 'build-status.json', allowEmptyArchive: true
+                    try {
+                        withCredentials([usernamePassword(credentialsId: 'nexus-credentials',
+                                                          usernameVariable: 'NEXUS_USER',
+                                                          passwordVariable: 'NEXUS_PASS')]) {
+                            sh """
+                                curl --fail -sS -u "\$NEXUS_USER:\$NEXUS_PASS" \\
+                                    --upload-file build-status.json \\
+                                    ${NEXUS_URL}/repository/${RAW_REPO}/statuses/${env.BUILD_NUMBER}/build-status.json || true
+                            """
+                        }
+                    } catch (e) {
+                        echo "Could not publish build status to Nexus: ${e.message}"
                     }
                 } catch (e) {
-                    echo "Could not collect stage statuses: ${e.message}"
-                }
-                def payload = writeJSON returnText: true, json: [
-                    job      : env.JOB_NAME,
-                    build    : env.BUILD_NUMBER.toInteger(),
-                    result   : currentBuild.currentResult,
-                    version  : env.VERSION,
-                    commit   : sh(script: 'git rev-parse HEAD', returnStdout: true).trim(),
-                    stages   : statuses
-                ]
-                writeFile file: 'build-status.json', text: payload
-                archiveArtifacts artifacts: 'build-status.json', allowEmptyArchive: true
-                try {
-                    withCredentials([usernamePassword(credentialsId: 'nexus-credentials',
-                                                      usernameVariable: 'NEXUS_USER',
-                                                      passwordVariable: 'NEXUS_PASS')]) {
-                        sh """
-                            curl --fail -sS -u "\$NEXUS_USER:\$NEXUS_PASS" \\
-                                --upload-file build-status.json \\
-                                ${NEXUS_URL}/repository/${RAW_REPO}/statuses/${env.BUILD_NUMBER}/build-status.json || true
-                        """
-                    }
-                } catch (e) {
-                    echo "Could not publish build status to Nexus: ${e.message}"
+                    echo "Could not publish build status: ${e.message}"
                 }
             }
         }
