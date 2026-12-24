@@ -12,7 +12,7 @@ use crate::color::{Color, Rect, SERIES_PALETTE};
 use crate::error::{ExportError, Result};
 use crate::font::FontEngine;
 use crate::scene::{
-    circle_path, polyline_path, FillRule, HAlign, Item, PathCmd, Point, Scene, TextItem, VAlign,
+    circle_path, polyline_path, HAlign, Item, Point, Scene, TextItem, VAlign,
 };
 
 const MM_PER_PT: f32 = 25.4 / 72.0;
@@ -234,6 +234,7 @@ impl FigureOptions {
 
 /// Деление оси.
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 struct Tick {
     value: f64,
     t: f64,
@@ -286,7 +287,6 @@ pub fn build_figure_scene(fig: &Figure, opts: &FigureOptions, font: &FontEngine)
         .iter()
         .map(|t| font.measure(&t.label, tick_h).width_mm)
         .fold(0.0_f32, f32::max);
-    let x_label_w = font.measure(&fig.x_label, label_h).width_mm;
     let y_label_w = font.measure(&fig.y_label, label_h).width_mm;
 
     let left = opts
@@ -719,14 +719,9 @@ pub fn format_number(value: f64, step: f64) -> String {
     if abs >= 1e5 || abs < 1e-3 {
         return format_sci(value);
     }
-    let mut decimals = 0i32;
+    let mut decimals: usize = 0;
     if step > 0.0 {
-        decimals = (-step.log10().floor() as i32).max(0).min(8);
-        // Для шага 2·10^n нужен один дополнительный знак, если он не целый.
-        let mantissa = step / 10f64.powf(step.log10().floor());
-        if (mantissa - 2.0).abs() < 1e-9 || (mantissa - 5.0).abs() < 1e-9 {
-            decimals = decimals.max(0);
-        }
+        decimals = (-step.log10().floor() as i32).max(0).min(8) as usize;
     }
     let mut s = format!("{value:.decimals$}");
     if s.contains('.') {

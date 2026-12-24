@@ -55,7 +55,7 @@ pub fn render(scene: &Scene, font: &FontEngine) -> Result<String> {
                     .collect::<Vec<_>>()
                     .join(" ");
                 let fill_attr = match fill {
-                    Some(c) => format!("fill=\"{}\"", hex(c)).to_string(),
+                    Some(c) => format!("fill=\"{}\"", hex(*c)),
                     None => "fill=\"none\"".to_string(),
                 };
                 let dash_attr = if dash.is_empty() {

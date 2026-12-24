@@ -548,7 +548,8 @@ mod tests {
         text.v_align = VAlign::Baseline;
         scene.text(text);
         let img = render_scene(&scene, 300, &font).unwrap();
-        assert_eq!(img.width, (60.0 * 300.0 / 25.4).ceil() as usize);
+        let expected = (60.0_f32 * 300.0 / 25.4).ceil() as usize;
+        assert_eq!(img.width, expected);
         let non_white = img
             .rgba
             .chunks(4)

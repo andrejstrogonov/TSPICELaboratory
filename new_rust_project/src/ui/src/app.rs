@@ -61,6 +61,9 @@ pub mod volume_view;
 /// Cgg/CGSO/CGDO, R_on/R_off, V_set/V_reset).
 pub mod characteristics;
 
+/// Экспорт кривых и карт полей в векторные/растровые форматы для публикаций.
+pub mod export_ui;
+
 /// Тип GPU-состояния объёмного рендера; `()` — фолбэк без wgpu-фичи
 /// (плоские сечения egui-painter'ом).
 #[cfg(feature = "gpu-volume")]
@@ -544,6 +547,8 @@ pub struct TspiceWorkbenchApp {
     lab_fields: Vec<LabFieldVolume>,
     lab_field_index: usize,
     lab_view: Lab3dView,
+    /// Параметры публикационного экспорта (формат, dpi, размеры, сечения).
+    export_state: export_ui::ExportState,
     /// GPU-состояние объёмного рендера (None — fallback или glow-рендерер).
     volume_gpu: Option<Arc<VolumeGpu>>,
     output_text: String,
@@ -685,6 +690,7 @@ impl Default for TspiceWorkbenchApp {
             lab_fields: Vec::new(),
             lab_field_index: 0,
             lab_view: Lab3dView::default(),
+            export_state: export_ui::ExportState::default(),
             output_text: String::new(),
             status: "Готов к работе. Выберите тип прибора и запустите расчёт.".into(),
             error: None,
@@ -2019,6 +2025,8 @@ impl TspiceWorkbenchApp {
                         });
                 }
                 self.results_plots_ui(ui, &mut Vec::new());
+                ui.separator();
+                self.export_ui(ui);
                 if !self.output_text.is_empty() {
                     ui.separator();
                     ui.label("Экспорт / модель");

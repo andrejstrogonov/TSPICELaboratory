@@ -26,6 +26,7 @@ gpu-volume = ["tspice_ui/gpu-volume"]
 [workspace]
 members = [
     "src/domain",
+    "src/export",
     "src/neural_gpu",
     "src/physics",
     "src/power_solver",

@@ -161,7 +161,7 @@ pub fn encode_image(image: &RgbaImage, format: RasterFormat, dpi: u32) -> Result
     match format {
         RasterFormat::Png => encode_png(image, dpi),
         RasterFormat::Tiff => encode_tiff(image, dpi, Color::WHITE),
-        RasterFormat::Bmp => encode_bmp(image, dpi, Color::WHITE),
+        RasterFormat::Bmp => Ok(encode_bmp(image, dpi, Color::WHITE)),
         RasterFormat::Ppm => Ok(encode_ppm(image, Color::WHITE)),
         RasterFormat::Jpeg => crate::jpeg::encode_jpeg(image, 92, dpi, Color::WHITE),
     }

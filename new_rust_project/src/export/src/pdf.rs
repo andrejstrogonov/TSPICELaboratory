@@ -394,7 +394,8 @@ fn write_cmds(content: &mut String, cmds: &[PathCmd], page_h: f32) {
             }
             PathCmd::Quad { ctrl, to } => {
                 // PDF не поддерживает квадратичные Безье: переводим в кубические.
-                let (x0, y0) = current.unwrap_or((ctrl.x, ctrl.y));
+                let p0 = current.unwrap_or(Point::new(ctrl.x, ctrl.y));
+                let (x0, y0) = (p0.x, p0.y);
                 let c1x = x0 + 2.0 / 3.0 * (ctrl.x - x0);
                 let c1y = y0 + 2.0 / 3.0 * (ctrl.y - y0);
                 let c2x = to.x + 2.0 / 3.0 * (ctrl.x - to.x);

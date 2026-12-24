@@ -13,7 +13,7 @@ use crate::error::{ExportError, Result};
 use crate::font::FontEngine;
 use crate::figure::{format_number, format_sci};
 use crate::image::RgbaImage;
-use crate::scene::{HAlign, Item, PathCmd, Point, Scene, TextItem, VAlign};
+use crate::scene::{HAlign, Point, Scene, TextItem, VAlign};
 
 const MM_PER_PT: f32 = 25.4 / 72.0;
 
@@ -628,6 +628,7 @@ pub fn slice_yz(volume: &[f64], shape: [usize; 3], ix: usize) -> Result<FieldMap
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scene::Item;
 
     fn demo_map() -> FieldMap {
         let w = 24;

@@ -9,6 +9,7 @@ path = "src/app.rs"
 
 [dependencies]
 tspice_solver = { path = "../power_solver" }
+tspice_export = { path = "../export" }
 eframe = "0.27"
 egui = "0.27"
 egui_plot = "0.27"
