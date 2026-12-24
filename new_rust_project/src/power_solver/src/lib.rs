@@ -20,7 +20,7 @@ pub use tspice_neural_gpu::{neural, neural_gnn};
 pub use tspice_physics::{
     cell, compute_control, defects, extraction, fem, field_render, gpu, gradient_comparison,
     hybrid_runtime, lattice, memory_state, memory_transport, negf, quantum_poisson, reduced_pde,
-    system_scan, tcad, tcad_linear, tcad_mna, test_cells, verification, yield_mc,
+    system_scan, tcad, tcad_linear, tcad_mna, test_cells, verification, volume_render, yield_mc,
 };
 pub use tspice_tech::tech;
 

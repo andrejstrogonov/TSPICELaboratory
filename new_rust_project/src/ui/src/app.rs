@@ -1068,6 +1068,12 @@ impl TspiceWorkbenchApp {
                     }
                     self.last_backend = outcome.backend.clone();
                     if !outcome.output.is_empty() {
+                        if let Some(stripped) = outcome.output.strip_prefix("[selftest] ") {
+                            self.system_scan_log.push(stripped.to_string());
+                            if self.system_scan_log.len() > 64 {
+                                self.system_scan_log.remove(0);
+                            }
+                        }
                         self.output_text = outcome.output;
                     }
                     if outcome.yield_mc.is_some() {
@@ -3681,6 +3687,93 @@ impl TspiceWorkbenchApp {
         let _ = summary;
     }
 
+    /// GPU-самотест нейросетевых ядер: U-Net forward и GNN/PINN forward в Burn/WGPU.
+    fn run_neural_gpu_selftest_action(&mut self) {
+        let vg = self.vg;
+        let vd = self.vd;
+        self.spawn_bg("GPU-самотест U-Net + PINN", move || {
+            let started = Instant::now();
+
+            // U-Net: build + forward + evaluation в Burn/WGPU (GPU autodiff).
+            let dataset = generate_test_examples(SurrogateKind::Poisson, 2, 16, 3)
+                .map_err(|e| e.to_string())?;
+            let model = UnetModel::new(SurrogateKind::Poisson);
+            let build_ms = started.elapsed().as_millis();
+            let prediction = model.forward_eval(&dataset.inputs)?;
+            let forward_ms = started.elapsed().as_millis() - build_ms;
+            let metrics = evaluate_neural(&model, &dataset)?;
+            let unet_ms = started.elapsed().as_millis();
+
+            // GNN/PINN: компактный меш 2×2×2 → forward + PINN-лоссы + гейт.
+            let coords: Vec<[f64; 3]> = (0..8)
+                .map(|i| [
+                    (i % 2) as f64,
+                    ((i / 2) % 2) as f64,
+                    (i / 4) as f64,
+                ])
+                .collect();
+            let materials: Vec<&str> = (0..8)
+                .map(|i| if i == 2 || i == 4 { "metal_contact" } else { "channel_body" })
+                .collect();
+            let eps_r: Vec<f64> = (0..8).map(|i| if i == 2 || i == 4 { 1.0 } else { 11.7 }).collect();
+            let mobility: Vec<f64> = (0..8).map(|i| if i == 2 || i == 4 { 1.0 } else { 1000.0 }).collect();
+            let nd_plus: Vec<f64> = vec![1e18; 8];
+            let na_minus = vec![0.0f64; 8];
+            let boundary_types: Vec<&str> = (0..8)
+                .map(|i| if i == 2 || i == 4 { "dirichlet" } else { "interior" })
+                .collect();
+            let contact_potentials: Vec<f64> =
+                (0..8).map(|i| if i == 2 || i == 4 { 0.5 } else { 0.0 }).collect();
+            let op = OperatingPoint {
+                vg,
+                vd,
+                vb: 0.0,
+                temperature_k: 300.0,
+                device_family: "finfet".into(),
+                vdd_scale: 1.2,
+            };
+            let encoder = GraphMeshEncoder::new(2);
+            let graph = encoder
+                .encode(
+                    &coords,
+                    &materials,
+                    &eps_r,
+                    &mobility,
+                    &nd_plus,
+                    &na_minus,
+                    &boundary_types,
+                    &contact_potentials,
+                    &op,
+                    None,
+                    None,
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+            let gnn = SemiconductorGnn::new(GnnConfig::compact());
+            let out = gnn.forward(&graph).map_err(|e| e.to_string())?;
+            let loss = PhysicsInformedLoss::default()
+                .evaluate(&out, &graph)
+                .map_err(|e| e.to_string())?;
+            let jacobian = compute_iv_jacobian(
+                &gnn, &graph, vg, vd, 0.0, 300.0, "finfet", 1.2,
+            )
+            .map_err(|e| e.to_string())?;
+            let gnn_ms = started.elapsed().as_millis() - unet_ms;
+
+            let (_nn, nh, nw) = (prediction.n, prediction.h, prediction.w);
+            let (n_nodes, n_edges) = (graph.num_nodes(), graph.num_edges());
+            let report = format!(
+                "GPU-самотест (Burn/WGPU): U-Net build {build_ms} мс, forward {forward_ms} мс, высота {nh}×{nw}, MSE {:.3e}; GNN {n_nodes} узлов/{n_edges} рёбер: forward+PINN {gnn_ms} мс, loss {:.4e}, gm {:.3e} См",
+                metrics.mse, loss.total, jacobian.gm
+            );
+            Ok(BgOutcome {
+                backend: "Burn/WGPU: U-Net + GNN/PINN на GPU".into(),
+                output: format!("[selftest] {report}"),
+                ..Default::default()
+            })
+        });
+    }
+
     fn neural_log(&mut self, message: impl Into<String>) {
         self.neural_log.push(message.into());
         if self.neural_log.len() > 200 {
@@ -3776,7 +3869,7 @@ impl TspiceWorkbenchApp {
                 self.neural_model = Some(model);
                 self.neural_prediction = None;
                 self.neural_warm = None;
-                self.status = "U-Net обучена на Rust (CPU)".into();
+                self.status = "U-Net обучена (Burn/WGPU, GPU autodiff + AdamW)".into();
             }
             Err(e) => {
                 self.error = Some(e.clone());
@@ -3816,7 +3909,7 @@ impl TspiceWorkbenchApp {
                     summary.join("; ")
                 ));
                 self.neural_prediction = Some(pred);
-                self.status = "Инференс U-Net выполнен (Rust native)".into();
+                self.status = "Инференс U-Net выполнен (Burn/WGPU на GPU)".into();
             }
             Err(e) => {
                 self.error = Some(e.clone());
@@ -4050,7 +4143,7 @@ impl TspiceWorkbenchApp {
                     }
                 ));
                 self.gnn_demo = Some(state);
-                self.status = "GNN-суррогат (Rust) выполнен: PINN + якобиан + гейт качества".into();
+                self.status = "GNN-суррогат выполнен на GPU: PINN + якобиан + гейт качества".into();
             }
             Err(e) => {
                 self.error = Some(e.clone());
@@ -4083,6 +4176,17 @@ impl TspiceWorkbenchApp {
                     if ui.button("Сканировать заново").clicked() {
                         do_scan = true;
                     }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("🚀 Тест U-Net + PINN на GPU").clicked() {
+                            self.run_neural_gpu_selftest_action();
+                        }
+                        if self.bg_job.is_some() {
+                            ui.label(
+                                RichText::new("⏳ GPU-самотест…")
+                                    .color(egui::Color32::YELLOW),
+                            );
+                        }
+                    });
                     if let Some(control) = &control {
                         ui.label(RichText::new(control.profile_label()).small());
                         if ui.small_button("Применить рекомендации").clicked() {
@@ -4372,7 +4476,7 @@ impl TspiceWorkbenchApp {
                             self.neural_model
                                 .as_ref()
                                 .map(|m| m.backend_label())
-                                .unwrap_or_else(|| "Rust native U-Net (CPU)".into()),
+                                .unwrap_or_else(|| "Burn/WGPU U-Net (GPU autodiff + AdamW)".into()),
                         )
                         .small(),
                     );

@@ -144,8 +144,8 @@ impl CalculationKind {
             Self::MemoryOde => "Петли памяти (state-ODE)",
             Self::LatticeField => "Поле кристаллической решётки (f32)",
             Self::DefectMap => "Карта и классификация дефектов (f32)",
-            Self::NeuralUnet => "U-Net суррогат полей (Rust native)",
-            Self::NeuralGnn => "GNN / PINN суррогат (Rust native)",
+            Self::NeuralUnet => "U-Net суррогат полей (Burn/WGPU)",
+            Self::NeuralGnn => "GNN / PINN суррогат (Burn/WGPU)",
         }
     }
 
@@ -164,6 +164,8 @@ impl CalculationKind {
                 | Self::QuantumPoisson
                 | Self::LatticeField
                 | Self::DefectMap
+                | Self::NeuralUnet
+                | Self::NeuralGnn
         )
     }
 }
@@ -953,6 +955,8 @@ fn build_recommendations(
     for (kind, vram_mb) in [
         (CalculationKind::LatticeField, 64u64),
         (CalculationKind::DefectMap, 32u64),
+        (CalculationKind::NeuralUnet, 256u64),
+        (CalculationKind::NeuralGnn, 64u64),
     ] {
         if vram_ok_f32 {
             recs.push(make_recommendation(
@@ -962,13 +966,39 @@ fn build_recommendations(
                 false,
                 vram_mb,
                 Some(gpu_speedup_factor(assessment, false)),
-                format!(
-                    "{gpu_label}: GPU wgpu f32-ядро, {:.1} ГБ VRAM достаточно для сетки/карты дефектов. {}",
-                    assessment.active_gpu_vram_gb, series_note
-                ),
-                "CPU Rust f32 при недоступности GPU".to_string(),
+                match kind {
+                    CalculationKind::NeuralUnet => format!(
+                        "{gpu_label}: U-Net свёртки, autodiff и AdamW выполняются в Burn через wgpu FP32 на {:.1} ГБ VRAM. {}",
+                        assessment.active_gpu_vram_gb, series_note
+                    ),
+                    CalculationKind::NeuralGnn => format!(
+                        "{gpu_label}: GNN message-passing и PINN-лоссы выполняются в Burn через wgpu FP32. {}",
+                        series_note
+                    ),
+                    _ => format!(
+                        "{gpu_label}: GPU wgpu f32-ядро, {:.1} ГБ VRAM достаточно для сетки/карты дефектов. {}",
+                        assessment.active_gpu_vram_gb, series_note
+                    ),
+                },
+                match kind {
+                    CalculationKind::NeuralUnet => {
+                        "Burn/WGPU на CPU через llvmpipe при отсутствии адаптера".to_string()
+                    }
+                    CalculationKind::NeuralGnn => {
+                        "CPU Rust forward при отсутствии GPU wgpu".to_string()
+                    }
+                    _ => "CPU Rust f32 при недоступности GPU".to_string(),
+                },
             ));
         } else {
+            let reason = match kind {
+                CalculationKind::NeuralUnet => "GPU wgpu f32 недоступна (VRAM < 0.4 ГБ) — U-Net пересчитывается через Burn/WGPU fallback. {}".to_string(),
+                CalculationKind::NeuralGnn => "GPU wgpu f32 недоступна (VRAM < 0.4 ГБ) — GNN/PINN пересчитываются на CPU. {}".to_string(),
+                _ => format!(
+                    "GPU wgpu f32 недоступна или VRAM < 0.4 ГБ — расчёт на CPU. {}",
+                    series_note
+                ),
+            };
             recs.push(make_recommendation(
                 kind,
                 RecommendedBackend::CpuFallback,
@@ -976,10 +1006,7 @@ fn build_recommendations(
                 false,
                 vram_mb,
                 None,
-                format!(
-                    "GPU wgpu f32 недоступна или VRAM < 0.4 ГБ — расчёт на CPU. {}",
-                    series_note
-                ),
+                reason,
                 "GPU wgpu f32 при появлении адаптера".to_string(),
             ));
         }
@@ -993,14 +1020,6 @@ fn build_recommendations(
         (
             CalculationKind::MemoryOde,
             "State-ODE мемристора/мемтранзистора — последовательное интегрирование на CPU Rust; GPU не задействуется.",
-        ),
-        (
-            CalculationKind::NeuralUnet,
-            "Нативный Rust U-Net (CPU, без Python/PyTorch) — обучение и инференс на CPU; GPU-бэкенд для этой реализации не подключён.",
-        ),
-        (
-            CalculationKind::NeuralGnn,
-            "Нативный Rust GNN/PINN (CPU) — кодирование графа, forward и PINN-лоссы на CPU; GPU-бэкенд не подключён.",
         ),
     ] {
         recs.push(make_recommendation(
@@ -1164,15 +1183,12 @@ mod tests {
             CalculationKind::QuantumPoisson,
             CalculationKind::LatticeField,
             CalculationKind::DefectMap,
-        ] {
-            assert!(control.should_use_gpu(kind), "{kind:?} should use GPU");
-        }
-        for kind in [
-            CalculationKind::ReducedPde,
-            CalculationKind::MemoryOde,
             CalculationKind::NeuralUnet,
             CalculationKind::NeuralGnn,
         ] {
+            assert!(control.should_use_gpu(kind), "{kind:?} should use GPU");
+        }
+        for kind in [CalculationKind::ReducedPde, CalculationKind::MemoryOde] {
             assert!(!control.should_use_gpu(kind), "{kind:?} should use CPU");
         }
         let json = control.to_json_string();
