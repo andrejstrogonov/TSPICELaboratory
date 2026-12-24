@@ -1,0 +1,28 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# IDE
+.idea/
+.vscode/
+
+# Сборка и артефакты
+/.build/
+/dist/
+*.tar.gz
+*.inst.exe
+
+# Данные и БД (runtime)
+/data/*.sqlite
+/data/*.sqlite-wal
+/data/*.sqlite-shm
+/neo4j-data/
+
+# Мониторинг/CI (локальные данные)
+/monitoring/**/data/
+nexus-data/
+
+# Прочее
+*.log
+*.tmp
+Thumbs.db

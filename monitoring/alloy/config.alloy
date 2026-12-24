@@ -1,0 +1,98 @@
+// Grafana Alloy: логи контейнеров проекта TSPICE -> Loki, OTLP-трейсы -> Tempo.
+// Self-metrics Alloy доступны на http://alloy:12345/metrics для Prometheus.
+
+logging {
+  level  = "info"
+  format = "logfmt"
+}
+
+// ---------------------------------------------------------------------------
+// LOGS: логи контейнеров этого compose-проекта -> Loki
+// ---------------------------------------------------------------------------
+discovery.docker "containers" {
+  host = "unix:///var/run/docker.sock"
+}
+
+discovery.relabel "containers" {
+  targets = discovery.docker.containers.targets
+
+  // Собираем только контейнеры проекта TSPICELaboratory
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
+    regex         = "tspicelaboratory"
+    action        = "keep"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "service"
+  }
+}
+
+loki.write "loki" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}
+
+loki.source.docker "containers" {
+  host       = "unix:///var/run/docker.sock"
+  targets    = discovery.relabel.containers.output
+  forward_to = [loki.write.loki.receiver]
+}
+
+// ---------------------------------------------------------------------------
+// TRACES: OTLP (gRPC :4317 / HTTP :4318) от приложений -> Tempo
+// ---------------------------------------------------------------------------
+otelcol.exporter.otlp "tempo" {
+  client {
+    endpoint = "tempo:4317"
+    tls {
+      insecure = true
+    }
+  }
+}
+
+otelcol.receiver.otlp "default" {
+  grpc {
+    endpoint = "0.0.0.0:4317"
+  }
+  http {
+    endpoint = "0.0.0.0:4318"
+  }
+
+  output {
+    traces = [otelcol.exporter.otlp.tempo.input]
+  }
+}
+
+// ---------------------------------------------------------------------------
+// METRICS: self-metrics Alloy -> Prometheus (compose-сеть, receiver включен).
+// ---------------------------------------------------------------------------
+prometheus.exporter.self "alloy" {}
+
+prometheus.relabel "self" {
+  forward_to = [prometheus.remote_write.prometheus.receiver]
+
+  rule {
+    target_label  = "job"
+    replacement   = "alloy"
+  }
+}
+
+prometheus.scrape "self" {
+  targets    = prometheus.exporter.self.alloy.targets
+  forward_to = [prometheus.relabel.self.receiver]
+}
+
+prometheus.remote_write "prometheus" {
+  endpoint {
+    url = "http://prometheus:9090/api/v1/write"
+  }
+}
