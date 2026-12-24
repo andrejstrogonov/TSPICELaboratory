@@ -104,7 +104,9 @@ pub fn compute_characteristics(
     rows.extend(static_rows(device));
     if device.kind.is_memory() {
         rows.extend(memory_rows(device, plots, metrics));
-    } else if device.kind.is_mos() {
+    } else if device.kind.is_mos() || plots.iter().any(is_transfer_curve) {
+        // TFET/HEMT/CAD получают метрики по кривым (S10 поведенческая ВАХ или
+        // импортированные измерения), MOS — по кривым A-3 либо статически.
         rows.extend(mos_rows(device, plots));
     }
     rows

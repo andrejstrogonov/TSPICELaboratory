@@ -37,10 +37,10 @@ pub use cell::{CellKind, CellSpec};
 pub use defects::{calculate_defects, compute_defect_map, DefectMap, DefectParams, DefectReport};
 pub use domain::{CurveResult, Device, DeviceKind, DomainError, FieldResult, SweepConfig};
 pub use engine::{
-    extract_compact_model, generate_memory_verilog_a, measurement_to_idvg_sweeps,
-    solve_memory_characteristics, solve_memory_transport_fields, solve_pde_characteristics,
-    solve_quantum_charge_distribution, solve_quantum_fields, solve_quasistatic_electric_field,
-    solve_steady_thermal, QuantumFieldSet,
+    device_extraction_params, extract_compact_model, generate_memory_verilog_a,
+    measurement_to_idvg_sweeps, solve_behavioral_characteristics, solve_memory_characteristics,
+    solve_memory_transport_fields, solve_pde_characteristics, solve_quantum_charge_distribution,
+    solve_quantum_fields, solve_quasistatic_electric_field, solve_steady_thermal, QuantumFieldSet,
 };
 pub use geometry::{all_geometries, geometry_for_kind, DeviceGeometry, GeometryLayer, LatticeSpec};
 pub use io::{load_cad_device_model, load_measurement, load_stl, Measurement, StlMesh};

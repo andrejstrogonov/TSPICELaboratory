@@ -82,8 +82,9 @@ const CELL_MATERIALS: [&str; 29] = [
 enum RunAction {
     #[default]
     Idle,
-    Pde,
-    Memory,
+    /// Характеристики с авто-маршрутом A-9 по семейству прибора
+    /// (MOS → A-3 PDE, память → A-4 state-ODE, TFET/HEMT → S10 B-source).
+    Characteristics,
     Thermal,
     Electric,
     Quantum,
@@ -788,6 +789,90 @@ impl Default for TspiceWorkbenchApp {
     }
 }
 
+/// Набор расчётов, которые уже реализованы в ядре для семейства прибора.
+///
+/// Используется панелью «Запуск расчётов», чтобы показывать только применимые
+/// алгоритмы и подписывать кнопки фактическим методом (A-1/A-2/A-3/A-4/S10).
+#[derive(Debug, Clone, Copy)]
+struct DeviceRunProfile {
+    characteristics_label: &'static str,
+    characteristics_tag: &'static str,
+    extraction_label: Option<&'static str>,
+    extraction_tag: &'static str,
+    supports_fem: bool,
+    supports_quantum: bool,
+    supports_memory_fields: bool,
+    supports_verilog_a: bool,
+}
+
+/// Профиль расчётов по семейству (маршрутизация как в hybrid_runtime A-9).
+fn device_run_profile(kind: DeviceKind) -> DeviceRunProfile {
+    match kind {
+        DeviceKind::PlanarMosfet => DeviceRunProfile {
+            characteristics_label: "Характеристики (A-3 PDE)",
+            characteristics_tag: "A-3_REDUCED_PDE",
+            extraction_label: Some("Экстракция BSIM4 (A-5)"),
+            extraction_tag: "S08_BSIM4_LEVEL54",
+            supports_fem: true,
+            supports_quantum: true,
+            supports_memory_fields: false,
+            supports_verilog_a: false,
+        },
+        DeviceKind::FdSoi => DeviceRunProfile {
+            characteristics_label: "Характеристики (A-3 PDE)",
+            characteristics_tag: "A-3_REDUCED_PDE",
+            extraction_label: Some("Экстракция BSIM4 + BOX (A-5)"),
+            extraction_tag: "S08_BSIM4_BOX",
+            supports_fem: true,
+            supports_quantum: true,
+            supports_memory_fields: false,
+            supports_verilog_a: false,
+        },
+        DeviceKind::Finfet | DeviceKind::GaaNanosheet | DeviceKind::GaaNanowire => {
+            DeviceRunProfile {
+                characteristics_label: "Характеристики (A-3 PDE)",
+                characteristics_tag: "A-3_REDUCED_PDE",
+                extraction_label: Some("Экстракция BSIM-CMG (A-5)"),
+                extraction_tag: "S09_BSIM_CMG_LEVEL72",
+                supports_fem: true,
+                supports_quantum: true,
+                supports_memory_fields: false,
+                supports_verilog_a: false,
+            }
+        }
+        DeviceKind::Tfet | DeviceKind::Hemt => DeviceRunProfile {
+            characteristics_label: "Характеристики (S10 B-source)",
+            characteristics_tag: "S10_BEHAVIORAL_SUBCKT",
+            extraction_label: Some("Экстракция поведенческой .subckt (A-5)"),
+            extraction_tag: "S10_BEHAVIORAL_SUBCKT",
+            supports_fem: true,
+            supports_quantum: false,
+            supports_memory_fields: false,
+            supports_verilog_a: false,
+        },
+        DeviceKind::Memristor | DeviceKind::Memtransistor => DeviceRunProfile {
+            characteristics_label: "Характеристики (A-4 state-ODE)",
+            characteristics_tag: "A-4_MEMORY_STATE_ODE",
+            extraction_label: None,
+            extraction_tag: "S11_VERILOG_A",
+            supports_fem: false,
+            supports_quantum: false,
+            supports_memory_fields: true,
+            supports_verilog_a: true,
+        },
+        DeviceKind::CadCustom => DeviceRunProfile {
+            characteristics_label: "Характеристики (A-3 PDE)",
+            characteristics_tag: "A-3_REDUCED_PDE",
+            extraction_label: Some("Экстракция поведенческой .subckt (A-5)"),
+            extraction_tag: "S10_BEHAVIORAL_SUBCKT",
+            supports_fem: true,
+            supports_quantum: true,
+            supports_memory_fields: false,
+            supports_verilog_a: false,
+        },
+    }
+}
+
 impl TspiceWorkbenchApp {
     /// Создание приложения; при wgpu-рендерере инициализирует объёмный
     /// GPU-рендер полей (volume ray marching).
@@ -809,8 +894,7 @@ impl TspiceWorkbenchApp {
     fn run(&mut self, action: &RunAction) {
         self.error = None;
         let result = match action {
-            RunAction::Pde => self.run_pde(),
-            RunAction::Memory => self.run_memory(),
+            RunAction::Characteristics => self.run_characteristics_auto(),
             // Тепловой расчёт уходит в фоновый поток: статус ставит spawn_bg.
             RunAction::Thermal => {
                 if let Err(e) = self.run_thermal() {
@@ -844,6 +928,34 @@ impl TspiceWorkbenchApp {
     fn update_characteristics(&mut self) {
         self.characteristics =
             characteristics::compute_characteristics(&self.device, &self.plots, &self.metrics);
+    }
+
+    /// A-9 авто-маршрут расчёта характеристик по семейству прибора:
+    /// MOS-группа → A-3 reduced-order PDE; память → A-4 state-ODE
+    /// (с полями переноса); TFET/HEMT → S10 поведенческая B-source.
+    fn run_characteristics_auto(&mut self) -> Result<(), String> {
+        if self.device.kind.is_memory() {
+            self.run_memory()
+        } else if self.device.kind.is_mos() {
+            self.run_pde()
+        } else {
+            self.run_behavioral()
+        }
+    }
+
+    /// S10 · Поведенческая ВАХ TFET/HEMT (уже реализована в ядре как
+    /// symbolic B-source из алгоритма A-10 сравнения стратегий градиентов).
+    fn run_behavioral(&mut self) -> Result<(), String> {
+        let device = self.validated_device()?;
+        let cfg = SweepConfig::default();
+        let (curves, backend, diag) =
+            engine::solve_behavioral_characteristics(&device, &cfg).map_err(|e| e.to_string())?;
+        self.metrics = diag.into_iter().collect();
+        self.plots = curves;
+        self.last_backend = backend;
+        self.output_text.clear();
+        self.update_characteristics();
+        Ok(())
     }
 
     fn run_pde(&mut self) -> Result<(), String> {
@@ -1023,6 +1135,12 @@ impl TspiceWorkbenchApp {
         // Тепловой расчёт выполняется в фоновом потоке (GPU Jacobi внутри
         // engine::solve_steady_thermal), поэтому UI не замирает на кнопке.
         let device = self.validated_device()?;
+        if device.kind.is_memory() {
+            return Err(format!(
+                "A-1 тепловой FEM не применим к семейству {} (memory-группа; используйте A-4)",
+                device.kind
+            ));
+        }
         let vd = self.vd;
         let id_a = self.id_a;
         let grid = self.grid;
@@ -1149,6 +1267,12 @@ impl TspiceWorkbenchApp {
 
     fn run_electric(&mut self) -> Result<(), String> {
         let device = self.validated_device()?;
+        if device.kind.is_memory() {
+            return Err(format!(
+                "A-1 квазистатическое электрическое поле не применимо к семейству {} (memory-группа; используйте A-4)",
+                device.kind
+            ));
+        }
         let (pot, efield, bfield) = engine::solve_quasistatic_electric_field(
             &device,
             self.vg,
@@ -1302,9 +1426,19 @@ impl TspiceWorkbenchApp {
 
     fn run_extraction(&mut self) -> Result<(), String> {
         let device = self.validated_device()?;
-        if self.plots.is_empty() || !device.is_mos() {
-            return Err("Сначала рассчитайте характеристики MOS-прибора (кнопка PDE)".into());
+        if device.kind.is_memory() {
+            return Err(
+                "Для memory-приборов BSIM-экстракция не применяется — используйте Verilog-A (A-6)"
+                    .into(),
+            );
         }
+        if !self.plots.iter().any(|c| c.kind == "idvg") {
+            return Err(
+                "Сначала рассчитайте характеристики прибора (кнопка «Характеристики»)".into(),
+            );
+        }
+        let params = engine::device_extraction_params(&device);
+        let strategy = tspice_solver::extraction::route_extractor(params.device_type);
         let sweeps: Vec<tspice_solver::extraction::IvSweep> = self
             .plots
             .iter()
@@ -1324,7 +1458,9 @@ impl TspiceWorkbenchApp {
         )
         .map_err(|e| e.to_string())?;
         self.output_text = format!(
-            "ПРИГОДНОСТЬ: {:.3}\nRMSE(log10 Id): {:.4}\nMAPE: {:.2}%\n\n{}",
+            "СЕМЕЙСТВО: {} · СТРАТЕГИЯ: {:?}\nПРИГОДНОСТЬ: {:.3}\nRMSE(log10 Id): {:.4}\nMAPE: {:.2}%\n\n{}",
+            device.kind,
+            strategy,
             artifact.fitness_score,
             artifact.rmse_log10_subthreshold,
             artifact.mape_above_threshold_pct,
@@ -1700,23 +1836,56 @@ impl TspiceWorkbenchApp {
 
     fn run_buttons_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Запуск расчётов");
+        let kind = self.device.kind;
+        let profile = device_run_profile(kind);
+        // Кнопки подписаны алгоритмом, который уже реализован для семейства
+        // (маршрутизатор A-9 выбирает решатель сам).
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Характеристики (PDE)").clicked() {
-                self.run(&RunAction::Pde);
+            if ui
+                .button(profile.characteristics_label)
+                .on_hover_text(profile.characteristics_tag)
+                .clicked()
+            {
+                self.run(&RunAction::Characteristics);
             }
-            if ui.button("Память (state-ODE)").clicked() {
-                self.run(&RunAction::Memory);
+            if profile.supports_fem {
+                if ui.button("Тепло (FEM)").clicked() {
+                    self.run(&RunAction::Thermal);
+                }
+                if ui.button("Электрика (FEM)").clicked() {
+                    self.run(&RunAction::Electric);
+                }
             }
-            if ui.button("Тепло (FEM)").clicked() {
-                self.run(&RunAction::Thermal);
-            }
-            if ui.button("Электрика (FEM)").clicked() {
-                self.run(&RunAction::Electric);
-            }
-            if ui.button("Quantum-Poisson (авто-схема)").clicked() {
+            if profile.supports_quantum && ui.button("Quantum-Poisson (авто-схема)").clicked() {
                 self.run(&RunAction::Quantum);
             }
         });
+        if !profile.supports_fem {
+            ui.label(
+                RichText::new(
+                    "A-1 FEM (тепло/электрика) не применим к memory-приборам: \
+                     используйте A-4 state-ODE и поля переноса hopping/вакансий",
+                )
+                .small(),
+            );
+        }
+        if profile.supports_memory_fields {
+            ui.label(
+                RichText::new(
+                    "A-4 state-ODE рассчитывает петлю I–V памяти вместе с полями переноса \
+                     hopping-тока и миграции вакансий",
+                )
+                .small(),
+            );
+        }
+        if !profile.supports_quantum && !kind.is_memory() {
+            ui.label(
+                RichText::new(format!(
+                    "Quantum-Poisson недоступен для семейства {kind} (реализован для MOS-группы и CAD custom)"
+                ))
+                .small(),
+            );
+        }
         if let Some(plan) = &self.quantum_plan {
             ui.label(
                 RichText::new(format!(
@@ -1726,7 +1895,7 @@ impl TspiceWorkbenchApp {
                 .small(),
             );
             ui.label(RichText::new(&plan.reason).small());
-        } else {
+        } else if profile.supports_quantum {
             ui.label(
                 RichText::new(
                     "Quantum-Poisson: схема (2D/3D, сетка, CPU/GPU) выбирается автоматически по ресурсам ПК",
@@ -1744,12 +1913,18 @@ impl TspiceWorkbenchApp {
             ui.end_row();
         });
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Экстракция модели").clicked() {
-                if let Err(e) = self.run_extraction() {
-                    self.error = Some(e);
+            if let Some(label) = profile.extraction_label {
+                if ui
+                    .button(label)
+                    .on_hover_text(profile.extraction_tag)
+                    .clicked()
+                {
+                    if let Err(e) = self.run_extraction() {
+                        self.error = Some(e);
+                    }
                 }
             }
-            if ui.button("Verilog-A (память)").clicked() {
+            if profile.supports_verilog_a && ui.button("Verilog-A модель (A-6)").clicked() {
                 if let Err(e) = self.run_verilog_a() {
                     self.error = Some(e);
                 }
@@ -1758,6 +1933,15 @@ impl TspiceWorkbenchApp {
                 self.export_json();
             }
         });
+        if profile.extraction_label.is_none() {
+            ui.label(
+                RichText::new(
+                    "Для памяти компактная BSIM-экстракция не применяется — \
+                     модель выгружается как Verilog-A (A-6)",
+                )
+                .small(),
+            );
+        }
 
         ui.separator();
         ui.heading("Данные измерений");
@@ -7474,6 +7658,131 @@ mod tests {
         for (_, value) in &app.characteristics {
             assert!(!value.contains("NaN") && !value.contains("—"), "{value}");
         }
+    }
+
+    #[test]
+    fn device_run_profiles_cover_every_family_with_implemented_algorithms() {
+        let planar = device_run_profile(DeviceKind::PlanarMosfet);
+        assert_eq!(planar.characteristics_tag, "A-3_REDUCED_PDE");
+        assert_eq!(planar.extraction_tag, "S08_BSIM4_LEVEL54");
+        assert!(planar.supports_fem && planar.supports_quantum);
+
+        let fdsoi = device_run_profile(DeviceKind::FdSoi);
+        assert_eq!(fdsoi.extraction_tag, "S08_BSIM4_BOX");
+
+        for kind in [
+            DeviceKind::Finfet,
+            DeviceKind::GaaNanosheet,
+            DeviceKind::GaaNanowire,
+        ] {
+            let profile = device_run_profile(kind);
+            assert_eq!(profile.extraction_tag, "S09_BSIM_CMG_LEVEL72", "{kind}");
+            assert!(profile.supports_quantum, "{kind}");
+        }
+
+        for kind in [DeviceKind::Tfet, DeviceKind::Hemt] {
+            let profile = device_run_profile(kind);
+            assert_eq!(profile.characteristics_tag, "S10_BEHAVIORAL_SUBCKT");
+            assert_eq!(profile.extraction_tag, "S10_BEHAVIORAL_SUBCKT");
+            assert!(profile.supports_fem, "{kind}: A-1 FEM применим");
+            assert!(!profile.supports_quantum, "{kind}: Quantum-Poisson не применим");
+        }
+
+        for kind in [DeviceKind::Memristor, DeviceKind::Memtransistor] {
+            let profile = device_run_profile(kind);
+            assert_eq!(profile.characteristics_tag, "A-4_MEMORY_STATE_ODE");
+            assert!(profile.extraction_label.is_none());
+            assert!(profile.supports_memory_fields);
+            assert!(profile.supports_verilog_a);
+            assert!(!profile.supports_fem, "{kind}: FEM не применим");
+            assert!(!profile.supports_quantum, "{kind}: Quantum не применим");
+        }
+
+        let cad = device_run_profile(DeviceKind::CadCustom);
+        assert_eq!(cad.extraction_tag, "S10_BEHAVIORAL_SUBCKT");
+        assert!(cad.supports_quantum);
+
+        for kind in DeviceKind::ALL {
+            assert!(
+                !device_run_profile(kind).characteristics_label.is_empty(),
+                "{kind}: нет кнопки характеристик"
+            );
+        }
+    }
+
+    #[test]
+    fn characteristics_auto_route_covers_mos_memory_tfet_and_hemt() {
+        let mut app = TspiceWorkbenchApp::default();
+        app.run(&RunAction::Characteristics);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert!(app.last_backend.contains("PDE") || !app.plots.is_empty());
+
+        for kind in [DeviceKind::Tfet, DeviceKind::Hemt] {
+            let mut app = TspiceWorkbenchApp::default();
+            app.device = Device::new("dut", kind);
+            app.device_name = "dut".into();
+            app.run(&RunAction::Characteristics);
+            assert!(app.error.is_none(), "{kind}: {:?}", app.error);
+            assert!(
+                app.metrics.contains_key("ALGORITHM_TAG_S10"),
+                "{kind}: нет маркера S10"
+            );
+            assert!(
+                app.last_backend.contains("S10_BEHAVIORAL_SUBCKT"),
+                "{kind}: {}",
+                app.last_backend
+            );
+            assert!(app.plots.iter().any(|c| c.kind == "idvg"), "{kind}");
+            assert!(
+                app.characteristics
+                    .iter()
+                    .any(|(name, _)| name.contains("SS")),
+                "{kind}: характеристики по кривым не рассчитаны"
+            );
+        }
+
+        let mut app = TspiceWorkbenchApp::default();
+        app.device = Device::new("mem", DeviceKind::Memristor);
+        app.device_name = "mem".into();
+        app.grid = (5, 3, 5);
+        app.run(&RunAction::Characteristics);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert!(app.plots.iter().any(|c| c.kind == "memristor_iv"));
+    }
+
+    #[test]
+    fn extraction_uses_family_strategy_and_rejects_memory() {
+        let mut app = TspiceWorkbenchApp::default();
+        app.device = Device::new("fin", DeviceKind::Finfet);
+        app.device_name = "fin".into();
+        app.run(&RunAction::Characteristics);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        app.run_extraction().expect("finfet extraction");
+        assert!(
+            app.output_text.contains("MultigateCmgLevel72"),
+            "{}",
+            app.output_text
+        );
+
+        let mut app = TspiceWorkbenchApp::default();
+        app.device = Device::new("tfet", DeviceKind::Tfet);
+        app.device_name = "tfet".into();
+        app.run(&RunAction::Characteristics);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        app.run_extraction().expect("tfet extraction");
+        assert!(
+            app.output_text.contains("BehavioralSubckt"),
+            "{}",
+            app.output_text
+        );
+
+        let mut app = TspiceWorkbenchApp::default();
+        app.device = Device::new("mem", DeviceKind::Memristor);
+        app.device_name = "mem".into();
+        let err = app.run_extraction().unwrap_err();
+        assert!(err.contains("Verilog-A"), "{err}");
+        assert!(app.run_electric().is_err());
+        assert!(app.run_thermal().is_err());
     }
 
     #[test]

@@ -600,6 +600,128 @@ pub fn solve_quasistatic_electric_field(
     ))
 }
 
+/// A-9/S10 · Поведенческая ВАХ TFET/HEMT (symbolic B-source `S10_BEHAVIORAL_SUBCKT`).
+/// Кривые Id–Vg (linear/saturation), Cgg–Vg и семейство Id–Vd отдаются в том же
+/// формате CurveResult, что и A-3, поэтому экстракция и характеристики работают
+/// без изменений. Маршрут соответствует диспетчеру hybrid_runtime (A-9).
+pub fn solve_behavioral_characteristics(
+    device: &Device,
+    cfg: &SweepConfig,
+) -> Result<(Vec<CurveResult>, String, BTreeMap<String, f64>), DomainError> {
+    if !matches!(device.kind, crate::domain::DeviceKind::Tfet | crate::domain::DeviceKind::Hemt) {
+        return Err(DomainError::Unsupported(format!(
+            "Поведенческая B-source (S10) применима к tfet/hemt, а не к {}",
+            device.kind
+        )));
+    }
+    use crate::gradient_comparison::{
+        EvaluationPurpose, JacobianProvider, SymbolicAndBytecodeModel, TerminalVoltages,
+    };
+
+    let cox = device.oxide_capacitance_per_area();
+    let w_m = device.effective_width_um() * 1e-6;
+    let l_m = device.length_um * 1e-6;
+    let cox_total_f = cox * w_m * l_m;
+    let mu_m2 = device.electron_mobility_cm2_vs * 1e-4;
+    let aspect = device.effective_width_um() / device.length_um.max(1e-9);
+    let i_scale = (mu_m2 * cox * aspect * 0.25).clamp(1e-12, 1.0);
+    // Семейственные коэффициенты поведенческой ВАХ:
+    // TFET — подпороговый наклон ~33 мВ/дек (softplus k_vg≈70);
+    // HEMT — нормально-открытый прибор, Vth ≈ -0.3 В (v_shift = k_vg·Vth).
+    let (k_vg, v_shift, k_vd) = match device.kind {
+        crate::domain::DeviceKind::Tfet => (70.0_f64, 14.0_f64, 5.0_f64),
+        _ => (32.0_f64, -9.6_f64, 3.0_f64),
+    };
+    let model =
+        SymbolicAndBytecodeModel::compile_behavioral_fet(i_scale, k_vg, v_shift, k_vd, cox_total_f);
+    let jacobian = |vg: f64, vd: f64| -> Result<crate::gradient_comparison::DeviceJacobian, DomainError> {
+        model
+            .evaluate(
+                TerminalVoltages::new(vg, vd, 0.0, 0.0),
+                0.0,
+                EvaluationPurpose::DiagnosticMetrics,
+            )
+            .map_err(|e| DomainError::Unsupported(e.to_string()))
+    };
+
+    let linspace = |start: f64, end: f64, n: usize| -> Vec<f64> {
+        if n <= 1 {
+            return vec![start];
+        }
+        (0..n)
+            .map(|i| start + (end - start) * i as f64 / (n - 1) as f64)
+            .collect()
+    };
+    let gate_points = cfg.gate_points.max(9);
+    let drain_points = cfg.drain_points.max(9);
+    let vg_grid = linspace(cfg.vg_min_v, cfg.vg_max_v, gate_points);
+    let vd_grid = linspace(cfg.vd_min_v, cfg.vd_max_v, drain_points);
+
+    let mut curves = Vec::new();
+    for (bias, mode) in [(cfg.vd_linear_v, "linear"), (cfg.vd_sat_v, "saturation")] {
+        let mut id = Vec::with_capacity(gate_points);
+        for &vg in &vg_grid {
+            id.push(jacobian(vg, bias)?.id);
+        }
+        curves.push(CurveResult {
+            kind: "idvg".into(),
+            label: format!("Id–Vg ({mode}, Vd = {bias:.2} V)"),
+            x_name: "Vg".into(),
+            y_name: "Id".into(),
+            x: vg_grid.clone(),
+            y: id,
+        });
+    }
+    let mut cgg = Vec::with_capacity(gate_points);
+    for &vg in &vg_grid {
+        cgg.push(jacobian(vg, 0.0)?.cgg.max(0.0));
+    }
+    curves.push(CurveResult {
+        kind: "cv_cgg".into(),
+        label: "Cgg–Vg (поведенческая ёмкость, Vd = 0 V)".into(),
+        x_name: "Vg".into(),
+        y_name: "Cgg".into(),
+        x: vg_grid.clone(),
+        y: cgg,
+    });
+    let vg_span = cfg.vg_max_v - cfg.vg_min_v;
+    let output_curve_count = 4usize;
+    for idx in 0..output_curve_count {
+        let frac = 0.65 + (1.0 - 0.65) * idx as f64 / (output_curve_count - 1).max(1) as f64;
+        let vg_level = cfg.vg_min_v + frac * vg_span;
+        let mut id_out = Vec::with_capacity(drain_points);
+        for &vd in &vd_grid {
+            id_out.push(jacobian(vg_level, vd)?.id);
+        }
+        curves.push(CurveResult {
+            kind: "idvd".into(),
+            label: format!("Id–Vd #{idx} (Vg = {vg_level:.2} V)"),
+            x_name: "Vd".into(),
+            y_name: "Id".into(),
+            x: vd_grid.clone(),
+            y: id_out,
+        });
+    }
+
+    let mut diagnostics = BTreeMap::new();
+    diagnostics.insert("ALGORITHM_TAG_S10".into(), 1.0);
+    diagnostics.insert("I_SCALE_A".into(), i_scale);
+    diagnostics.insert("K_VG_PER_V".into(), k_vg);
+    diagnostics.insert("V_SHIFT_V".into(), v_shift);
+    diagnostics.insert("K_VD_PER_V".into(), k_vd);
+    diagnostics.insert("COX_TOTAL_F".into(), cox_total_f);
+    diagnostics.insert("VG_MIN_V".into(), cfg.vg_min_v);
+    diagnostics.insert("VG_MAX_V".into(), cfg.vg_max_v);
+    Ok((
+        curves,
+        format!(
+            "CPU (behavioral B-source · S10_BEHAVIORAL_SUBCKT · {})",
+            device.kind
+        ),
+        diagnostics,
+    ))
+}
+
 /// A-5 · Публичный маппинг доменного прибора в параметры экстрактора
 /// (нужен UI для расчёта характеристик прибора по рассчитанным кривым).
 pub fn device_extraction_params(device: &Device) -> crate::extraction::DeviceParameters {
@@ -658,6 +780,31 @@ pub fn measurement_to_idvg_sweeps(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn behavioral_characteristics_cover_tfet_and_reject_mos() {
+        let tfet = Device::new("tfet", crate::domain::DeviceKind::Tfet);
+        let cfg = SweepConfig::default();
+        let (curves, backend, diag) =
+            solve_behavioral_characteristics(&tfet, &cfg).expect("tfet behavioral route");
+        assert_eq!(curves.iter().filter(|c| c.kind == "idvg").count(), 2);
+        assert_eq!(curves.iter().filter(|c| c.kind == "idvd").count(), 4);
+        assert!(curves.iter().any(|c| c.kind == "cv_cgg"));
+        assert!(backend.contains("S10_BEHAVIORAL_SUBCKT"));
+        assert!(diag.contains_key("I_SCALE_A"));
+        let idvg = curves.iter().find(|c| c.kind == "idvg").unwrap();
+        assert!(idvg
+            .y
+            .iter()
+            .all(|v| v.is_finite() && *v >= 0.0 && *v < 100.0));
+        for window in idvg.y.windows(2) {
+            assert!(window[1] >= window[0] - 1e-18, "Id(Vg) must be monotonic");
+        }
+        let hemt = Device::new("hemt", crate::domain::DeviceKind::Hemt);
+        assert!(solve_behavioral_characteristics(&hemt, &cfg).is_ok());
+        let planar = Device::new("m", crate::domain::DeviceKind::PlanarMosfet);
+        assert!(solve_behavioral_characteristics(&planar, &cfg).is_err());
+    }
 
     #[test]
     fn quantum_fields_return_density_potential_and_finite_electric_field() {
