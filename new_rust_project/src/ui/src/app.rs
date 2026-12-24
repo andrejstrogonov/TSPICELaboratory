@@ -47,7 +47,12 @@ use tspice_solver::tech::{
     SubstratePreset, SubstratePresetInput, TechStore, MATERIAL_KINDS, OPERATION_CATEGORIES,
     OPERATION_KINDS,
 };
-use tspice_solver::test_cells::{run_cell_set, TestBenchConfig, TestCell, TestCellReport};
+use tspice_solver::rlc_load::{
+    load_spectrum, reactive_sweep_curve, LoadSpectrum, ReactiveSweep, RlcLoad,
+};
+use tspice_solver::test_cells::{
+    run_cell_set, run_load_response, LoadResponse, TestBenchConfig, TestCell, TestCellReport,
+};
 use tspice_solver::yield_mc::{
     default_substrate_specs, simulate_yield_monte_carlo, YieldMcConfig, YieldMcSummary,
 };
@@ -111,6 +116,17 @@ type BgReceiver = Receiver<Result<BgOutcome, String>>;
 struct BgJob {
     label: String,
     rx: BgReceiver,
+}
+
+/// Живой предпросмотр реакции прибора на RLC-нагрузку (вкладка «Лаборатория»).
+/// Хранит подпись исходной кривой, чтобы перестраивать кривые и при
+/// изменении R/L/C, и после нового расчёта характеристик.
+#[derive(Default)]
+struct DeviceLoadPreview {
+    curve_label: String,
+    source_sig: [f64; 4],
+    sweep: ReactiveSweep,
+    spectrum: LoadSpectrum,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -669,9 +685,17 @@ pub struct TspiceWorkbenchApp {
     yield_mc_dies: f64,
 
     // Радифизические испытания тестовых ячеек
+    testcell_cells: Vec<TestCell>,
     testcell_selected: Vec<bool>,
     testcell_config: TestBenchConfig,
     testcell_reports: Option<Vec<TestCellReport>>,
+    /// Живой предпросмотр реакции на RLC-нагрузку: (имя ячейки, кривые).
+    testcell_preview: Option<(String, LoadResponse)>,
+
+    // Кастомная RLC-нагрузка прибора (вкладка «Лаборатория»)
+    device_load: RlcLoad,
+    device_load_curve: usize,
+    device_load_preview: Option<DeviceLoadPreview>,
 }
 
 impl Default for TspiceWorkbenchApp {
@@ -787,9 +811,14 @@ impl Default for TspiceWorkbenchApp {
             raytrace_image: None,
             yield_mc: None,
             yield_mc_dies: 1_000_000.0,
+            testcell_cells: TestCell::preset_all(),
             testcell_selected: Vec::new(),
             testcell_config: TestBenchConfig::default(),
             testcell_reports: None,
+            testcell_preview: None,
+            device_load: RlcLoad::default(),
+            device_load_curve: 0,
+            device_load_preview: None,
             volume_gpu: None,
         }
     }
@@ -1978,6 +2007,8 @@ impl TspiceWorkbenchApp {
                             geometry.layers.len()
                         );
                     }
+                    ui.separator();
+                    self.device_load_ui(ui);
                 });
             });
             ui.separator();
@@ -2042,6 +2073,179 @@ impl TspiceWorkbenchApp {
                 }
             });
         });
+    }
+
+    /// Кастомная RLC-нагрузка на выводе прибора (любое семейство): АЧХ
+    /// импеданса и реактивная I–V по рассчитанной кривой. Кривые
+    /// перестраиваются мгновенно при изменении R/C/L или после нового
+    /// расчёта характеристик.
+    fn device_load_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("RLC-нагрузка прибора");
+        ui.small("Нагрузка включена последовательно с прибором; АЧХ и реактивная I–V перестраиваются сразу при изменении R/C/L или после нового расчёта.");
+        if self.plots.is_empty() {
+            ui.label(
+                RichText::new("Сначала рассчитайте характеристики прибора.")
+                    .weak()
+                    .italics(),
+            );
+            return;
+        }
+        if self.device_load_curve >= self.plots.len() {
+            self.device_load_curve = 0;
+        }
+        let labels: Vec<String> = self.plots.iter().map(|c| c.label.clone()).collect();
+        let mut changed = false;
+        egui::Grid::new("device_load_grid")
+            .num_columns(2)
+            .spacing(egui::vec2(8.0, 4.0))
+            .show(ui, |ui| {
+                ui.label("Кривая прибора");
+                egui::ComboBox::from_id_source("device_load_curve")
+                    .selected_text(labels[self.device_load_curve].clone())
+                    .show_ui(ui, |ui| {
+                        for (i, label) in labels.iter().enumerate() {
+                            if ui
+                                .selectable_value(&mut self.device_load_curve, i, label.clone())
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        }
+                    });
+                ui.end_row();
+                ui.label("R нагрузки [Ом]");
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut self.device_load.r_ohm)
+                            .speed(50.0)
+                            .clamp_range(0.0..=1.0e9),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.end_row();
+                ui.label("C нагрузки [нФ]");
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut self.device_load.cap_nf)
+                            .speed(0.5)
+                            .clamp_range(0.0..=1.0e3),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.end_row();
+                ui.label("L нагрузки [мкГн]");
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut self.device_load.ind_uh)
+                            .speed(0.5)
+                            .clamp_range(0.0..=1.0e6),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.end_row();
+            });
+        let curve = &self.plots[self.device_load_curve];
+        let label = curve.label.clone();
+        let xs = curve.x.clone();
+        let ys = curve.y.clone();
+        let sig = if xs.len() >= 2 {
+            [xs[0], ys[0], *xs.last().unwrap(), *ys.last().unwrap()]
+        } else {
+            [0.0; 4]
+        };
+        let stale = self
+            .device_load_preview
+            .as_ref()
+            .map_or(true, |p| p.source_sig != sig || p.curve_label != label);
+        if xs.len() >= 2 && (changed || stale) {
+            let v_min = xs[0].min(*xs.last().unwrap());
+            let v_max = xs[0].max(*xs.last().unwrap());
+            let y_lo = ys.iter().fold(f64::INFINITY, |a, &b| a.min(b));
+            let y_hi = ys.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b));
+            let r_dyn = if (y_hi - y_lo).abs() > 1e-30 {
+                ((v_max - v_min) / (y_hi - y_lo)).abs().min(1e12)
+            } else {
+                0.0
+            };
+            let spectrum = load_spectrum(&self.device_load, r_dyn);
+            let sweep = reactive_sweep_curve(&xs, &ys, &self.device_load, v_min, v_max);
+            self.device_load_preview = Some(DeviceLoadPreview {
+                curve_label: label,
+                source_sig: sig,
+                sweep,
+                spectrum,
+            });
+        }
+        if let Some(p) = &self.device_load_preview {
+            ui.separator();
+            ui.strong(format!("Реакция на нагрузку — {}", p.curve_label));
+            if !p.sweep.i_forward_a.is_empty() {
+                let iv_f: PlotPoints = p
+                    .sweep
+                    .v_drive
+                    .iter()
+                    .zip(p.sweep.i_forward_a.iter())
+                    .map(|(&v, &i)| [v, i * 1e6])
+                    .collect();
+                let iv_b: PlotPoints = p
+                    .sweep
+                    .v_drive
+                    .iter()
+                    .rev()
+                    .zip(p.sweep.i_backward_a.iter())
+                    .map(|(&v, &i)| [v, i * 1e6])
+                    .collect();
+                Plot::new("device_load_iv")
+                    .height(160.0)
+                    .legend(Legend::default())
+                    .x_axis_label("U драйвера [В]")
+                    .y_axis_label("ток I [мкА]")
+                    .show(ui, |plot_ui| {
+                        plot_ui.line(Line::new(iv_f).name("прямой ход"));
+                        plot_ui.line(Line::new(iv_b).name("обратный ход"));
+                    });
+                let z_pts: PlotPoints = p
+                    .spectrum
+                    .freq_hz
+                    .iter()
+                    .zip(p.spectrum.z_mag_ohm.iter())
+                    .map(|(&f, &z)| [f.log10(), z.max(1e-3).log10()])
+                    .collect();
+                Plot::new("device_load_z")
+                    .height(120.0)
+                    .x_axis_label("lg f [Гц]")
+                    .y_axis_label("lg|Z| [Ом]")
+                    .show(ui, |plot_ui| {
+                        plot_ui.line(Line::new(z_pts).name("|Z| нагрузки"));
+                    });
+                let ph_pts: PlotPoints = p
+                    .spectrum
+                    .freq_hz
+                    .iter()
+                    .zip(p.spectrum.z_phase_deg.iter())
+                    .map(|(&f, &ph)| [f.log10(), ph])
+                    .collect();
+                Plot::new("device_load_phase")
+                    .height(120.0)
+                    .include_y(-90.0)
+                    .include_y(90.0)
+                    .x_axis_label("lg f [Гц]")
+                    .y_axis_label("фаза [град]")
+                    .show(ui, |plot_ui| {
+                        plot_ui.line(Line::new(ph_pts).name("arg Z"));
+                    });
+                ui.small(format!(
+                    "резонанс {:.2e} Гц; τ = {:.2e} с",
+                    p.spectrum.resonance_hz, p.spectrum.tau_s
+                ));
+            }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -3968,12 +4172,16 @@ impl TspiceWorkbenchApp {
 
     /// Радифизические испытания набора тестовых ячеек (в фоновом потоке).
     fn run_testcells_action(&mut self) {
-        let presets = TestCell::preset_all();
-        if self.testcell_selected.len() != presets.len() {
-            self.testcell_selected = vec![true; presets.len()];
+        if self.testcell_cells.is_empty() {
+            self.testcell_cells = TestCell::preset_all();
         }
-        let picked: Vec<TestCell> = presets
-            .into_iter()
+        if self.testcell_selected.len() != self.testcell_cells.len() {
+            self.testcell_selected = vec![true; self.testcell_cells.len()];
+        }
+        let picked: Vec<TestCell> = self
+            .testcell_cells
+            .iter()
+            .cloned()
             .zip(self.testcell_selected.iter().copied())
             .filter(|(_, sel)| *sel)
             .map(|(c, _)| c)
@@ -5784,9 +5992,12 @@ impl TspiceWorkbenchApp {
     fn testcells_tab_ui(&mut self, ui: &mut egui::Ui) {
         let mut do_run = false;
         let mut do_save = false;
-        let presets = TestCell::preset_all();
-        if self.testcell_selected.len() != presets.len() {
-            self.testcell_selected = vec![true; presets.len()];
+        let mut preview_cell: Option<TestCell> = None;
+        if self.testcell_cells.is_empty() {
+            self.testcell_cells = TestCell::preset_all();
+        }
+        if self.testcell_selected.len() != self.testcell_cells.len() {
+            self.testcell_selected = vec![true; self.testcell_cells.len()];
         }
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
@@ -5794,6 +6005,7 @@ impl TspiceWorkbenchApp {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.heading("Тест-ячейки и радифизические испытания");
                     ui.small("Методика по memristor_controller: Forming → ISPP Write-Verify → RZ Soft-Read (LLR) → Endurance → Retention → I–V гистерезис → BCH(31,21).");
+                    ui.small("RLC-нагрузка настраивается для каждой ячейки; при изменении R/C/L кривые реакции перестраиваются сразу.");
                     ui.separator();
                     ui.label("Конфигурация испытаний");
                     egui::Grid::new("testcell_cfg_grid")
@@ -5845,12 +6057,70 @@ impl TspiceWorkbenchApp {
                             ui.end_row();
                         });
                     ui.separator();
-                    ui.label("Набор тестовых ячеек");
-                    for (i, cell) in presets.iter().enumerate() {
+                    ui.label("Набор тестовых ячеек (RLC-нагрузка — для каждой)");
+                    for i in 0..self.testcell_cells.len() {
+                        let id = self.testcell_cells[i].id.clone();
+                        let label = self.testcell_cells[i].label.clone();
                         ui.checkbox(
                             &mut self.testcell_selected[i],
-                            format!("{} — {}", cell.id, cell.label),
+                            format!("{id} — {label}"),
                         );
+                        let n = self.testcell_cells[i].access_transistors;
+                        let kind = if n == 0 {
+                            "0T1R".to_string()
+                        } else {
+                            format!("{n}T1R")
+                        };
+                        ui.horizontal(|ui| {
+                            ui.add_space(20.0);
+                            ui.monospace(kind);
+                            ui.label("R");
+                            let r_ch = ui
+                                .add(
+                                    egui::DragValue::new(
+                                        &mut self.testcell_cells[i].custom_load_ohm,
+                                    )
+                                    .speed(50.0)
+                                    .clamp_range(0.0..=1.0e9)
+                                    .suffix(" Ом"),
+                                )
+                                .changed();
+                            ui.label("C");
+                            let c_ch = ui
+                                .add(
+                                    egui::DragValue::new(
+                                        &mut self.testcell_cells[i].custom_load_cap_nf,
+                                    )
+                                    .speed(0.5)
+                                    .clamp_range(0.0..=1.0e3)
+                                    .suffix(" нФ"),
+                                )
+                                .changed();
+                            ui.label("L");
+                            let l_ch = ui
+                                .add(
+                                    egui::DragValue::new(
+                                        &mut self.testcell_cells[i].custom_load_ind_uh,
+                                    )
+                                    .speed(0.5)
+                                    .clamp_range(0.0..=1.0e6)
+                                    .suffix(" мкГн"),
+                                )
+                                .changed();
+                            if r_ch || c_ch || l_ch {
+                                preview_cell = Some(self.testcell_cells[i].clone());
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add_space(20.0);
+                            let cell = &self.testcell_cells[i];
+                            let (z1m, _) = cell.load_impedance(1.0e6);
+                            ui.small(format!(
+                                "R_series = {:.0} Ом; |Z| @ 1 МГц = {:.1} кОм",
+                                cell.series_load_ohm(),
+                                z1m / 1e3
+                            ));
+                        });
                     }
                     ui.separator();
                     ui.horizontal_wrapped(|ui| {
@@ -5863,6 +6133,65 @@ impl TspiceWorkbenchApp {
                     });
                     if ui.button("💾 сохранить прогоны в SQLite").clicked() {
                         do_save = true;
+                    }
+                    let preview = self.testcell_preview.clone();
+                    if let Some((label, lr)) = &preview {
+                        ui.separator();
+                        ui.strong(format!("Реакция на нагрузку — {label}"));
+                        let iv_f: PlotPoints = lr
+                            .iv_v
+                            .iter()
+                            .zip(lr.i_forward_a.iter())
+                            .map(|(&v, &i)| [v, i * 1e6])
+                            .collect();
+                        let iv_b: PlotPoints = lr
+                            .iv_v
+                            .iter()
+                            .rev()
+                            .zip(lr.i_backward_a.iter())
+                            .map(|(&v, &i)| [v, i * 1e6])
+                            .collect();
+                        Plot::new("tc_load_iv_preview")
+                            .height(160.0)
+                            .legend(Legend::default())
+                            .x_axis_label("U драйвера [В]")
+                            .y_axis_label("ток I [мкА]")
+                            .show(ui, |plot_ui| {
+                                plot_ui.line(Line::new(iv_f).name("прямой ход"));
+                                plot_ui.line(Line::new(iv_b).name("обратный ход"));
+                            });
+                        let z_pts: PlotPoints = lr
+                            .freq_hz
+                            .iter()
+                            .zip(lr.z_mag_ohm.iter())
+                            .map(|(&f, &z)| [f.log10(), z.max(1e-3).log10()])
+                            .collect();
+                        Plot::new("tc_load_z_preview")
+                            .height(120.0)
+                            .x_axis_label("lg f [Гц]")
+                            .y_axis_label("lg|Z| [Ом]")
+                            .show(ui, |plot_ui| {
+                                plot_ui.line(Line::new(z_pts).name("|Z| нагрузки"));
+                            });
+                        let ph_pts: PlotPoints = lr
+                            .freq_hz
+                            .iter()
+                            .zip(lr.z_phase_deg.iter())
+                            .map(|(&f, &p)| [f.log10(), p])
+                            .collect();
+                        Plot::new("tc_load_phase_preview")
+                            .height(120.0)
+                            .include_y(-90.0)
+                            .include_y(90.0)
+                            .x_axis_label("lg f [Гц]")
+                            .y_axis_label("фаза [град]")
+                            .show(ui, |plot_ui| {
+                                plot_ui.line(Line::new(ph_pts).name("arg Z"));
+                            });
+                        ui.small(format!(
+                            "резонанс {:.2e} Гц; τ = {:.2e} с",
+                            lr.resonance_hz, lr.tau_s
+                        ));
                     }
                 });
             });
@@ -5884,6 +6213,10 @@ impl TspiceWorkbenchApp {
                                             ("R_LRS [Ом]", format!("{:.0}", report.r_lrs_ohm)),
                                             ("R_HRS [Ом]", format!("{:.0}", report.r_hrs_ohm)),
                                             ("Окно HRS/LRS", format!("{:.0}×", report.window_ratio)),
+                                            ("Транзисторов доступа", if report.access_transistors == 0 { "0 (0T1R)".to_string() } else { format!("{} ({}T1R)", report.access_transistors, report.access_transistors) }),
+                                            ("R_series [Ом]", format!("{:.0}", report.series_load_ohm)),
+                                            ("I_compliance [мА]", format!("{:.2}", report.compliance_ma)),
+                                            ("Резонанс нагрузки", report.load_response.as_ref().map_or_else(|| "—".to_string(), |lr| if lr.resonance_hz > 0.0 { format!("{:.2e} Гц", lr.resonance_hz) } else { "нет LC".into() })),
                                             ("Endurance до отказа", report.endurance_to_failure.to_string()),
                                             ("Дрейф retention", format!("{:.3}", report.retention_drift)),
                                             ("BER после BCH", format!("{:.2e}", report.ber_with_bch)),
@@ -5911,6 +6244,8 @@ impl TspiceWorkbenchApp {
                                 Plot::new(format!("tc_iv_{}", report.cell_id))
                                     .height(180.0)
                                     .legend(Legend::default())
+                                    .x_axis_label("U [В]")
+                                    .y_axis_label("I [мкА]")
                                     .show(ui, |plot_ui| {
                                         plot_ui.line(
                                             Line::new(points_fwd).name("I–V прямой ход (мкА)"),
@@ -5919,6 +6254,69 @@ impl TspiceWorkbenchApp {
                                             Line::new(points_bwd).name("I–V обратный ход (мкА)"),
                                         );
                                     });
+                                // Endurance: R после RESET при циклировании
+                                let end_pts: PlotPoints = report
+                                    .endurance_curve
+                                    .iter()
+                                    .map(|p| [p[0], p[1]])
+                                    .collect();
+                                Plot::new(format!("tc_end_{}", report.cell_id))
+                                    .height(140.0)
+                                    .legend(Legend::default())
+                                    .x_axis_label("циклы")
+                                    .y_axis_label("R [Ом]")
+                                    .show(ui, |plot_ui| {
+                                        plot_ui.line(
+                                            Line::new(end_pts).name("R после RESET"),
+                                        );
+                                    });
+                                // Retention: дрейф R со временем (Arrhenius)
+                                let ret_pts: PlotPoints = report
+                                    .retention_curve
+                                    .iter()
+                                    .map(|p| [p[0], p[1]])
+                                    .collect();
+                                Plot::new(format!("tc_ret_{}", report.cell_id))
+                                    .height(140.0)
+                                    .legend(Legend::default())
+                                    .x_axis_label("t [с]")
+                                    .y_axis_label("R [Ом]")
+                                    .show(ui, |plot_ui| {
+                                        plot_ui.line(
+                                            Line::new(ret_pts).name("R retention"),
+                                        );
+                                    });
+                                // Реакция на кастомную RLC-нагрузку
+                                if let Some(lr) = &report.load_response {
+                                    let lv_f: PlotPoints = lr
+                                        .iv_v
+                                        .iter()
+                                        .zip(lr.i_forward_a.iter())
+                                        .map(|(&v, &i)| [v, i * 1e6])
+                                        .collect();
+                                    let lv_b: PlotPoints = lr
+                                        .iv_v
+                                        .iter()
+                                        .rev()
+                                        .zip(lr.i_backward_a.iter())
+                                        .map(|(&v, &i)| [v, i * 1e6])
+                                        .collect();
+                                    Plot::new(format!("tc_load_iv_{}", report.cell_id))
+                                        .height(150.0)
+                                        .legend(Legend::default())
+                                        .x_axis_label("U драйвера [В]")
+                                        .y_axis_label("I [мкА]")
+                                        .show(ui, |plot_ui| {
+                                            plot_ui.line(
+                                                Line::new(lv_f)
+                                                    .name("I–V через нагрузку (прямой)"),
+                                            );
+                                            plot_ui.line(
+                                                Line::new(lv_b)
+                                                    .name("I–V через нагрузку (обратный)"),
+                                            );
+                                        });
+                                }
                                 for stage in &report.stages {
                                     let mark = if stage.passed { "✔" } else { "⛔" };
                                     ui.label(RichText::new(format!(
@@ -5938,6 +6336,12 @@ impl TspiceWorkbenchApp {
                 });
             });
         });
+        if let Some(cell) = preview_cell {
+            // Реактивная перестройка кривой при изменении R/C/L — без
+            // полного радифизического прогона (счёт дешёвый, до ~мс).
+            let resp = run_load_response(&cell, &self.testcell_config);
+            self.testcell_preview = Some((cell.label.clone(), resp));
+        }
         if do_run {
             self.run_testcells_action();
         }
