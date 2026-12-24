@@ -866,6 +866,13 @@ pub fn solve_steady_thermal(
         ));
     }
 
+    // GPU-путь: взвешенный Jacobi на регулярной сетке (быстрый, выгружает CPU).
+    if !hw.simulate_cuda_oom {
+        if let Some(result) = gpu_steady_thermal(params, op, grid_shape) {
+            return Ok(result);
+        }
+    }
+
     validate_mesh_budget(grid_shape, hw)?;
     let mesh = make_tetrahedral_mesh(params, grid_shape)?;
 
@@ -957,4 +964,236 @@ pub fn solve_steady_thermal(
         delta_t_k,
         r_th_k_w,
     })
+}
+
+/// Объёмное тепловыделение [Вт/м³] на узлах регулярной сетки (x-мажорная
+/// индексация `(x*ny + y)*nz + z`) и полная мощность канала [Вт].
+pub fn thermal_source_grid(
+    params: &DeviceParameters,
+    op: &OperatingPoint,
+    grid_shape: [usize; 3],
+) -> (Vec<f32>, f64) {
+    let [nx, ny, nz] = grid_shape;
+    let power_w = ((op.v_drain - op.v_source) * op.i_drain).abs();
+    let mut q = vec![0.0f32; nx * ny * nz];
+    if power_w <= 0.0 {
+        return (q, 0.0);
+    }
+    let lx = params.length_um * 1e-6;
+    let ly = params.width_um * 1e-6;
+    let lz = (params.substrate_thickness_um * 1e-6).max(1e-9);
+    let dx = lx / (nx.saturating_sub(1).max(1)) as f64;
+    let dy = ly / (ny.saturating_sub(1).max(1)) as f64;
+    let dz = lz / (nz.saturating_sub(1).max(1)) as f64;
+    let z_chan_max = (params.tox_nm + params.body_thickness_nm) * 1e-9;
+
+    let mut channel_nodes = 0usize;
+    for ix in 0..nx {
+        let x = ix as f64 * dx;
+        for iz in 0..nz {
+            let z = iz as f64 * dz;
+            if x >= 0.2 * lx && x <= 0.8 * lx && z <= z_chan_max {
+                for iy in 0..ny {
+                    q[(ix * ny + iy) * nz + iz] = 1.0;
+                    channel_nodes += 1;
+                }
+            }
+        }
+    }
+    let channel_volume = channel_nodes as f64 * dx * dy * dz;
+    if channel_volume <= 0.0 {
+        return (q, power_w);
+    }
+    let q_v = power_w / channel_volume;
+    for v in q.iter_mut() {
+        if *v > 0.0 {
+            *v = q_v as f32;
+        }
+    }
+    (q, power_w)
+}
+
+/// Один взвешенный Jacobi-проход на CPU (эталон/оценка невязки GPU-ядра).
+pub fn cpu_heat_jacobi_sweep(
+    t: &[f32],
+    q: &[f32],
+    dims: [usize; 3],
+    alpha: [f32; 3],
+    s: f32,
+    t_ambient_k: f32,
+) -> Vec<f32> {
+    let [nx, ny, nz] = dims;
+    let mut out = vec![0.0f32; t.len()];
+    for x in 0..nx {
+        for y in 0..ny {
+            for z in 0..nz {
+                let idx = (x * ny + y) * nz + z;
+                if z == nz - 1 {
+                    out[idx] = t_ambient_k;
+                    continue;
+                }
+                let xp = ((x.min(nx - 2) + 1) * ny + y) * nz + z;
+                let xm = (x.max(1) - 1) * ny * nz + y * nz + z;
+                let yp = (x * ny + (y.min(ny - 2) + 1)) * nz + z;
+                let ym = (x * ny + y.max(1) - 1) * nz + z;
+                let zp = (x * ny + y) * nz + (z.min(nz - 2) + 1);
+                let zm = (x * ny + y) * nz + z.max(1) - 1;
+                let sum = alpha[0] * (t[xp] + t[xm])
+                    + alpha[1] * (t[yp] + t[ym])
+                    + alpha[2] * (t[zp] + t[zm]);
+                out[idx] = (sum + q[idx]) / s;
+            }
+        }
+    }
+    out
+}
+
+/// Стационарная тепловая задача на GPU (Jacobi). `None` — адаптер недоступен.
+fn gpu_steady_thermal(
+    params: &DeviceParameters,
+    op: &OperatingPoint,
+    grid_shape: [usize; 3],
+) -> Option<ThermalResult> {
+    let gpu = crate::gpu::GpuRuntime::global()?;
+    let [nx, ny, nz] = grid_shape;
+    if nx < 2 || ny < 2 || nz < 2 {
+        return None;
+    }
+    let total = nx * ny * nz;
+    if total > 2_000_000 {
+        return None;
+    }
+    let (q, power_w) = thermal_source_grid(params, op, grid_shape);
+    let lx = params.length_um * 1e-6;
+    let ly = params.width_um * 1e-6;
+    let lz = (params.substrate_thickness_um * 1e-6).max(1e-9);
+    let dx = lx / (nx.saturating_sub(1).max(1)) as f64;
+    let dy = ly / (ny.saturating_sub(1).max(1)) as f64;
+    let dz = lz / (nz.saturating_sub(1).max(1)) as f64;
+    let k = params.thermal_conductivity_w_mk as f32;
+    let alpha = [
+        (k / (dx * dx) as f32),
+        (k / (dy * dy) as f32),
+        (k / (dz * dz) as f32),
+    ];
+    let s = 2.0 * (alpha[0] + alpha[1] + alpha[2]);
+    let iterations = (30 * (nx + ny + nz)).clamp(400, 3000);
+    let values_f32 = gpu
+        .heat_jacobi_f32(&q, grid_shape, alpha, params.ambient_temp_k as f32, iterations)
+        .ok()?;
+    // Оценка невязки: один дополнительный проход на CPU.
+    let swept = cpu_heat_jacobi_sweep(
+        &values_f32,
+        &q,
+        grid_shape,
+        alpha,
+        s,
+        params.ambient_temp_k as f32,
+    );
+    let residual = values_f32
+        .iter()
+        .zip(swept.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max) as f64;
+    let temp_vals: Vec<f64> = values_f32.iter().map(|&v| v as f64).collect();
+    let t_max_k = temp_vals
+        .iter()
+        .copied()
+        .fold(params.ambient_temp_k, f64::max);
+    let delta_t_k = (t_max_k - params.ambient_temp_k).max(0.0);
+    let r_th_k_w = if power_w > 1e-15 { delta_t_k / power_w } else { 0.0 };
+    Some(ThermalResult {
+        temperature: FieldSolution {
+            quantity: FieldQuantity::TemperatureK,
+            values: temp_vals,
+            shape: grid_shape,
+            backend: ComputeBackend::CudaFp64,
+            fallback_reason: None,
+            iterations,
+            final_residual: residual,
+            convergence_history: vec![IterationRecord {
+                step_no: iterations,
+                residual,
+            }],
+        },
+        t_max_k,
+        delta_t_k,
+        r_th_k_w,
+    })
+}
+
+#[cfg(test)]
+mod thermal_gpu_tests {
+    use super::*;
+
+    fn thermal_params() -> DeviceParameters {
+        DeviceParameters {
+            device_type: "planar_mosfet".into(),
+            width_um: 10.0,
+            length_um: 0.5,
+            tox_nm: 5.0,
+            body_thickness_nm: 50.0,
+            substrate_thickness_um: 10.0,
+            epsilon_r: 11.7,
+            conductivity_s_m: 1.0,
+            thermal_conductivity_w_mk: 148.0,
+            ambient_temp_k: 300.0,
+        }
+    }
+
+    #[test]
+    fn thermal_field_is_heated_above_ambient_and_cool_at_substrate() {
+        let params = thermal_params();
+        let op = OperatingPoint {
+            v_source: 0.0,
+            v_drain: 1.0,
+            v_gate: 0.0,
+            i_drain: 1e-4,
+        };
+        let hw = HardwareCapabilities::detect();
+        let result = solve_steady_thermal(&params, &op, [9, 7, 7], &hw).unwrap();
+        let t_amb = params.ambient_temp_k;
+        assert!(result.delta_t_k > 0.0, "канал должен нагреваться");
+        assert!(result.t_max_k > t_amb);
+        // Нижняя плоскость подложки держится при T_amb.
+        let [nx, ny, nz] = [9usize, 7, 7];
+        for ix in 0..nx {
+            for iy in 0..ny {
+                let idx = (ix * ny + iy) * nz + (nz - 1);
+                assert!((result.temperature.values[idx] - t_amb).abs() < 1e-3);
+            }
+        }
+        assert!(result.r_th_k_w > 0.0);
+    }
+
+    #[test]
+    fn gpu_heat_jacobi_matches_cpu_reference() {
+        if crate::gpu::GpuRuntime::global().is_none() {
+            return;
+        }
+        let params = thermal_params();
+        let op = OperatingPoint {
+            v_source: 0.0,
+            v_drain: 1.0,
+            v_gate: 0.0,
+            i_drain: 1e-4,
+        };
+        let dims = [9usize, 7, 7];
+        let (q, _) = thermal_source_grid(&params, &op, dims);
+        let gpu = crate::gpu::GpuRuntime::global().unwrap();
+        let alpha = [148.0f32; 3];
+        let s = 2.0 * (alpha[0] + alpha[1] + alpha[2]);
+        let iterations = 1200;
+        let gpu_result = gpu
+            .heat_jacobi_f32(&q, dims, alpha, 300.0, iterations)
+            .expect("GPU heat Jacobi");
+        // CPU-эталон: то же число проходов.
+        let mut cpu = vec![300.0f32; dims[0] * dims[1] * dims[2]];
+        for _ in 0..iterations {
+            cpu = cpu_heat_jacobi_sweep(&cpu, &q, dims, alpha, s, 300.0);
+        }
+        for (g, c) in gpu_result.iter().zip(cpu.iter()) {
+            assert!((g - c).abs() < 1e-3, "gpu={g} cpu={c}");
+        }
+    }
 }

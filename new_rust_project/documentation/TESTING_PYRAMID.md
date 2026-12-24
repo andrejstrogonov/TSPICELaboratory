@@ -52,7 +52,7 @@ Quantum-Poisson в лаборатории на CPU для малой сетки,
 Запуск:
 
 ```bash
-cargo test --offline -p tspice_lab --test geometry_catalog_tests \
+cargo test --offline -p tspice_laboratory --test geometry_catalog_tests \
   --test lattice_parquet_pipeline_tests --test defects_pipeline_tests \
   --test system_scan_neural_pipeline_tests --test tspice_solver_tests
 ```
@@ -76,7 +76,7 @@ cargo test --offline -p tspice_lab --test geometry_catalog_tests \
 Запуск:
 
 ```bash
-cargo test --offline -p tspice_lab --test e2e_pipeline_tests
+cargo test --offline -p tspice_laboratory --test e2e_pipeline_tests
 ```
 
 - `e2e_geometry_lattice_parquet_defects_for_planar_mosfet` — прибор → геометрия →

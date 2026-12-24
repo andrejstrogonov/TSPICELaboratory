@@ -1,12 +1,12 @@
 [package]
-name = "tspice_lab"
+name = "tspice_laboratory"
 version = "0.1.0"
 edition = "2021"
-description = "TSPICE Laboratory Workbench — нативный GUI на egui/eframe"
+description = "TSpiceLaboratory Workbench — нативный GUI на egui/eframe"
 authors = ["TSPICE Laboratory"]
 
 [[bin]]
-name = "tspice_lab"
+name = "tspice_laboratory"
 path = "src/main.rs"
 
 [dependencies]

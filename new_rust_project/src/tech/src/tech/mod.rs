@@ -35,4 +35,6 @@ pub use process::{
     ElementProcessReport, ElementStepReport, ImplantSummary, WaferParams, WaferReport, ZoneMetrics,
 };
 pub use runner::{execute_job, job_files_dir, spawn_job, trigger_jenkins_build, JenkinsTrigger};
-pub use store::{MaterialCalibration, MaterialCalibrationProvider, TechStore};
+pub use store::{
+    DefectReportRow, MaterialCalibration, MaterialCalibrationProvider, TechStore, TestCellRunRow,
+};

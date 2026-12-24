@@ -2,6 +2,7 @@ pub mod analysis;
 pub mod crystal;
 pub mod device;
 pub mod fem;
+pub mod field_render;
 pub mod gpu;
 pub mod material;
 pub mod process;
@@ -9,9 +10,10 @@ pub mod quantum;
 pub mod runtime;
 pub mod tcad;
 
-pub use analysis::{extraction, gradient_comparison, reduced_pde, verification};
-pub use crystal::lattice;
-pub use device::{memory_state, memory_transport};
+pub use analysis::{extraction, gradient_comparison, reduced_pde, verification, yield_mc};
+pub use crystal::{cell, lattice};
+pub use device::{memory_state, memory_transport, test_cells};
+pub use field_render::{ContinuousField3, RayTraceParams, ScalarVolumeField, TraceMode};
 pub use material::{defect_stochastic, defects, material_models};
 pub use process::{
     diffusion_anneal, implantation, mechanics_stress, process_ray, process_to_device, topography_ls,

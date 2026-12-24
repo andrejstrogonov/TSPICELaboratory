@@ -266,6 +266,37 @@ CREATE TABLE IF NOT EXISTS artifacts (
     content TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS defect_reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at INTEGER NOT NULL,
+    device_kind TEXT NOT NULL DEFAULT '',
+    material TEXT NOT NULL,
+    process_temperature_k REAL NOT NULL,
+    killer_defect_density_cm2 REAL NOT NULL,
+    yield_poisson REAL NOT NULL,
+    yield_murphy REAL NOT NULL,
+    yield_seeds REAL NOT NULL,
+    yield_negative_binomial REAL NOT NULL,
+    yield_defect_limited REAL NOT NULL,
+    params_json TEXT NOT NULL,
+    report_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_defect_reports_created ON defect_reports(created_at);
+CREATE TABLE IF NOT EXISTS test_cell_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at INTEGER NOT NULL,
+    cell_id TEXT NOT NULL,
+    cell_label TEXT NOT NULL,
+    passed INTEGER NOT NULL,
+    formed INTEGER NOT NULL,
+    window_ratio REAL NOT NULL,
+    endurance_to_failure INTEGER NOT NULL,
+    retention_drift REAL NOT NULL,
+    ber_with_bch REAL NOT NULL,
+    config_json TEXT NOT NULL,
+    report_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_test_cell_runs_created ON test_cell_runs(created_at);
 CREATE INDEX IF NOT EXISTS idx_job_logs_job ON job_logs(job_id, id);
 CREATE INDEX IF NOT EXISTS idx_artifacts_job ON artifacts(job_id, id);
 "#;
@@ -273,6 +304,40 @@ CREATE INDEX IF NOT EXISTS idx_artifacts_job ON artifacts(job_id, id);
 pub struct TechStore {
     conn: Connection,
     path: PathBuf,
+}
+
+/// Строка сохранённого отчёта по дефектам (`defect_reports`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DefectReportRow {
+    pub id: i64,
+    pub created_at: i64,
+    pub device_kind: String,
+    pub material: String,
+    pub process_temperature_k: f64,
+    pub killer_defect_density_cm2: f64,
+    pub yield_poisson: f64,
+    pub yield_murphy: f64,
+    pub yield_seeds: f64,
+    pub yield_negative_binomial: f64,
+    pub yield_defect_limited: f64,
+    pub params_json: String,
+    pub report_json: String,
+}
+
+/// Строка прогона радифизических испытаний (`test_cell_runs`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TestCellRunRow {
+    pub id: i64,
+    pub created_at: i64,
+    pub cell_id: String,
+    pub cell_label: String,
+    pub passed: bool,
+    pub formed: bool,
+    pub window_ratio: f64,
+    pub endurance_to_failure: i64,
+    pub retention_drift: f64,
+    pub ber_with_bch: f64,
+    pub report_json: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1421,6 +1486,165 @@ impl TechStore {
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(TechError::from)
+    }
+
+    /// Сохранить отчёт по дефектам в SQLite. Возвращает id записи.
+    pub fn save_defect_report(
+        &self,
+        device_kind: &str,
+        params_json: &serde_json::Value,
+        report_json: &serde_json::Value,
+    ) -> Result<i64, TechError> {
+        let ts = now_ts();
+        let report = DefectReportRow {
+            id: 0,
+            created_at: ts,
+            device_kind: device_kind.to_string(),
+            material: report_json
+                .get("material")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            process_temperature_k: report_json
+                .get("process_temperature_k")
+                .and_then(|v| v.as_f64())
+                .unwrap_or_default(),
+            killer_defect_density_cm2: report_json
+                .get("killer_defect_density_cm2")
+                .and_then(|v| v.as_f64())
+                .unwrap_or_default(),
+            yield_poisson: report_json
+                .get("yield_poisson")
+                .and_then(|v| v.as_f64())
+                .unwrap_or_default(),
+            yield_murphy: report_json
+                .get("yield_murphy")
+                .and_then(|v| v.as_f64())
+                .unwrap_or_default(),
+            yield_seeds: report_json
+                .get("yield_seeds")
+                .and_then(|v| v.as_f64())
+                .unwrap_or_default(),
+            yield_negative_binomial: report_json
+                .get("yield_negative_binomial")
+                .and_then(|v| v.as_f64())
+                .unwrap_or_default(),
+            yield_defect_limited: report_json
+                .get("yield_defect_limited")
+                .and_then(|v| v.as_f64())
+                .unwrap_or_default(),
+            params_json: serde_json::to_string(params_json).unwrap_or_else(|_| "{}".into()),
+            report_json: serde_json::to_string(report_json).unwrap_or_else(|_| "{}".into()),
+        };
+        self.conn.execute(
+            "INSERT INTO defect_reports (created_at, device_kind, material, process_temperature_k, \
+             killer_defect_density_cm2, yield_poisson, yield_murphy, yield_seeds, \
+             yield_negative_binomial, yield_defect_limited, params_json, report_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                report.created_at,
+                report.device_kind,
+                report.material,
+                report.process_temperature_k,
+                report.killer_defect_density_cm2,
+                report.yield_poisson,
+                report.yield_murphy,
+                report.yield_seeds,
+                report.yield_negative_binomial,
+                report.yield_defect_limited,
+                report.params_json,
+                report.report_json,
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Последние сохранённые отчёты по дефектам.
+    pub fn list_defect_reports(&self, limit: usize) -> Result<Vec<DefectReportRow>, TechError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, created_at, device_kind, material, process_temperature_k, \
+             killer_defect_density_cm2, yield_poisson, yield_murphy, yield_seeds, \
+             yield_negative_binomial, yield_defect_limited, params_json, report_json \
+             FROM defect_reports ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok(DefectReportRow {
+                id: row.get(0)?,
+                created_at: row.get(1)?,
+                device_kind: row.get(2)?,
+                material: row.get(3)?,
+                process_temperature_k: row.get(4)?,
+                killer_defect_density_cm2: row.get(5)?,
+                yield_poisson: row.get(6)?,
+                yield_murphy: row.get(7)?,
+                yield_seeds: row.get(8)?,
+                yield_negative_binomial: row.get(9)?,
+                yield_defect_limited: row.get(10)?,
+                params_json: row.get(11)?,
+                report_json: row.get(12)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(TechError::from)
+    }
+
+    /// Удалить сохранённый отчёт по дефектам.
+    pub fn delete_defect_report(&self, id: i64) -> Result<(), TechError> {
+        self.conn
+            .execute("DELETE FROM defect_reports WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Сохранить отчёт радифизических испытаний тестовой ячейки.
+    pub fn save_test_cell_run(
+        &self,
+        config_json: &serde_json::Value,
+        report_json: &serde_json::Value,
+    ) -> Result<i64, TechError> {
+        let ts = now_ts();
+        self.conn.execute(
+            "INSERT INTO test_cell_runs (created_at, cell_id, cell_label, passed, formed, \
+             window_ratio, endurance_to_failure, retention_drift, ber_with_bch, \
+             config_json, report_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                ts,
+                report_json.get("cell_id").and_then(|v| v.as_str()).unwrap_or(""),
+                report_json.get("cell_label").and_then(|v| v.as_str()).unwrap_or(""),
+                report_json.get("passed").and_then(|v| v.as_bool()).unwrap_or(false) as i64,
+                report_json.get("formed").and_then(|v| v.as_bool()).unwrap_or(false) as i64,
+                report_json.get("window_ratio").and_then(|v| v.as_f64()).unwrap_or_default(),
+                report_json.get("endurance_to_failure").and_then(|v| v.as_i64()).unwrap_or_default(),
+                report_json.get("retention_drift").and_then(|v| v.as_f64()).unwrap_or_default(),
+                report_json.get("ber_with_bch").and_then(|v| v.as_f64()).unwrap_or_default(),
+                serde_json::to_string(config_json).unwrap_or_else(|_| "{}".into()),
+                serde_json::to_string(report_json).unwrap_or_else(|_| "{}".into()),
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Последние прогоны радифизических испытаний.
+    pub fn list_test_cell_runs(&self, limit: usize) -> Result<Vec<TestCellRunRow>, TechError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, created_at, cell_id, cell_label, passed, formed, window_ratio, \
+             endurance_to_failure, retention_drift, ber_with_bch, report_json \
+             FROM test_cell_runs ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok(TestCellRunRow {
+                id: row.get(0)?,
+                created_at: row.get(1)?,
+                cell_id: row.get(2)?,
+                cell_label: row.get(3)?,
+                passed: row.get::<_, i64>(4)? != 0,
+                formed: row.get::<_, i64>(5)? != 0,
+                window_ratio: row.get(6)?,
+                endurance_to_failure: row.get(7)?,
+                retention_drift: row.get(8)?,
+                ber_with_bch: row.get(9)?,
+                report_json: row.get(10)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(TechError::from)
     }
 }
 

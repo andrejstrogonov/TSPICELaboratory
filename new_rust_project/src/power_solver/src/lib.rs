@@ -18,9 +18,9 @@ pub use tcad_ml::{graph_from_tcad, predict_tcad_warm_start};
 pub use tspice_domain::{domain, geometry, io, parquet};
 pub use tspice_neural_gpu::{neural, neural_gnn};
 pub use tspice_physics::{
-    compute_control, defects, extraction, fem, gpu, gradient_comparison, hybrid_runtime, lattice,
-    memory_state, memory_transport, negf, quantum_poisson, reduced_pde, system_scan, tcad,
-    tcad_linear, tcad_mna, verification,
+    cell, compute_control, defects, extraction, fem, field_render, gpu, gradient_comparison,
+    hybrid_runtime, lattice, memory_state, memory_transport, negf, quantum_poisson, reduced_pde,
+    system_scan, tcad, tcad_linear, tcad_mna, test_cells, verification, yield_mc,
 };
 pub use tspice_tech::tech;
 
@@ -33,6 +33,7 @@ pub use compute_control::{
     CalculationKind, CalculationRecommendation, ComputeControlReport, HardwareAssessment,
     NvidiaGeneration, QuantumExecutionPlan, RecommendedBackend,
 };
+pub use cell::{CellKind, CellSpec};
 pub use defects::{calculate_defects, compute_defect_map, DefectMap, DefectParams, DefectReport};
 pub use domain::{CurveResult, Device, DeviceKind, DomainError, FieldResult, SweepConfig};
 pub use engine::{
@@ -43,7 +44,10 @@ pub use engine::{
 };
 pub use geometry::{all_geometries, geometry_for_kind, DeviceGeometry, GeometryLayer, LatticeSpec};
 pub use io::{load_cad_device_model, load_measurement, load_stl, Measurement, StlMesh};
-pub use lattice::{generate_lattice, generate_lattice_for_kind, LatticeParams, LatticeSnapshot};
+pub use lattice::{
+    generate_lattice, generate_lattice_for_kind, generate_lattice_from_cell, LatticeParams,
+    LatticeSnapshot,
+};
 pub use neural::{
     all_model_specs, create_test_example, evaluate, generate_test_examples, load_checkpoint,
     model_spec, predict_field_warm_start, save_checkpoint, train_model, CheckpointMetadata,

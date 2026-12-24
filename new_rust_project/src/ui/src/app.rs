@@ -11,19 +11,22 @@ use egui::RichText;
 use egui_plot::{Legend, Line, Plot, PlotPoints};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
+use tspice_solver::cell::{catalog_for_all_materials, CellKind};
 use tspice_solver::compute_control::{
     build_compute_control, ComputeControlReport, QuantumExecutionPlan,
 };
 use tspice_solver::defects::{self, DefectMap, DefectParams, DefectReport};
 use tspice_solver::domain::{CurveResult, Device, DeviceKind, FieldResult, SweepConfig};
 use tspice_solver::engine;
+use tspice_solver::field_render::{render_field, RayTraceParams, RenderedImage, TraceMode};
 use tspice_solver::geometry::{geometry_for_kind, DeviceGeometry};
 use tspice_solver::gpu::GpuRuntime;
 use tspice_solver::lattice::{
-    generate_lattice_for_kind, load_lattice_parquet, save_lattice_parquet, LatticeParams,
-    LatticeSnapshot,
+    generate_lattice_for_kind, generate_lattice_from_cell, load_lattice_parquet,
+    save_lattice_parquet, LatticeParams, LatticeSnapshot,
 };
 use tspice_solver::neural::{
     evaluate as evaluate_neural, generate_test_examples, load_checkpoint, predict_field_warm_start,
@@ -44,8 +47,20 @@ use tspice_solver::tech::{
     SubstratePreset, SubstratePresetInput, TechStore, MATERIAL_KINDS, OPERATION_CATEGORIES,
     OPERATION_KINDS,
 };
+use tspice_solver::test_cells::{run_cell_set, TestBenchConfig, TestCell, TestCellReport};
+use tspice_solver::yield_mc::{
+    default_substrate_specs, simulate_yield_monte_carlo, YieldMcConfig, YieldMcSummary,
+};
 
 const DEFAULT_DB_PATH: &str = "data/tspice_lab.sqlite";
+
+/// Материалы с модельными кристаллическими ячейками (для выпадающего списка).
+const CELL_MATERIALS: [&str; 29] = [
+    "si", "sic_4h", "gaas", "inp", "diamond", "sapphire", "fused_silica", "gan", "algan",
+    "inge_as", "ge", "si_ge", "sio2", "si3n4", "hfo2", "al2o3", "ta2o5", "tio2",
+    "memristor_oxide", "photoresist", "cu", "al", "w", "tin", "tan", "nisi", "nige_au",
+    "tial_ni_au", "ni_sic",
+];
 
 #[derive(Default)]
 enum RunAction {
@@ -56,6 +71,26 @@ enum RunAction {
     Thermal,
     Electric,
     Quantum,
+}
+
+/// Результат фонового вычисления, переносимый в UI-поток.
+#[derive(Default)]
+struct BgOutcome {
+    metrics: BTreeMap<String, f64>,
+    plots: Vec<CurveResult>,
+    lab_fields: Vec<LabFieldVolume>,
+    backend: String,
+    output: String,
+    yield_mc: Option<YieldMcSummary>,
+    testcell_reports: Option<Vec<TestCellReport>>,
+}
+
+type BgReceiver = Receiver<Result<BgOutcome, String>>;
+
+/// Фоновый расчёт: подпись + канал приёма результата.
+struct BgJob {
+    label: String,
+    rx: BgReceiver,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -74,6 +109,7 @@ enum Tab {
     Defects,
     SystemScan,
     Neural,
+    TestCells,
 }
 
 #[derive(Clone)]
@@ -583,6 +619,28 @@ pub struct TspiceWorkbenchApp {
     neural_checkpoint_path: String,
     neural_log: Vec<String>,
     gnn_demo: Option<GnnDemoState>,
+
+    // Фоновые вычисления (не блокируют UI-поток)
+    bg_job: Option<BgJob>,
+
+    // Тип кристаллической ячейки (0 — авто из геометрии прибора)
+    cell_choice: usize,
+
+    // Трассировка лучей непрерывных полей
+    rt_forward: bool,
+    rt_steps: f32,
+    rt_exposure: f32,
+    rt_resolution: usize,
+    raytrace_image: Option<RenderedImage>,
+
+    // Монте-Карло выхода годных (1e6 приборов × подложки)
+    yield_mc: Option<YieldMcSummary>,
+    yield_mc_dies: f64,
+
+    // Радифизические испытания тестовых ячеек
+    testcell_selected: Vec<bool>,
+    testcell_config: TestBenchConfig,
+    testcell_reports: Option<Vec<TestCellReport>>,
 }
 
 impl Default for TspiceWorkbenchApp {
@@ -687,6 +745,18 @@ impl Default for TspiceWorkbenchApp {
             neural_checkpoint_path: "data/neural_poisson.tspunet".into(),
             neural_log: Vec::new(),
             gnn_demo: None,
+            bg_job: None,
+            cell_choice: 0,
+            rt_forward: false,
+            rt_steps: 96.0,
+            rt_exposure: 1.4,
+            rt_resolution: 320,
+            raytrace_image: None,
+            yield_mc: None,
+            yield_mc_dies: 1_000_000.0,
+            testcell_selected: Vec::new(),
+            testcell_config: TestBenchConfig::default(),
+            testcell_reports: None,
         }
     }
 }
@@ -697,7 +767,14 @@ impl TspiceWorkbenchApp {
         let result = match action {
             RunAction::Pde => self.run_pde(),
             RunAction::Memory => self.run_memory(),
-            RunAction::Thermal => self.run_thermal(),
+            // Тепловой расчёт уходит в фоновый поток: статус ставит spawn_bg.
+            RunAction::Thermal => {
+                if let Err(e) = self.run_thermal() {
+                    self.error = Some(e.to_string());
+                    self.status = format!("Ошибка: {e}");
+                }
+                return;
+            }
             RunAction::Electric => self.run_electric(),
             RunAction::Quantum => self.run_quantum(),
             RunAction::Idle => return,
@@ -891,31 +968,123 @@ impl TspiceWorkbenchApp {
     }
 
     fn run_thermal(&mut self) -> Result<(), String> {
+        // Тепловой расчёт выполняется в фоновом потоке (GPU Jacobi внутри
+        // engine::solve_steady_thermal), поэтому UI не замирает на кнопке.
         let device = self.validated_device()?;
-        let (field, metrics) = engine::solve_steady_thermal(
-            &device,
-            self.vd,
-            self.id_a,
-            [self.grid.0, self.grid.1, self.grid.2],
-        )
-        .map_err(|e| e.to_string())?;
-        self.metrics = metrics.into_iter().collect();
-        let z_profile = field.values.clone();
-        self.plots = vec![CurveResult {
-            kind: "temperature_z".into(),
-            label: "T(z) по оси толщины".into(),
-            x_name: "z [точка]".into(),
-            y_name: "T [K]".into(),
-            x: (0..z_profile.len()).map(|i| i as f64).collect(),
-            y: z_profile,
-        }];
-        self.lab_fields = LabFieldVolume::from_result("thermal", "Температура", "K", &field, false)
-        .into_iter()
-        .collect();
-        self.lab_field_index = 0;
-        self.last_backend = field.backend;
-        self.output_text.clear();
+        let vd = self.vd;
+        let id_a = self.id_a;
+        let grid = self.grid;
+        self.spawn_bg("Тепло (GPU Jacobi)", move || {
+            let (field, metrics) = engine::solve_steady_thermal(&device, vd, id_a, [grid.0, grid.1, grid.2])
+                .map_err(|e| e.to_string())?;
+            let mut metrics_map = BTreeMap::new();
+            metrics_map.extend(metrics);
+            let z_profile = field.values.clone();
+            let plots = vec![CurveResult {
+                kind: "temperature_z".into(),
+                label: "T(z) по оси толщины".into(),
+                x_name: "z [точка]".into(),
+                y_name: "T [K]".into(),
+                x: (0..z_profile.len()).map(|i| i as f64).collect(),
+                y: z_profile,
+            }];
+            let lab_fields =
+                LabFieldVolume::from_result("thermal", "Температура", "K", &field, false)
+                    .into_iter()
+                    .collect();
+            Ok(BgOutcome {
+                metrics: metrics_map,
+                plots,
+                lab_fields,
+                backend: field.backend,
+                output: String::new(),
+            })
+        });
         Ok(())
+    }
+
+    /// Запустить вычисление в фоновом потоке (UI продолжает отвечать).
+    fn spawn_bg(
+        &mut self,
+        label: &str,
+        job: impl FnOnce() -> Result<BgOutcome, String> + Send + 'static,
+    ) {
+        if self.bg_job.is_some() {
+            self.error = Some(
+                "Фоновый расчёт уже выполняется — дождитесь завершения.".into(),
+            );
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread_label = label.to_string();
+        let spawned = std::thread::Builder::new()
+            .name(format!("tspice-bg-{thread_label}"))
+            .spawn(move || {
+                let result = job();
+                let _ = tx.send(result);
+            });
+        match spawned {
+            Ok(_) => {
+                self.bg_job = Some(BgJob {
+                    label: thread_label,
+                    rx,
+                });
+                self.status = format!("⏳ фоновый расчёт «{label}»…");
+                self.error = None;
+            }
+            Err(e) => {
+                self.error = Some(format!("Не удалось запустить фоновый поток: {e}"));
+            }
+        }
+    }
+
+    /// Опросить фоновые расчёты и забрать готовые результаты (вызывается из update).
+    fn poll_bg(&mut self) {
+        let received = match &self.bg_job {
+            Some(job) => match job.rx.try_recv() {
+                Ok(Ok(outcome)) => Some(Ok((job.label.clone(), outcome))),
+                Ok(Err(e)) => Some(Err((job.label.clone(), e))),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err((
+                    job.label.clone(),
+                    "фоновый поток завершился аварийно".into(),
+                ))),
+            },
+            None => None,
+        };
+        if let Some(result) = received {
+            self.bg_job = None;
+            match result {
+                Ok((label, outcome)) => {
+                    if !outcome.metrics.is_empty() {
+                        self.metrics = outcome.metrics;
+                    }
+                    if !outcome.plots.is_empty() {
+                        self.plots = outcome.plots;
+                    }
+                    if !outcome.lab_fields.is_empty() {
+                        self.lab_fields = outcome.lab_fields;
+                        self.lab_field_index = 0;
+                    }
+                    self.last_backend = outcome.backend.clone();
+                    if !outcome.output.is_empty() {
+                        self.output_text = outcome.output;
+                    }
+                    if outcome.yield_mc.is_some() {
+                        self.yield_mc = outcome.yield_mc;
+                    }
+                    if outcome.testcell_reports.is_some() {
+                        self.testcell_reports = outcome.testcell_reports;
+                    }
+                    self.status = format!("«{label}» завершён. Бэкенд: {}", outcome.backend);
+                    self.error = None;
+                }
+                Err((label, e)) => {
+                    self.error = Some(e.clone());
+                    self.status = format!("Ошибка «{label}»: {e}");
+                }
+            }
+        }
     }
 
     fn run_electric(&mut self) -> Result<(), String> {
@@ -1569,6 +1738,8 @@ impl TspiceWorkbenchApp {
                     &mut self.lab_field_index,
                     &mut self.lab_view,
                 );
+                ui.separator();
+                self.raytrace_ui(ui);
                 ui.separator();
                 if !self.metrics.is_empty() {
                     egui::CollapsingHeader::new("Метрики")
@@ -2363,6 +2534,8 @@ impl TspiceWorkbenchApp {
                 self.run_calc();
             }
         });
+        ui.separator();
+        self.yield_mc_ui(ui);
         ui.separator();
 
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -3171,11 +3344,29 @@ impl TspiceWorkbenchApp {
     // ------------------------------------------------------------------
 
     fn generate_lattice_action(&mut self) {
-        match generate_lattice_for_kind(self.lattice_kind, &self.lattice_params) {
+        // Выбор «0 — авто» берёт ячейку из геометрии прибора, иначе —
+        // модельную ячейку выбранного материала (crystal::cell).
+        let result = if self.cell_choice == 0 {
+            generate_lattice_for_kind(self.lattice_kind, &self.lattice_params)
+        } else {
+            let slug = CELL_MATERIALS
+                .get(self.cell_choice - 1)
+                .copied()
+                .unwrap_or("si");
+            match tspice_solver::cell::cell_for_material(slug) {
+                Some(spec) => generate_lattice_from_cell(&spec, &self.lattice_params),
+                None => {
+                    self.error = Some(format!("Нет кристаллической ячейки для материала {slug}"));
+                    return;
+                }
+            }
+        };
+        match result {
             Ok(snap) => {
                 let msg = format!(
-                    "Решётка {}: {} узлов, {} дефектов, backend: {}",
+                    "Решётка {} ({}): {} узлов, {} дефектов, backend: {}",
                     snap.device_kind,
+                    snap.structure,
                     snap.metrics.total_sites,
                     snap.metrics.defect_count,
                     snap.backend
@@ -3302,6 +3493,153 @@ impl TspiceWorkbenchApp {
         );
         self.defect_map = Some(map);
         self.error = None;
+    }
+
+    /// Сохранить отчёт по дефектам в SQLite (таблица defect_reports).
+    fn save_defect_report_action(&mut self) {
+        let Some(report) = &self.defect_report else {
+            self.error = Some("Сначала рассчитайте дефекты".into());
+            return;
+        };
+        let Some(store) = &self.store else {
+            self.error = Some("БД не открыта".into());
+            return;
+        };
+        let params_json = serde_json::to_value(&self.defect_params).unwrap_or_default();
+        let report_json = serde_json::to_value(report).unwrap_or_default();
+        match store.save_defect_report(
+            &self.defect_kind.as_str().to_string(),
+            &params_json,
+            &report_json,
+        ) {
+            Ok(id) => {
+                self.status = format!("Отчёт по дефектам сохранён в SQLite (id {id})");
+                self.error = None;
+            }
+            Err(e) => {
+                self.error = Some(e.to_string());
+                self.status = "Ошибка записи в SQLite".into();
+            }
+        }
+    }
+
+    /// Монте-Карло: dies_per_kind кристаллов для всех семейств на всех подложках.
+    fn run_yield_mc_action(&mut self) {
+        let dies = self.yield_mc_dies.max(1000.0) as usize;
+        let config = YieldMcConfig {
+            dies_per_kind: dies,
+            ..YieldMcConfig::default()
+        };
+        let kinds: Vec<DeviceKind> = DeviceKind::ALL.to_vec();
+        self.spawn_bg("Монте-Карло выхода годных", move || {
+            let summary = simulate_yield_monte_carlo(&kinds, &default_substrate_specs(), &config);
+            let status = format!(
+                "Монте-Карло: {} приборов × {} подложек за {} мс",
+                summary.dies_per_kind,
+                summary.kinds.first().map(|k| k.substrates.len()).unwrap_or(0),
+                summary.elapsed_ms
+            );
+            Ok(BgOutcome {
+                metrics: BTreeMap::new(),
+                plots: Vec::new(),
+                lab_fields: Vec::new(),
+                backend: summary.backend.clone(),
+                output: status,
+                // summary переносится через boxing в поле результата
+                ..Default::default()
+            })
+            .map(|mut o| {
+                o.yield_mc = Some(summary);
+                o
+            })
+        });
+    }
+
+    /// Трассировка лучей выбранного непрерывного поля (прямая/обратная).
+    fn run_raytrace_action(&mut self) {
+        if self.lab_fields.is_empty() {
+            self.error = Some("Нет полей для трассировки — выполните расчёт".into());
+            return;
+        }
+        let index = self.lab_field_index.min(self.lab_fields.len() - 1);
+        let volume = &self.lab_fields[index];
+        let dims = volume.shape;
+        let values = &volume.values;
+        if dims.iter().any(|&d| d < 2) || values.len() != dims[0] * dims[1] * dims[2] {
+            self.error = Some("Объём поля слишком мал для трассировки".into());
+            return;
+        }
+        let f32_values: Vec<f32> = values.iter().map(|&v| v as f32).collect();
+        let max_v = f32_values.iter().cloned().fold(0.0f32, f32::max);
+        // Источники для прямой трассировки — точки максимума поля.
+        let mut sources: Vec<[f32; 4]> = Vec::new();
+        if self.rt_forward {
+            let mut idx: Vec<usize> = (0..f32_values.len()).collect();
+            idx.sort_by(|&a, &b| f32_values[b].partial_cmp(&f32_values[a]).unwrap());
+            for &i in idx.iter().take(24) {
+                let x = i / (dims[1] * dims[2]);
+                let y = (i / dims[2]) % dims[1];
+                let z = i % dims[2];
+                sources.push([
+                    x as f32 / (dims[0] - 1) as f32,
+                    y as f32 / (dims[1] - 1) as f32,
+                    z as f32 / (dims[2] - 1) as f32,
+                    1.0,
+                ]);
+            }
+        }
+        let params = RayTraceParams {
+            width: self.rt_resolution,
+            height: self.rt_resolution * 3 / 4,
+            mode: if self.rt_forward {
+                TraceMode::Forward
+            } else {
+                TraceMode::Backward
+            },
+            steps: self.rt_steps as u32,
+            exposure: self.rt_exposure,
+            value_min: volume.min_display as f32,
+            value_max: max_v,
+            ..Default::default()
+        };
+        let shape = [dims[0], dims[1], dims[2]];
+        let image = render_field(&f32_values, shape, &sources, &params);
+        self.status = format!(
+            "Трассировка лучей ({}): {}×{}, бекенд: {}",
+            if self.rt_forward { "прямая" } else { "обратная" },
+            image.width,
+            image.height,
+            image.backend
+        );
+        self.raytrace_image = Some(image);
+        self.error = None;
+    }
+
+    /// Радифизические испытания набора тестовых ячеек (в фоновом потоке).
+    fn run_testcells_action(&mut self) {
+        let presets = TestCell::preset_all();
+        if self.testcell_selected.len() != presets.len() {
+            self.testcell_selected = vec![true; presets.len()];
+        }
+        let picked: Vec<TestCell> = presets
+            .into_iter()
+            .zip(self.testcell_selected.iter().copied())
+            .filter(|(_, sel)| *sel)
+            .map(|(c, _)| c)
+            .collect();
+        if picked.is_empty() {
+            self.error = Some("Выберите хотя бы одну тестовую ячейку".into());
+            return;
+        }
+        let config = self.testcell_config.clone();
+        self.spawn_bg("Радифизические испытания", move || {
+            let reports = run_cell_set(&picked, &config).map_err(|e| e.to_string())?;
+            Ok(BgOutcome {
+                backend: "PHY: Forming → ISPP → RZ Soft-Read → Endurance → Retention".into(),
+                testcell_reports: Some(reports),
+                ..Default::default()
+            })
+        });
     }
 
     fn system_scan_action(&mut self) {
@@ -4402,6 +4740,32 @@ impl TspiceWorkbenchApp {
                     let geometry = geometry_for_kind(self.lattice_kind);
                     geometry_preview_ui(ui, &geometry);
                     ui.separator();
+                    ui.label("Тип кристаллической ячейки");
+                    egui::ComboBox::from_id_source("cell_kind_combo")
+                        .selected_text(if self.cell_choice == 0 {
+                            "Авто (из геометрии прибора)".to_string()
+                        } else {
+                            CELL_MATERIALS
+                                .get(self.cell_choice - 1)
+                                .map(|s| format!("Материал: {s}"))
+                                .unwrap_or_else(|| "Авто".into())
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.cell_choice,
+                                0,
+                                "Авто (из геометрии прибора)",
+                            );
+                            for (i, slug) in CELL_MATERIALS.iter().enumerate() {
+                                ui.selectable_value(
+                                    &mut self.cell_choice,
+                                    i + 1,
+                                    format!("Материал: {slug}"),
+                                );
+                            }
+                        });
+                    ui.small("Для материала ячейка берётся из каталога структур Браве: алмазная, сфалерит, вюрцит, флюорит, рутил, каменная соль и др.");
+                    ui.separator();
                     ui.label("Параметры решётки");
                     egui::Grid::new("lattice_params_grid")
                         .num_columns(2)
@@ -4603,6 +4967,7 @@ impl TspiceWorkbenchApp {
         let mut do_calc = false;
         let mut do_map = false;
         let mut do_map_from_lattice = false;
+        let mut do_save_db = false;
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(380.0);
@@ -4694,6 +5059,9 @@ impl TspiceWorkbenchApp {
                     if ui.button("Рассчитать дефекты").clicked() {
                         do_calc = true;
                     }
+                    if ui.button("💾 отчёт в SQLite").clicked() {
+                        do_save_db = true;
+                    }
                     ui.separator();
                     ui.label("Пространственная карта дефектов");
                     egui::Grid::new("defect_map_grid")
@@ -4750,6 +5118,9 @@ impl TspiceWorkbenchApp {
         });
         if do_calc {
             self.calculate_defects_action();
+        }
+        if do_save_db {
+            self.save_defect_report_action();
         }
         if do_map {
             self.compute_defect_map_action();
@@ -4842,6 +5213,312 @@ impl TspiceWorkbenchApp {
         }
     }
 
+    /// Трассировка лучей непрерывного поля: настройки и отрисовка изображения.
+    fn raytrace_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Трассировка лучей (непрерывные поля)");
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.rt_forward, "Прямая (от источников)");
+            ui.label("Шаги:");
+            ui.add(egui::Slider::new(&mut self.rt_steps, 32.0..=256.0));
+            ui.label("Экспозиция:");
+            ui.add(egui::Slider::new(&mut self.rt_exposure, 0.3..=4.0));
+            ui.label("Разрешение:");
+            egui::ComboBox::from_id_source("rt_resolution")
+                .selected_text(format!("{}", self.rt_resolution))
+                .show_ui(ui, |ui| {
+                    for r in [160usize, 240, 320, 480] {
+                        ui.selectable_value(&mut self.rt_resolution, r, format!("{r}"));
+                    }
+                });
+            if ui.button("🔍 Трассировать").clicked() {
+                self.run_raytrace_action();
+            }
+        });
+        if self.lab_fields.is_empty() {
+            ui.small("Выполните расчёт поля — изображение строится трассировкой лучей через трилинейно интерполированный объём.");
+            return;
+        }
+        if let Some(img) = &self.raytrace_image {
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [img.width, img.height],
+                &img.rgba,
+            );
+            let handle = ui
+                .ctx()
+                .load_texture("raytrace_field", image, egui::TextureOptions::LINEAR);
+            ui.add(
+                egui::Image::new(egui::ImageSource::Texture(&handle))
+                    .max_width(640.0)
+                    .max_height(480.0),
+            );
+            ui.small(format!("Бекенд: {}", img.backend));
+        }
+    }
+
+    /// Монте-Карло выхода годных: 10⁶ приборов каждого семейства на подложках.
+    fn yield_mc_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Монте-Карло: распределение выхода годных");
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Кристаллов на семейство:");
+            ui.add(
+                egui::DragValue::new(&mut self.yield_mc_dies)
+                    .speed(100_000.0)
+                    .clamp_range(1_000.0..=5_000_000.0),
+            );
+            if ui.button("🎲 Прогон (фоновый поток)").clicked() {
+                self.run_yield_mc_action();
+            }
+            if self.bg_job.is_some() {
+                ui.label(RichText::new("⏳ фоновый расчёт…").color(egui::Color32::YELLOW));
+            }
+        });
+        let Some(summary) = &self.yield_mc else {
+            ui.small("Прогон моделирует логнормальный межпластинный разброс плотности killer-дефектов и пуассоновское распределение их числа по кристаллам.");
+            return;
+        };
+        ui.label(format!(
+            "Симулировано кристаллов: {} · {} · {} мс",
+            summary.total_simulated, summary.backend, summary.elapsed_ms
+        ));
+        for (kind_idx, kind) in summary.kinds.iter().enumerate() {
+            egui::CollapsingHeader::new(format!("📞 {}", kind.device_label))
+                .default_open(kind_idx == 0)
+                .show(ui, |ui| {
+                    for substrate in &kind.substrates {
+                        ui.add(
+                            egui::ProgressBar::new(substrate.yield_frac as f32)
+                                .text(format!(
+                                    "{}: выход {:.2}% (брак {} из {})",
+                                    substrate.substrate_label,
+                                    substrate.yield_frac * 100.0,
+                                    substrate.failed,
+                                    substrate.dies
+                                ))
+                                .desired_width(560.0),
+                        );
+                    }
+                    // Гистограмма числа killer-дефектов на кристалл (первая подложка).
+                    let hist = &kind.substrates[0].killer_histogram;
+                    let max_bin = hist.iter().cloned().fold(1u64, u64::max) as f32;
+                    ui.label(RichText::new(format!(
+                        "Гистограмма killer-дефектов на кристалл ({}):",
+                        kind.substrates[0].substrate_label
+                    )).small());
+                    let height = 80.0;
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width().min(560.0), height),
+                        egui::Sense::hover(),
+                    );
+                    let painter = ui.painter_at(rect);
+                    let bins = hist.len();
+                    let bw = rect.width() / bins as f32;
+                    for (i, &count) in hist.iter().enumerate() {
+                        if count == 0 {
+                            continue;
+                        }
+                        let h = (count as f32 / max_bin) * (height - 12.0);
+                        let x0 = rect.left() + i as f32 * bw;
+                        painter.rect_filled(
+                            egui::Rect::from_min_size(
+                                egui::pos2(x0 + 1.0, rect.bottom() - h),
+                                egui::vec2(bw - 2.0, h),
+                            ),
+                            2.0,
+                            heat_color(count as f32 / max_bin),
+                        );
+                    }
+                    painter.rect_filled(rect, 0.0, egui::Stroke::new(1.0, egui::Color32::GRAY).color);                });
+        }
+    }
+
+    /// Вкладка радифизических испытаний тестовых ячеек.
+    fn testcells_tab_ui(&mut self, ui: &mut egui::Ui) {
+        let mut do_run = false;
+        let mut do_save = false;
+        let presets = TestCell::preset_all();
+        if self.testcell_selected.len() != presets.len() {
+            self.testcell_selected = vec![true; presets.len()];
+        }
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(360.0);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.heading("Тест-ячейки и радифизические испытания");
+                    ui.small("Методика по memristor_controller: Forming → ISPP Write-Verify → RZ Soft-Read (LLR) → Endurance → Retention → I–V гистерезис → BCH(31,21).");
+                    ui.separator();
+                    ui.label("Конфигурация испытаний");
+                    egui::Grid::new("testcell_cfg_grid")
+                        .num_columns(2)
+                        .spacing(egui::vec2(8.0, 4.0))
+                        .show(ui, |ui| {
+                            ui.label("Импульсов ISPP (макс.)");
+                            ui.add(
+                                egui::DragValue::new(&mut self.testcell_config.ispp_max_pulses)
+                                    .clamp_range(1..=64),
+                            );
+                            ui.end_row();
+                            ui.label("Шаг ISPP [В]");
+                            ui.add(
+                                egui::DragValue::new(&mut self.testcell_config.ispp_step_v)
+                                    .speed(0.01),
+                            );
+                            ui.end_row();
+                            ui.label("Напряжение чтения [В]");
+                            ui.add(
+                                egui::DragValue::new(&mut self.testcell_config.v_read_v)
+                                    .speed(0.01),
+                            );
+                            ui.end_row();
+                            ui.label("Циклов endurance");
+                            ui.add(
+                                egui::DragValue::new(&mut self.testcell_config.endurance_cycles)
+                                    .speed(1000.0)
+                                    .clamp_range(100..=1_000_000),
+                            );
+                            ui.end_row();
+                            ui.label("Время retention [с]");
+                            ui.add(
+                                egui::DragValue::new(&mut self.testcell_config.retention_s)
+                                    .speed(100.0),
+                            );
+                            ui.end_row();
+                            ui.label("Температура [K]");
+                            ui.add(
+                                egui::DragValue::new(&mut self.testcell_config.temperature_k)
+                                    .speed(5.0),
+                            );
+                            ui.end_row();
+                            ui.label("Ток верификации [мкА]");
+                            ui.add(
+                                egui::DragValue::new(&mut self.testcell_config.verify_current_ua)
+                                    .speed(1.0),
+                            );
+                            ui.end_row();
+                        });
+                    ui.separator();
+                    ui.label("Набор тестовых ячеек");
+                    for (i, cell) in presets.iter().enumerate() {
+                        ui.checkbox(
+                            &mut self.testcell_selected[i],
+                            format!("{} — {}", cell.id, cell.label),
+                        );
+                    }
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("⚡ Провести испытания (фон. поток)").clicked() {
+                            do_run = true;
+                        }
+                        if self.bg_job.is_some() {
+                            ui.label(RichText::new("⏳ испытания…").color(egui::Color32::YELLOW));
+                        }
+                    });
+                    if ui.button("💾 сохранить прогоны в SQLite").clicked() {
+                        do_save = true;
+                    }
+                });
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.heading("Результаты испытаний");
+                    match &self.testcell_reports {
+                        Some(reports) => {
+                            for report in reports {
+                                let status = if report.passed { "✔ ПРОЙДЕНЫ" } else { "⛔ ЕСТЬ ОТКАЗЫ" };
+                                ui.heading(format!("{} — {}", report.cell_label, status));
+                                egui::Grid::new(format!("tc_grid_{}", report.cell_id))
+                                    .striped(true)
+                                    .show(ui, |ui| {
+                                        for (label, value) in [
+                                            ("Forming", format!("{} (V={:.2} В)", if report.formed { "да" } else {"нет"}, report.v_form_actual_v)),
+                                            ("ISPP импульсов", report.ispp_pulses_used.to_string()),
+                                            ("R_LRS [Ом]", format!("{:.0}", report.r_lrs_ohm)),
+                                            ("R_HRS [Ом]", format!("{:.0}", report.r_hrs_ohm)),
+                                            ("Окно HRS/LRS", format!("{:.0}×", report.window_ratio)),
+                                            ("Endurance до отказа", report.endurance_to_failure.to_string()),
+                                            ("Дрейф retention", format!("{:.3}", report.retention_drift)),
+                                            ("BER после BCH", format!("{:.2e}", report.ber_with_bch)),
+                                        ] {
+                                            ui.label(label);
+                                            ui.monospace(value);
+                                            ui.end_row();
+                                        }
+                                    });
+                                // I–V гистерезис
+                                let points_fwd: PlotPoints = report
+                                    .iv
+                                    .v_forward
+                                    .iter()
+                                    .zip(report.iv.i_forward_a.iter())
+                                    .map(|(&x, &y)| [x, y * 1e6])
+                                    .collect();
+                                let points_bwd: PlotPoints = report
+                                    .iv
+                                    .v_backward
+                                    .iter()
+                                    .zip(report.iv.i_backward_a.iter())
+                                    .map(|(&x, &y)| [x, y * 1e6])
+                                    .collect();
+                                Plot::new(format!("tc_iv_{}", report.cell_id))
+                                    .height(180.0)
+                                    .legend(Legend::default())
+                                    .show(ui, |plot_ui| {
+                                        plot_ui.line(
+                                            Line::new(points_fwd).name("I–V прямой ход (мкА)"),
+                                        );
+                                        plot_ui.line(
+                                            Line::new(points_bwd).name("I–V обратный ход (мкА)"),
+                                        );
+                                    });
+                                for stage in &report.stages {
+                                    let mark = if stage.passed { "✔" } else { "⛔" };
+                                    ui.label(RichText::new(format!(
+                                        "{mark} {}: {}",
+                                        stage.name,
+                                        stage.metrics_json
+                                    ))
+                                    .small());
+                                }
+                                ui.separator();
+                            }
+                        }
+                        None => {
+                            ui.label("Испытания ещё не проводились. Выберите ячейки и запустите прогон.");
+                        }
+                    }
+                });
+            });
+        });
+        if do_run {
+            self.run_testcells_action();
+        }
+        if do_save {
+            self.save_testcell_runs_action();
+        }
+    }
+
+    /// Сохранить прогоны испытаний в SQLite (таблица test_cell_runs).
+    fn save_testcell_runs_action(&mut self) {
+        let Some(store) = &self.store else {
+            self.error = Some("БД не открыта".into());
+            return;
+        };
+        let Some(reports) = &self.testcell_reports else {
+            self.error = Some("Сначала проведите испытания".into());
+            return;
+        };
+        let config_json = serde_json::to_value(&self.testcell_config).unwrap_or_default();
+        let mut saved = 0usize;
+        for report in reports {
+            let report_json = serde_json::to_value(report).unwrap_or_default();
+            if store.save_test_cell_run(&config_json, &report_json).is_ok() {
+                saved += 1;
+            }
+        }
+        self.status = format!("Прогонов сохранено в SQLite: {saved}");
+        self.error = None;
+    }
+
     fn tab_bar_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             for (tab, label) in [
@@ -4859,6 +5536,7 @@ impl TspiceWorkbenchApp {
                 (Tab::Defects, "Дефекты"),
                 (Tab::SystemScan, "Сканер ПК"),
                 (Tab::Neural, "Нейросети (Rust)"),
+                (Tab::TestCells, "Тест-ячейки"),
             ] {
                 ui.selectable_value(&mut self.tab, tab, label);
             }
@@ -6145,6 +6823,8 @@ fn num_field(ui: &mut egui::Ui, label: &str, value: &mut f64) {
 
 impl eframe::App for TspiceWorkbenchApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Фоновые расчёты: забираем готовые результаты до отрисовки.
+        self.poll_bg();
         let running = self
             .jobs
             .iter()
@@ -6156,8 +6836,8 @@ impl eframe::App for TspiceWorkbenchApp {
             self.refresh_all();
             self.last_refresh = now;
         }
-        if running {
-            ctx.request_repaint_after(Duration::from_millis(300));
+        if running || self.bg_job.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(120));
         }
 
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
@@ -6199,6 +6879,7 @@ impl eframe::App for TspiceWorkbenchApp {
             Tab::Defects => self.defects_tab_ui(ui),
             Tab::SystemScan => self.system_scan_tab_ui(ui),
             Tab::Neural => self.neural_tab_ui(ui),
+            Tab::TestCells => self.testcells_tab_ui(ui),
         });
     }
 }

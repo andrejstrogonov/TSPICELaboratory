@@ -245,6 +245,96 @@ pub fn generate_lattice(
         }
     }
 
+    build_snapshot(
+        geometry.kind.clone(),
+        geometry.lattice.material.clone(),
+        geometry.lattice.structure.clone(),
+        a_nm,
+        [nx, ny, nz],
+        coords,
+        params,
+    )
+}
+
+/// Сгенерировать снимок решётки по произвольной кристаллической ячейке
+/// (см. `crystal::cell`): векторы Браве + дробный базис.
+pub fn generate_lattice_from_cell(
+    spec: &super::cell::CellSpec,
+    params: &LatticeParams,
+) -> Result<LatticeSnapshot, DomainError> {
+    if spec.a_angstrom <= 0.0 || spec.b_angstrom <= 0.0 || spec.c_angstrom <= 0.0 {
+        return Err(DomainError::Validation(
+            "lattice: постоянные ячейки должны быть > 0 Å".into(),
+        ));
+    }
+    if !(0.0..=180.0).contains(&spec.gamma_deg) {
+        return Err(DomainError::Validation(
+            "lattice: угол γ ячейки должен быть в диапазоне 0..180°".into(),
+        ));
+    }
+    let basis = if spec.basis.is_empty() {
+        vec![[0.0, 0.0, 0.0]]
+    } else {
+        spec.basis.clone()
+    };
+    let nx = params.repeats[0].max(1);
+    let ny = params.repeats[1].max(1);
+    let nz = params.repeats[2].max(1);
+    let total = nx
+        .checked_mul(ny)
+        .and_then(|v| v.checked_mul(nz))
+        .and_then(|v| v.checked_mul(basis.len()))
+        .ok_or_else(|| DomainError::Validation("lattice: переполнение размеров".into()))?;
+    if total == 0 || total > MAX_LATTICE_SITES {
+        return Err(DomainError::Validation(format!(
+            "lattice: {} узлов выходит за допустимый диапазон 1..={}",
+            total, MAX_LATTICE_SITES
+        )));
+    }
+    let [v1, v2, v3] = spec.lattice_vectors_nm();
+    let mut coords = Vec::with_capacity(total);
+    for ix in 0..nx {
+        for iy in 0..ny {
+            for iz in 0..nz {
+                for b in &basis {
+                    let fx = (ix as f64) + b[0];
+                    let fy = (iy as f64) + b[1];
+                    let fz = (iz as f64) + b[2];
+                    coords.push([
+                        (fx * v1[0] + fy * v2[0] + fz * v3[0]) as f32,
+                        (fx * v1[1] + fy * v2[1] + fz * v3[1]) as f32,
+                        (fx * v1[2] + fy * v2[2] + fz * v3[2]) as f32,
+                    ]);
+                }
+            }
+        }
+    }
+    build_snapshot(
+        format!("material:{}", spec.material),
+        spec.material.clone(),
+        spec.kind.id().to_string(),
+        spec.a_angstrom * 0.1,
+        [nx, ny, nz],
+        coords,
+        params,
+    )
+}
+
+/// Общая сборка снимка: дефекты, поля (GPU/CPU) и метрики по готовым координатам.
+#[allow(clippy::too_many_arguments)]
+fn build_snapshot(
+    device_kind: String,
+    material: String,
+    structure: String,
+    a_nm: f64,
+    repeats: [usize; 3],
+    coords: Vec<[f32; 3]>,
+    params: &LatticeParams,
+) -> Result<LatticeSnapshot, DomainError> {
+    let total = coords.len();
+    let nx = repeats[0];
+    let ny = repeats[1];
+    let nz = repeats[2];
     let mut site_type = vec![0i32; total];
     let mut defects = Vec::new();
     let defect_count = ((total as f64) * params.defect_density.clamp(0.0, 0.35)).round() as usize;
@@ -308,9 +398,9 @@ pub fn generate_lattice(
     }
 
     let mut snapshot = LatticeSnapshot {
-        device_kind: geometry.kind.clone(),
-        material: geometry.lattice.material.clone(),
-        structure: geometry.lattice.structure.clone(),
+        device_kind,
+        material,
+        structure,
         a_nm,
         repeats: [nx, ny, nz],
         temperature_k: params.temperature_k,

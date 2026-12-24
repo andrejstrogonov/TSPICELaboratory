@@ -846,6 +846,8 @@ const WG_TCAD_JACOBIAN_FD_F32: &str = include_str!("../../shaders/tcad_jacobian_
 const WG_TCAD_NORM_INF_F32: &str = include_str!("../../shaders/tcad_norm_inf.wgsl");
 const WG_TCAD_NEWTON_UPDATE_F32: &str = include_str!("../../shaders/tcad_newton_update.wgsl");
 const WG_TCAD_MIXED_MODE_KCL_F32: &str = include_str!("../../shaders/tcad_mixed_mode_kcl.wgsl");
+const WG_HEAT_JACOBI_F32: &str = include_str!("../../shaders/heat_jacobi.wgsl");
+const WG_FIELD_RAYTRACE_F32: &str = include_str!("../../shaders/field_raytrace.wgsl");
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GpuAdapterInfo {
@@ -3316,6 +3318,406 @@ impl GpuRuntime {
             .map(|value| f64::from(value.max(0.0)))
             .collect())
     }
+
+    /// Стационарное уравнение теплопроводности: взвешенный Jacobi на GPU.
+    ///
+    /// `q` — объёмное тепловыделение [Вт/м³] на узел регулярной сетки
+    /// (x-мажорная индексация `(x*ny + y)*nz + z`). Границы: Дирихле
+    /// `t_amb` на нижней плоскости подложки (z = nz-1), адиабатические
+    /// (Neumann) на остальных. Возвращает температуру [К] и число итераций.
+    pub fn heat_jacobi_f32(
+        &self,
+        q: &[f32],
+        dims: [usize; 3],
+        alpha: [f32; 3],
+        t_ambient_k: f32,
+        iterations: usize,
+    ) -> Result<Vec<f32>, String> {
+        let [nx, ny, nz] = dims;
+        if nx < 2 || ny < 2 || nz < 2 {
+            return Err("Сетка теплового Jacobi требует >= 2 узлов по каждой оси".into());
+        }
+        let total = nx
+            .checked_mul(ny)
+            .and_then(|v| v.checked_mul(nz))
+            .ok_or_else(|| "Переполнение размеров сетки".to_string())?;
+        if total != q.len() {
+            return Err(format!("Размер q ({}) не совпадает с сеткой ({total})", q.len()));
+        }
+        let s = 2.0 * (alpha[0] + alpha[1] + alpha[2]);
+        if !s.is_finite() || s <= 0.0 {
+            return Err("Некорректные коэффициенты теплопроводности".into());
+        }
+        let prm_u: Vec<u32> = vec![nx as u32, ny as u32, nz as u32];
+        let prm_f: Vec<f32> = vec![alpha[0], alpha[1], alpha[2], s, t_ambient_k];
+        let workgroups = ((total + 63) / 64) as u32;
+        let _guard = self.lock.lock().unwrap_or_else(|error| error.into_inner());
+        let q_buffer = self.storage_buffer("heat-jacobi-q", bytemuck_slice(q));
+        let prm_u_buffer =
+            self.storage_buffer("heat-jacobi-prm-u", bytemuck_slice(&prm_u));
+        let prm_f_buffer =
+            self.storage_buffer("heat-jacobi-prm-f", bytemuck_slice(&prm_f));
+        let zero = vec![0u8; total * 4];
+        // Начальное приближение: T_amb во всех узлах.
+        let init: Vec<u8> = t_ambient_k
+            .to_le_bytes()
+            .iter()
+            .copied()
+            .cycle()
+            .take(total * 4)
+            .collect();
+        let buffer_a = self.create_buffer(
+            "heat-jacobi-a",
+            &init,
+            wgpu::BufferUsages::STORAGE,
+        );
+        let buffer_b = self.create_buffer(
+            "heat-jacobi-b",
+            &zero,
+            wgpu::BufferUsages::STORAGE,
+        );
+
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("heat-jacobi"),
+                source: wgpu::ShaderSource::Wgsl(WG_HEAT_JACOBI_F32.into()),
+            });
+        let layout = self
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("heat-jacobi-layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let pipeline_layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("heat-jacobi-pipeline-layout"),
+                bind_group_layouts: &[&layout],
+                push_constant_ranges: &[],
+            });
+        let pipeline = self
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("heat-jacobi-pipeline"),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: "main",
+            });
+        let make_group = |label: &'static str, source: &wgpu::Buffer, target: &wgpu::Buffer| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: source.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: target.as_entire_binding(),
+                    },
+                ],
+            })
+        };
+        let forward_group = make_group("heat-jacobi-forward", &buffer_a, &buffer_b);
+        let reverse_group = make_group("heat-jacobi-reverse", &buffer_b, &buffer_a);
+        let iterations = iterations.max(1);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("heat-jacobi-encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("heat-jacobi-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipeline);
+            for iteration in 0..iterations {
+                pass.set_bind_group(
+                    0,
+                    if iteration % 2 == 0 {
+                        &forward_group
+                    } else {
+                        &reverse_group
+                    },
+                    &[],
+                );
+                pass.dispatch_workgroups(workgroups, 1, 1);
+            }
+        }
+        self.queue.submit(Some(encoder.finish()));
+        let final_buffer = if iterations % 2 == 0 {
+            &buffer_a
+        } else {
+            &buffer_b
+        };
+        let bytes = self.read_buffer_bytes(final_buffer, total * 4);
+        let out: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            .collect();
+        if out.iter().any(|value| !value.is_finite()) {
+            return Err("GPU heat Jacobi вернул не конечное поле".into());
+        }
+        let _ = prm_u_buffer;
+        let _ = prm_f_buffer;
+        let _ = q_buffer;
+        Ok(out)
+    }
+
+    /// Трассировка лучей непрерывного скалярного поля (прямая и обратная).
+    ///
+    /// `volume` — регулярная сетка значениями [value_min, value_max],
+    /// `dims` — её размеры (x-мajor), `sources` — точки-источники в
+    /// нормализованных координатах [0,1]³ с весом. Возвращает RGBA8.
+    pub fn field_raytrace_f32(
+        &self,
+        volume: &[f32],
+        dims: [u32; 3],
+        params: &crate::field_render::RayTraceParams,
+        sources: &[[f32; 4]],
+    ) -> Result<Vec<u8>, String> {
+        let total = (dims[0] as usize)
+            .checked_mul(dims[1] as usize)
+            .and_then(|v| v.checked_mul(dims[2] as usize))
+            .ok_or_else(|| "Переполнение размеров объёма".to_string())?;
+        if total != volume.len() || total == 0 {
+            return Err(format!(
+                "Размер объёма ({}) не совпадает с dims ({total})",
+                volume.len()
+            ));
+        }
+        let (width, height) = (params.width.max(1), params.height.max(1));
+        let mode = match params.mode {
+            crate::field_render::TraceMode::Backward => 0u32,
+            crate::field_render::TraceMode::Forward => 1u32,
+        };
+        let (right, up, fwd) = params.camera_basis();
+        let (bmin, bmax) = (
+            [0.0f32; 3],
+            [
+                (dims[0].max(2) - 1) as f32,
+                (dims[1].max(2) - 1) as f32,
+                (dims[2].max(2) - 1) as f32,
+            ],
+        );
+        let mut prm_f: Vec<f32> = Vec::with_capacity(24);
+        prm_f.extend_from_slice(&params.cam_pos);
+        prm_f.extend_from_slice(&right);
+        prm_f.extend_from_slice(&up);
+        prm_f.extend_from_slice(&fwd);
+        prm_f.push(params.fov_scale());
+        prm_f.push(params.value_min);
+        prm_f.push(params.value_max);
+        prm_f.push(params.exposure);
+        prm_f.extend_from_slice(&bmin);
+        prm_f.extend_from_slice(&bmax);
+        prm_f.push(params.absorption);
+        prm_f.push(1.0f32 / params.steps.max(8) as f32);
+        let prm_u: Vec<u32> = vec![
+            dims[0],
+            dims[1],
+            dims[2],
+            width as u32,
+            height as u32,
+            params.steps.max(8),
+            mode,
+            sources.len().max(1) as u32,
+        ];
+        let _guard = self.lock.lock().unwrap_or_else(|error| error.into_inner());
+        let volume_buffer = self.storage_buffer("raytrace-volume", bytemuck_slice(volume));
+        let prm_u_buffer = self.storage_buffer("raytrace-prm-u", bytemuck_slice(&prm_u));
+        let prm_f_buffer = self.storage_buffer("raytrace-prm-f", bytemuck_slice(&prm_f));
+        let out_bytes = width * height * 4;
+        let out_buffer = self.create_buffer(
+            "raytrace-out",
+            &vec![0u8; out_bytes],
+            wgpu::BufferUsages::STORAGE,
+        );
+
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("field-raytrace"),
+                source: wgpu::ShaderSource::Wgsl(WG_FIELD_RAYTRACE_F32.into()),
+            });
+        let make_layout = |label: &str,
+                           entries: &[wgpu::BindGroupLayoutEntry]|
+         -> wgpu::BindGroupLayout {
+            self.device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some(label),
+                    entries,
+                })
+        };
+        let storage = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            binding,
+            count: None,
+        };
+        let layout0 = make_layout(
+            "raytrace-layout0",
+            &[storage(0, true), storage(1, false), storage(2, true), storage(3, true)],
+        );
+        let group0 = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("raytrace-group0"),
+            layout: &layout0,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: volume_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: out_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: prm_u_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: prm_f_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        let pipeline_layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("raytrace-pipeline-layout"),
+                bind_group_layouts: &[&layout0],
+                push_constant_ranges: &[],
+            });
+        let is_forward = mode == 1;
+        let backward_pipeline = self
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("raytrace-backward-pipeline"),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: "main_backward",
+            });
+        // Ресурсы прямой трассировки должны жить дольше compute pass.
+        let (forward_pipeline, tonemap_pipeline, group1) = if is_forward {
+            let layout1 = make_layout(
+                "raytrace-layout1",
+                &[storage(0, true), storage(1, false)],
+            );
+            let pipeline_layout_fwd = self
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("raytrace-forward-pipeline-layout"),
+                    bind_group_layouts: &[&layout0, &layout1],
+                    push_constant_ranges: &[],
+                });
+            let sources_flat: Vec<f32> = sources
+                .iter()
+                .flat_map(|s| s.iter().copied())
+                .collect::<Vec<f32>>();
+            let sources_buffer =
+                self.storage_buffer("raytrace-sources", bytemuck_slice(&sources_flat));
+            let accum_buffer = self.create_buffer(
+                "raytrace-accum",
+                &vec![0u8; width * height * 4],
+                wgpu::BufferUsages::STORAGE,
+            );
+            let group1 = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("raytrace-group1"),
+                layout: &layout1,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: sources_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: accum_buffer.as_entire_binding(),
+                    },
+                ],
+            });
+            let forward_pipeline = self
+                .device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("raytrace-forward-pipeline"),
+                    layout: Some(&pipeline_layout_fwd),
+                    module: &module,
+                    entry_point: "main_forward",
+                });
+            let tonemap_pipeline = self
+                .device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("raytrace-tonemap-pipeline"),
+                    layout: Some(&pipeline_layout_fwd),
+                    module: &module,
+                    entry_point: "main_tonemap",
+                });
+            (
+                Some(forward_pipeline),
+                Some(tonemap_pipeline),
+                Some(group1),
+            )
+        } else {
+            (None, None, None)
+        };
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("raytrace-encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("raytrace-pass"),
+                timestamp_writes: None,
+            });
+            if let (Some(forward_pipeline), Some(tonemap_pipeline), Some(group1)) =
+                (&forward_pipeline, &tonemap_pipeline, &group1)
+            {
+                // Прямая трассировка: сплэттинг источников, затем тонмаппинг.
+                pass.set_pipeline(forward_pipeline);
+                pass.set_bind_group(0, &group0, &[]);
+                pass.set_bind_group(1, group1, &[]);
+                pass.dispatch_workgroups(((sources.len().max(1) as u32) + 63) / 64, 1, 1);
+                pass.set_pipeline(tonemap_pipeline);
+                pass.set_bind_group(0, &group0, &[]);
+                pass.dispatch_workgroups(((width * height) as u32 + 63) / 64, 1, 1);
+            } else {
+                pass.set_pipeline(&backward_pipeline);
+                pass.set_bind_group(0, &group0, &[]);
+                pass.dispatch_workgroups((width as u32 + 7) / 8, (height as u32 + 7) / 8, 1);
+            }
+        }
+        self.queue.submit(Some(encoder.finish()));
+        let bytes = self.read_buffer_bytes(&out_buffer, out_bytes);
+        Ok(bytes)
+    }
 }
 
 fn estimate_vram_bytes(info: &wgpu::AdapterInfo, adapter: &wgpu::Adapter) -> u64 {
@@ -3466,6 +3868,31 @@ mod tests {
     fn gpu_status_never_panics() {
         let status = GpuRuntime::status_json();
         assert!(status.get("available").is_some());
+    }
+
+    #[test]
+    fn gpu_raytrace_renders_hot_volume() {
+        let Some(gpu) = GpuRuntime::global() else {
+            return;
+        };
+        let dims = [8u32, 8, 8];
+        let total = (dims[0] * dims[1] * dims[2]) as usize;
+        let volume: Vec<f32> = (0..total)
+            .map(|i| {
+                let z = (i % 8) as f32 / 7.0;
+                z
+            })
+            .collect();
+        let params = crate::field_render::RayTraceParams {
+            width: 64,
+            height: 48,
+            ..Default::default()
+        };
+        let image = gpu
+            .field_raytrace_f32(&volume, dims, &params, &[])
+            .expect("backward raytrace");
+        assert_eq!(image.len(), 64 * 48 * 4);
+        assert!(image.chunks(4).any(|c| c[0] > 0 || c[1] > 0 || c[2] > 0));
     }
 
     #[test]
