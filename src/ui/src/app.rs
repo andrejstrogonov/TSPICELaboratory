@@ -76,7 +76,14 @@ use volume_view::VolumeGpu;
 #[cfg(not(feature = "gpu-volume"))]
 type VolumeGpu = ();
 
-const DEFAULT_DB_PATH: &str = "data/tspice_lab.sqlite";
+/// Путь к БД технологического контура по умолчанию: записываемый
+/// каталог данных (см. `tech::data_root`), а не каталог установки.
+fn default_db_path() -> String {
+    tech::data_root()
+        .join("tspice_lab.sqlite")
+        .to_string_lossy()
+        .into_owned()
+}
 
 /// Материалы с модельными кристаллическими ячейками (для выпадающего списка).
 const CELL_MATERIALS: [&str; 29] = [
@@ -720,7 +727,7 @@ impl Default for TspiceWorkbenchApp {
             error: None,
             last_backend: "—".into(),
             tab: Tab::Lab,
-            db_path: DEFAULT_DB_PATH.into(),
+            db_path: default_db_path(),
             store: None,
             operations: Vec::new(),
             routes: Vec::new(),

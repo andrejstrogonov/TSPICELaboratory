@@ -6361,6 +6361,7 @@ dependencies = [
 name = "tspice_tech"
 version = "0.1.0"
 dependencies = [
+ "dirs",
  "rusqlite",
  "serde",
  "serde_json",

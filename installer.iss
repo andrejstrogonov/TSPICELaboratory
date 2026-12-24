@@ -1,9 +1,12 @@
 ; --- Определение основных констант приложения ---
-#define MyAppName "TSPiceLaboratory"
-#define MyAppVersion "1.0.0"
-#define MyAppPublisher "TSPiceLaboratory Team"
+; Нативное GUI-приложение (Rust + egui/eframe). Сборка инсталлятора:
+;   1) cargo build --release
+;   2) ISCC.exe installer.iss
+#define MyAppName "TSPICE Laboratory"
+#define MyAppVersion "0.1.0"
+#define MyAppPublisher "TSPICE Laboratory Team"
 #define MyAppURL "https://github.com"
-#define MyAppExeName "TSPiceLaboratory.exe"
+#define MyAppExeName "tspice_laboratory.exe"
 
 [Setup]
 ; Уникальный идентификатор приложения (сгенерируйте новый в IDE Inno Setup: Tools -> Generate GUID)
@@ -18,15 +21,22 @@ DefaultDirName={autopf}\{#MyAppName}
 DisableDirPage=no
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
+; Можно установить и без прав администратора (тогда {autopf} = %LocalAppData%\Programs)
+PrivilegesRequiredOverridesAllowed=dialog
+; {localappdata} используется осознанно (типичный сценарий — установка самим
+; пользователем); приложение само создаёт свои данные в %LocalAppData%,
+; если каталог установки недоступен на запись.
+UsedUserAreasWarning=no
 ; Папка для сохранения готового инсталлятора
 OutputDir=.\dist_installer
-OutputBaseFilename=TSPiceLaboratory_Setup
+OutputBaseFilename=TSPICE_Laboratory_Setup_{#MyAppVersion}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
-; Требуется 64-битный режим, так как PyTorch и CUDA строго 64-битные
-ArchitecturesAllowed=x64
-ArchitecturesInstallIn64BitMode=x64
+; Нативное ядро и wgpu/glow — строго 64-битные
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+UninstallDisplayIcon={app}\{#MyAppExeName}
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -36,35 +46,23 @@ Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-; Главный исполняемый файл (собранный через PyInstaller или аналоги)
-Source: ".\dist\TSPiceLaboratory\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
-; Все сопутствующие бинарники, библиотеки сборки (включая PyQt6, PyTorch, DLL-ки CUDA)
-Source: ".\dist\TSPiceLaboratory\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-; Исходная пустая база данных SQLite, если она поставляется предсозданной (не перезаписываем при обновлении!)
-Source: ".\backend\db.sqlite3"; DestDir: "{localappdata}\{#MyAppName}"; Flags: encountersonsystem ignoreversion uninsneveruninstall
+; Главный исполняемый файл (cargo build --release). Все ресурсы (геометрии,
+; шрифты, WGSL-шейдеры, seed-скрипты БД) встроены в бинарник через include_str!/include_bytes!,
+; поэтому дополнительных DLL и файлов не требуется.
+Source: ".\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+; Примеры измерений (IDVG/IDVD/CV) — только для чтения, как стартовые данные
+Source: ".\data\examples\*"; DestDir: "{app}\examples"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Dirs]
+; Рабочая папка приложения: здесь создаются БД (data\tspice_lab.sqlite)
+; и артефакты задач (data\artifacts). Каталог должен быть доступен на запись
+; обычному пользователю, поэтому Program Files не используется.
+Name: "{localappdata}\{#MyAppName}\data"
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
-Name: "{autodesktops}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{localappdata}\{#MyAppName}"
+Name: "{group}\{#MyAppName} (примеры измерений)"; Filename: "{app}\examples"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{localappdata}\{#MyAppName}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
-
-[Code]
-// Проверка наличия драйверов NVIDIA перед установкой (критично для PyTorch + CUDA 12.8)
-function InitializeSetup(): Boolean;
-var
-  ResultCode: Integer;
-begin
-  Result := True;
-  // Проверяем, существует ли системная утилита nvidia-smi
-  if not FileExists(ExpandConstant('{sys}\nvidia-smi.exe')) then
-  begin
-    if MsgBox('Внимание: На данном компьютере не обнаружена утилита управления NVIDIA CUDA (nvidia-smi.exe).' #13#10 #13#10 +
-              'Для работы TSPiceLaboratory требуются вычисления на GPU NVIDIA. Вы хотите продолжить установку?',
-              mbConfirmation, MB_YESNO) = IDNO then
-    begin
-      Result := False;
-    end;
-  end;
-end;
+Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{localappdata}\{#MyAppName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

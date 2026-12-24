@@ -36,9 +36,25 @@ impl JenkinsTrigger {
     }
 }
 
+/// Базовый каталог изменяемых данных приложения (БД, артефакты джоб).
+///
+/// Если в текущем каталоге можно создать `data/` (dev-запуск, портативный
+/// запуск), используется он. Иначе — `%LocalAppData%\TSPICE Laboratory\data`,
+/// поскольку каталог установки в Program Files недоступен на запись
+/// обычному пользователю.
+pub fn data_root() -> PathBuf {
+    let portable = PathBuf::from("data");
+    if std::fs::create_dir_all(&portable).is_ok() {
+        return portable;
+    }
+    dirs::data_local_dir()
+        .map(|dir| dir.join("TSPICE Laboratory").join("data"))
+        .unwrap_or(portable)
+}
+
 /// Каталог, куда складываются сгенерированные Verilog-A / SPICE / JSON файлы.
 pub fn job_files_dir() -> PathBuf {
-    PathBuf::from("data").join("artifacts")
+    data_root().join("artifacts")
 }
 
 fn base64(input: &[u8]) -> String {

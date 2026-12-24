@@ -34,7 +34,7 @@ pub use process::{
     simulate_wafer_with_materials, simulate_wafer_with_presets, thermal_budget_min_1000c,
     ElementProcessReport, ElementStepReport, ImplantSummary, WaferParams, WaferReport, ZoneMetrics,
 };
-pub use runner::{execute_job, job_files_dir, spawn_job, trigger_jenkins_build, JenkinsTrigger};
+pub use runner::{data_root, execute_job, job_files_dir, spawn_job, trigger_jenkins_build, JenkinsTrigger};
 pub use store::{
     DefectReportRow, MaterialCalibration, MaterialCalibrationProvider, TechStore, TestCellRunRow,
 };
