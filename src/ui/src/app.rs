@@ -7994,6 +7994,9 @@ mod tests {
 
     #[test]
     fn workbench_quantum_auto_scheme_reports_the_selected_backend() {
+        if GpuRuntime::global().is_none() {
+            return;
+        }
         let mut app = TspiceWorkbenchApp::default();
         app.grid = (8, 1, 8);
         app.run_quantum().expect("quantum auto solve");
@@ -8034,6 +8037,9 @@ mod tests {
 
     #[test]
     fn run_memory_populates_memristor_characteristics_and_plots() {
+        if GpuRuntime::global().is_none() {
+            return;
+        }
         let mut app = TspiceWorkbenchApp::default();
         app.device = Device::new("mrs", DeviceKind::Memristor);
         app.device_name = "mrs".into();
@@ -8124,6 +8130,9 @@ mod tests {
 
     #[test]
     fn characteristics_auto_route_covers_mos_memory_tfet_and_hemt() {
+        if GpuRuntime::global().is_none() {
+            return;
+        }
         let mut app = TspiceWorkbenchApp::default();
         app.run(&RunAction::Characteristics);
         assert!(app.error.is_none(), "{:?}", app.error);

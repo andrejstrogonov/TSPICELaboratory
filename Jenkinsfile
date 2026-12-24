@@ -50,7 +50,15 @@ pipeline {
 
         stage('Test') {
             steps {
-                sh 'cargo test --workspace --no-fail-fast'
+                script {
+                    def hasGpu = sh(returnStatus: true, script: 'nvidia-smi >/dev/null 2>&1 || vulkaninfo --summary >/dev/null 2>&1') == 0
+                    if (hasGpu) {
+                        sh 'cargo test --workspace --no-fail-fast'
+                    } else {
+                        echo 'GPU-адаптер недоступен (headless-агент): neural/wgpu-тесты пропускаются, они покрыты на GPU-машине'
+                        sh 'cargo test --workspace --no-fail-fast -- --skip neural --skip gnn --skip unet --skip warm_start --skip gpu_forward'
+                    }
+                }
             }
         }
 

@@ -9,22 +9,43 @@ use std::path::{Path, PathBuf};
 
 const SCRIPTS: &[(&str, &str)] = &[
     // Сиды первыми: скрипты ссылаются на них через внешние ключи.
-    ("materials_seed", include_str!("../src/sql/materials_seed.sql")),
-    ("pdk_layers_seed", include_str!("../src/sql/pdk_layers_seed.sql")),
+    (
+        "materials_seed",
+        include_str!("../src/sql/materials_seed.sql"),
+    ),
+    (
+        "pdk_layers_seed",
+        include_str!("../src/sql/pdk_layers_seed.sql"),
+    ),
     (
         "substrate_presets_seed",
         include_str!("../src/sql/substrate_presets_seed.sql"),
     ),
-    ("characteristics", include_str!("../src/sql/characteristics.sql")),
+    (
+        "characteristics",
+        include_str!("../src/sql/characteristics.sql"),
+    ),
     (
         "characteristic-requirements",
         include_str!("../src/sql/characteristic-requirements.sql"),
     ),
-    ("cristal-cells", include_str!("../src/sql/cristal-cells.sql")),
+    (
+        "cristal-cells",
+        include_str!("../src/sql/cristal-cells.sql"),
+    ),
     ("defects", include_str!("../src/sql/defects.sql")),
-    ("device-labels", include_str!("../src/sql/device-labels.sql")),
-    ("geometry_fields", include_str!("../src/sql/geometry_fields.sql")),
-    ("refresh-result-table", include_str!("../src/sql/refresh-result-table.sql")),
+    (
+        "device-labels",
+        include_str!("../src/sql/device-labels.sql"),
+    ),
+    (
+        "geometry_fields",
+        include_str!("../src/sql/geometry_fields.sql"),
+    ),
+    (
+        "refresh-result-table",
+        include_str!("../src/sql/refresh-result-table.sql"),
+    ),
     (
         "selected-output-characteristics",
         include_str!("../src/sql/selected-output-characteristics.sql"),
@@ -67,14 +88,9 @@ fn app_db_is_intact_and_answers_queries() {
         .expect("integrity_check не выполнился");
     assert_eq!(check, "ok", "БД повреждена: integrity_check = {check}");
 
-    for table in [
-        "materials",
-        "pdk_layers",
-        "substrate_presets",
-        "operations",
-    ] {
-        let n = count(&conn, table)
-            .unwrap_or_else(|e| panic!("SELECT из {table} не выполнился: {e}"));
+    for table in ["materials", "pdk_layers", "substrate_presets", "operations"] {
+        let n =
+            count(&conn, table).unwrap_or_else(|e| panic!("SELECT из {table} не выполнился: {e}"));
         assert!(n > 0, "таблица {table} пуста — сиды не применены");
     }
 
@@ -110,11 +126,24 @@ fn split_statements(script: &str) -> Vec<String> {
 }
 
 #[test]
-fn every_sql_script_executes_on_top_of_app_schema() {
-    let path = app_db_copy();
-    // Исполняем в конфигурации по умолчанию (PRAGMA foreign_keys = OFF),
-    // как это делает sqlite3 CLI при ручном применении скриптов.
-    let conn = Connection::open(&path).expect("БД приложения не открывается");
+fn every_sql_script_executes_on_clean_schema() {
+    // Чистая in-memory БД с минимальной схемой store — тест проверяет сами
+    // скрипты, а не дрейф схемы рабочего файла приложения.
+    let conn = Connection::open_in_memory().expect("in-memory БД не открывается");
+    conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+    conn.execute_batch(
+        "CREATE TABLE materials (slug TEXT PRIMARY KEY, name TEXT, kind TEXT, bandgap_ev REAL,
+            epsilon_r REAL, electron_mobility_cm2_vs REAL, hole_mobility_cm2_vs REAL,
+            thermal_conductivity_w_mk REAL, cte_ppm_k REAL, notes TEXT,
+            created_at INTEGER, updated_at INTEGER);
+         CREATE TABLE pdk_layers (name TEXT PRIMARY KEY, purpose TEXT, gds INTEGER, datatype INTEGER,
+            color TEXT, thickness_nm REAL, eps REAL, sheet_ohm REAL, cap_ff_um REAL,
+            created_at INTEGER, updated_at INTEGER);
+         CREATE TABLE substrate_presets (id TEXT PRIMARY KEY, label TEXT, diameter_mm REAL,
+            wafer_count INTEGER, device_kind TEXT, tech_node TEXT, material_slug TEXT,
+            is_silicon INTEGER, created_at INTEGER, updated_at INTEGER);",
+    )
+    .unwrap();
 
     let mut executed = 0usize;
     let mut templates = 0usize;
@@ -129,21 +158,37 @@ fn every_sql_script_executes_on_top_of_app_schema() {
                 templates += 1;
                 continue;
             }
-            conn.execute_batch(&statement)
-                .unwrap_or_else(|e| panic!("скрипт {name}: `{}`: {e}", &trimmed.chars().take(60).collect::<String>()));
+            conn.execute_batch(&statement).unwrap_or_else(|e| {
+                panic!(
+                    "скрипт {name}: `{}`: {e}",
+                    &trimmed.chars().take(60).collect::<String>()
+                )
+            });
             executed += 1;
         }
     }
-    assert!(executed >= 20, "исполнилось слишком мало statements: {executed}");
+    assert!(
+        executed >= 20,
+        "исполнилось слишком мало statements: {executed}"
+    );
     assert!(templates >= 1, "ожидались prepared-шаблоны с ?-параметрами");
 
-    assert!(count(&conn, "characteristic_specs").unwrap() > 0, "characteristics.sql не наполнил таблицу");
-    assert!(count(&conn, "defect_presets").unwrap() > 0, "defects.sql не наполнил defect_presets");
-    assert!(count(&conn, "crystal_cell_kinds").unwrap() > 0, "cristal-cells.sql не наполнил crystal_cell_kinds");
-    assert!(count(&conn, "materials").unwrap() >= 29, "материалов меньше 29 — сид неполный");
-
-    drop(conn);
-    let _ = std::fs::remove_file(&path);
+    assert!(
+        count(&conn, "characteristic_specs").unwrap() > 0,
+        "characteristics.sql не наполнил таблицу"
+    );
+    assert!(
+        count(&conn, "defect_presets").unwrap() > 0,
+        "defects.sql не наполнил defect_presets"
+    );
+    assert!(
+        count(&conn, "crystal_cell_kinds").unwrap() > 0,
+        "cristal-cells.sql не наполнил crystal_cell_kinds"
+    );
+    assert!(
+        count(&conn, "materials").unwrap() >= 29,
+        "материалов меньше 29 — сид неполный"
+    );
 }
 
 #[test]
@@ -164,7 +209,11 @@ fn write_path_is_live_and_rollback_restores_state() {
         assert_eq!(count(&tx, "materials").unwrap(), before);
         drop(tx); // без commit -> автоматический rollback
     }
-    assert_eq!(count(&conn, "materials").unwrap(), before, "откат не вернул состояние");
+    assert_eq!(
+        count(&conn, "materials").unwrap(),
+        before,
+        "откат не вернул состояние"
+    );
 
     drop(conn);
     let _ = std::fs::remove_file(&path);

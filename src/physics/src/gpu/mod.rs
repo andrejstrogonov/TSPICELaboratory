@@ -801,6 +801,67 @@ pub struct GpuAdapterInfo {
     pub is_rtx30: bool,
 }
 
+/// Наборы wgpu-backend'ов, которые безопасно инициализировать в текущем окружении.
+///
+/// GL-backend на headless Linux пытается создать EGL display и паникует
+/// (`BadDisplay`), если X11/Wayland-дисплей не задан. Поэтому GL отключается
+/// до создания `wgpu::Instance`; Vulkan/DX12/Metal не требуют дисплея.
+fn safe_backends() -> wgpu::Backends {
+    #[cfg(target_os = "linux")]
+    {
+        let has_display = std::env::var_os("DISPLAY").is_some()
+            || std::env::var_os("WAYLAND_DISPLAY").is_some();
+        if !has_display {
+            return wgpu::Backends::all() & !wgpu::Backends::GL;
+        }
+    }
+    wgpu::Backends::all()
+}
+
+fn new_instance() -> wgpu::Instance {
+    wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: safe_backends(),
+        ..Default::default()
+    })
+}
+
+/// Software-растеризаторы (llvmpipe/lavapipe/SwiftShader и т.п.) не считаются GPU:
+/// на headless-CI они не гарантируют корректность compute-ядер и тестов.
+fn is_software_adapter(info: &wgpu::AdapterInfo) -> bool {
+    if info.device_type == wgpu::DeviceType::Cpu {
+        return true;
+    }
+    let name = info.name.to_ascii_lowercase();
+    [
+        "llvmpipe",
+        "lavapipe",
+        "softpipe",
+        "swiftshader",
+        "software rasterizer",
+        "mesa offscreen",
+        "microsoft basic render",
+    ]
+    .iter()
+    .any(|needle| name.contains(needle))
+}
+
+/// Разрешает software-адаптеры для отладки/локальных экспериментов.
+fn software_gpu_allowed() -> bool {
+    std::env::var("TSPICE_ALLOW_SOFTWARE_GPU")
+        .or_else(|_| std::env::var("TSPICE_GPU_ALLOW_SOFTWARE"))
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn is_usable_adapter(adapter: &wgpu::Adapter) -> bool {
+    software_gpu_allowed() || !is_software_adapter(&adapter.get_info())
+}
+
 impl GpuAdapterInfo {
     /// Определяет серию NVIDIA RTX по имени адаптера (30/40 и т.д.).
     pub fn nvidia_series(&self) -> Option<u32> {
@@ -854,9 +915,12 @@ impl GpuAdapterInfo {
 
     /// Перечисляет все GPU/адаптеры, видимые wgpu, без создания устройства.
     pub fn scan_adapters() -> Vec<GpuAdapterInfo> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
+        let instance = new_instance();
         let mut result = Vec::new();
-        for adapter in instance.enumerate_adapters(wgpu::Backends::all()) {
+        for adapter in instance.enumerate_adapters(safe_backends()) {
+            if !is_usable_adapter(&adapter) {
+                continue;
+            }
             let info = adapter.get_info();
             let lower = info.name.to_ascii_lowercase();
             let entry = GpuAdapterInfo {
@@ -961,10 +1025,13 @@ impl GpuRuntime {
     }
 
     fn initialize() -> Option<GpuRuntime> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
-        let adapters = instance.enumerate_adapters(wgpu::Backends::all());
+        let instance = new_instance();
+        let adapters = instance.enumerate_adapters(safe_backends());
         let mut best: Option<(wgpu::Adapter, u32)> = None;
         for adapter in adapters {
+            if !is_usable_adapter(&adapter) {
+                continue;
+            }
             let info = adapter.get_info();
             let mut score = 0u32;
             match info.device_type {
