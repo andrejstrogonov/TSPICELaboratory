@@ -270,7 +270,10 @@ impl FontEngine {
         let rotate = |p: Point| -> Point {
             let dx = p.x - origin.x;
             let dy = p.y - origin.y;
-            Point::new(origin.x + dx * cos - dy * sin, origin.y + dx * sin + dy * cos)
+            Point::new(
+                origin.x + dx * cos - dy * sin,
+                origin.y + dx * sin + dy * cos,
+            )
         };
 
         let mut out = Vec::new();
@@ -302,21 +305,84 @@ impl FontEngine {
                 for curve in &outline.curves {
                     let (start, cmd) = match *curve {
                         OutlineCurve::Line(p0, p1) => {
-                            let a = map_glyph_point(p0, pen_x, span_baseline, h_scale, v_scale, &rotate);
-                            let b = map_glyph_point(p1, pen_x, span_baseline, h_scale, v_scale, &rotate);
+                            let a = map_glyph_point(
+                                p0,
+                                pen_x,
+                                span_baseline,
+                                h_scale,
+                                v_scale,
+                                &rotate,
+                            );
+                            let b = map_glyph_point(
+                                p1,
+                                pen_x,
+                                span_baseline,
+                                h_scale,
+                                v_scale,
+                                &rotate,
+                            );
                             (a, PathCmd::Line(b))
                         }
                         OutlineCurve::Quad(p0, p1, p2) => {
-                            let a = map_glyph_point(p0, pen_x, span_baseline, h_scale, v_scale, &rotate);
-                            let c = map_glyph_point(p1, pen_x, span_baseline, h_scale, v_scale, &rotate);
-                            let b = map_glyph_point(p2, pen_x, span_baseline, h_scale, v_scale, &rotate);
+                            let a = map_glyph_point(
+                                p0,
+                                pen_x,
+                                span_baseline,
+                                h_scale,
+                                v_scale,
+                                &rotate,
+                            );
+                            let c = map_glyph_point(
+                                p1,
+                                pen_x,
+                                span_baseline,
+                                h_scale,
+                                v_scale,
+                                &rotate,
+                            );
+                            let b = map_glyph_point(
+                                p2,
+                                pen_x,
+                                span_baseline,
+                                h_scale,
+                                v_scale,
+                                &rotate,
+                            );
                             (a, PathCmd::Quad { ctrl: c, to: b })
                         }
                         OutlineCurve::Cubic(p0, p1, p2, p3) => {
-                            let a = map_glyph_point(p0, pen_x, span_baseline, h_scale, v_scale, &rotate);
-                            let c1 = map_glyph_point(p1, pen_x, span_baseline, h_scale, v_scale, &rotate);
-                            let c2 = map_glyph_point(p2, pen_x, span_baseline, h_scale, v_scale, &rotate);
-                            let b = map_glyph_point(p3, pen_x, span_baseline, h_scale, v_scale, &rotate);
+                            let a = map_glyph_point(
+                                p0,
+                                pen_x,
+                                span_baseline,
+                                h_scale,
+                                v_scale,
+                                &rotate,
+                            );
+                            let c1 = map_glyph_point(
+                                p1,
+                                pen_x,
+                                span_baseline,
+                                h_scale,
+                                v_scale,
+                                &rotate,
+                            );
+                            let c2 = map_glyph_point(
+                                p2,
+                                pen_x,
+                                span_baseline,
+                                h_scale,
+                                v_scale,
+                                &rotate,
+                            );
+                            let b = map_glyph_point(
+                                p3,
+                                pen_x,
+                                span_baseline,
+                                h_scale,
+                                v_scale,
+                                &rotate,
+                            );
                             (a, PathCmd::Cubic { c1, c2, to: b })
                         }
                     };
@@ -426,7 +492,9 @@ mod tests {
             VAlign::Baseline,
         );
         assert!(!glyphs.is_empty());
-        assert!(glyphs.iter().all(|g| matches!(g.cmds.last(), Some(PathCmd::Close))));
+        assert!(glyphs
+            .iter()
+            .all(|g| matches!(g.cmds.last(), Some(PathCmd::Close))));
     }
 
     #[test]

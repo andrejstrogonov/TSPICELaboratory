@@ -32,7 +32,7 @@ pub use field::{
     build_field_scene, slice_xy, slice_xz, slice_yz, FieldMap, FieldOptions, FieldRenderMode,
 };
 pub use figure::{
-    build_figure_scene, format_number, format_power_of_ten, format_sci, figures_from_groups,
+    build_figure_scene, figures_from_groups, format_number, format_power_of_ten, format_sci,
     AxisScale, DashStyle, Figure, FigureOptions, LegendPosition, MarkerStyle, Series,
 };
 pub use font::FontEngine;
@@ -168,11 +168,7 @@ pub fn export_scene(
 }
 
 /// Экспорт готового RGBA-изображения (например, трассировки лучей).
-pub fn export_rgba_image(
-    image: &RgbaImage,
-    format: ExportFormat,
-    dpi: u32,
-) -> Result<Vec<u8>> {
+pub fn export_rgba_image(image: &RgbaImage, format: ExportFormat, dpi: u32) -> Result<Vec<u8>> {
     match format {
         ExportFormat::Svg | ExportFormat::Pdf | ExportFormat::Eps => {
             let options = ImageFigureOptions {

@@ -261,12 +261,7 @@ fn write_points_path(out: &mut String, points: &[Point], closed: bool, page_h: f
     }
 }
 
-fn write_cmds(
-    out: &mut String,
-    cmds: &[PathCmd],
-    page_h: f32,
-    current: &mut Option<Point>,
-) {
+fn write_cmds(out: &mut String, cmds: &[PathCmd], page_h: f32, current: &mut Option<Point>) {
     out.push_str("newpath\n");
     for cmd in cmds {
         match *cmd {

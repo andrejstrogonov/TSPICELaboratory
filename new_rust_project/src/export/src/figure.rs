@@ -11,9 +11,7 @@ use std::collections::BTreeMap;
 use crate::color::{Color, Rect, SERIES_PALETTE};
 use crate::error::{ExportError, Result};
 use crate::font::FontEngine;
-use crate::scene::{
-    circle_path, polyline_path, HAlign, Item, Point, Scene, TextItem, VAlign,
-};
+use crate::scene::{circle_path, polyline_path, HAlign, Item, Point, Scene, TextItem, VAlign};
 
 const MM_PER_PT: f32 = 25.4 / 72.0;
 
@@ -50,7 +48,12 @@ impl DashStyle {
             Self::Solid => Vec::new(),
             Self::Dashed => vec![4.0 * w.max(1.0), 2.0 * w.max(1.0)],
             Self::Dotted => vec![0.7 * w.max(1.0), 1.4 * w.max(1.0)],
-            Self::DashDot => vec![4.0 * w.max(1.0), 1.4 * w.max(1.0), 0.8 * w.max(1.0), 1.4 * w.max(1.0)],
+            Self::DashDot => vec![
+                4.0 * w.max(1.0),
+                1.4 * w.max(1.0),
+                0.8 * w.max(1.0),
+                1.4 * w.max(1.0),
+            ],
             Self::LongDash => vec![7.0 * w.max(1.0), 2.5 * w.max(1.0)],
         }
     }
@@ -121,7 +124,11 @@ pub struct Figure {
 }
 
 impl Figure {
-    pub fn new(title: impl Into<String>, x_label: impl Into<String>, y_label: impl Into<String>) -> Self {
+    pub fn new(
+        title: impl Into<String>,
+        x_label: impl Into<String>,
+        y_label: impl Into<String>,
+    ) -> Self {
         Self {
             title: title.into(),
             x_label: x_label.into(),
@@ -271,8 +278,18 @@ pub fn build_figure_scene(fig: &Figure, opts: &FigureOptions, font: &FontEngine)
     let width = opts.width_mm.max(30.0);
     let height = opts.height_mm.max(25.0);
 
-    let x_ticks = ticks_for(prepared.x_min, prepared.x_max, fig.x_scale, opts.show_minor_grid);
-    let y_ticks = ticks_for(prepared.y_min, prepared.y_max, fig.y_scale, opts.show_minor_grid);
+    let x_ticks = ticks_for(
+        prepared.x_min,
+        prepared.x_max,
+        fig.x_scale,
+        opts.show_minor_grid,
+    );
+    let y_ticks = ticks_for(
+        prepared.y_min,
+        prepared.y_max,
+        fig.y_scale,
+        opts.show_minor_grid,
+    );
 
     let tick_h = opts.tick_pt * MM_PER_PT;
     let label_h = opts.label_pt * MM_PER_PT;
@@ -296,11 +313,13 @@ pub fn build_figure_scene(fig: &Figure, opts: &FigureOptions, font: &FontEngine)
         .max(12.0);
     let right = opts.margin_right_mm.max(4.0);
     let top = opts.margin_top_mm.max(title_h + 5.0).max(6.0);
-    let bottom = opts
-        .margin_bottom_mm
-        .max(tick_h + label_h + 7.0)
-        .max(12.0);
-    let plot = Rect::new(left, top, (width - left - right).max(5.0), (height - top - bottom).max(5.0));
+    let bottom = opts.margin_bottom_mm.max(tick_h + label_h + 7.0).max(12.0);
+    let plot = Rect::new(
+        left,
+        top,
+        (width - left - right).max(5.0),
+        (height - top - bottom).max(5.0),
+    );
     if plot.w < 10.0 || plot.h < 10.0 {
         return Err(ExportError::Data(format!(
             "слишком маленькая область графика при размере {}×{} мм",
@@ -834,7 +853,11 @@ fn add_legend(
     prepared: &Prepared<'_>,
 ) -> Result<()> {
     let size = opts.legend_pt * MM_PER_PT;
-    let entries: Vec<&Series> = fig.series.iter().filter(|s| !s.label.trim().is_empty()).collect();
+    let entries: Vec<&Series> = fig
+        .series
+        .iter()
+        .filter(|s| !s.label.trim().is_empty())
+        .collect();
     if entries.is_empty() {
         return Ok(());
     }
@@ -844,21 +867,36 @@ fn add_legend(
         .fold(0.0_f32, f32::max);
     let row_h = (size * 1.7).max(3.0);
     let box_w = (text_w + 17.0).min(plot.w - 2.0).max(12.0);
-    let box_h = (row_h * entries.len() as f32 + 3.0).min(plot.h - 2.0).max(row_h + 2.0);
+    let box_h = (row_h * entries.len() as f32 + 3.0)
+        .min(plot.h - 2.0)
+        .max(row_h + 2.0);
     let inset = 2.0;
     let candidates = match opts.legend_position {
         LegendPosition::TopRight => vec![(plot.right() - inset - box_w, plot.y + inset, "TR")],
         LegendPosition::TopLeft => vec![(plot.x + inset, plot.y + inset, "TL")],
-        LegendPosition::BottomRight => vec![(plot.right() - inset - box_w, plot.bottom() - inset - box_h, "BR")],
+        LegendPosition::BottomRight => vec![(
+            plot.right() - inset - box_w,
+            plot.bottom() - inset - box_h,
+            "BR",
+        )],
         LegendPosition::BottomLeft => vec![(plot.x + inset, plot.bottom() - inset - box_h, "BL")],
         LegendPosition::Best => vec![
             (plot.right() - inset - box_w, plot.y + inset, "TR"),
             (plot.x + inset, plot.y + inset, "TL"),
-            (plot.right() - inset - box_w, plot.bottom() - inset - box_h, "BR"),
+            (
+                plot.right() - inset - box_w,
+                plot.bottom() - inset - box_h,
+                "BR",
+            ),
             (plot.x + inset, plot.bottom() - inset - box_h, "BL"),
         ],
     };
-    let mut best = (candidates[0].0, candidates[0].1, usize::MAX, candidates[0].2);
+    let mut best = (
+        candidates[0].0,
+        candidates[0].1,
+        usize::MAX,
+        candidates[0].2,
+    );
     for (x, y, tag) in candidates {
         let rect = Rect::new(x, y, box_w, box_h);
         let mut count = 0usize;
@@ -896,7 +934,9 @@ fn add_legend(
         if series.marker != MarkerStyle::None {
             let mx = (x0 + sample_end) * 0.5;
             match series.marker {
-                MarkerStyle::Circle => scene.path(circle_path(mx, y, 0.8, 16), Some(series.color), None),
+                MarkerStyle::Circle => {
+                    scene.path(circle_path(mx, y, 0.8, 16), Some(series.color), None)
+                }
                 MarkerStyle::Square => {
                     scene.rect_filled(Rect::new(mx - 0.8, y - 0.8, 1.6, 1.6), series.color)
                 }
@@ -909,8 +949,18 @@ fn add_legend(
                     scene.path(polyline_path(&pts, true), Some(series.color), None);
                 }
                 MarkerStyle::Cross => {
-                    scene.line(Point::new(mx - 0.7, y), Point::new(mx + 0.7, y), series.color, 0.3);
-                    scene.line(Point::new(mx, y - 0.7), Point::new(mx, y + 0.7), series.color, 0.3);
+                    scene.line(
+                        Point::new(mx - 0.7, y),
+                        Point::new(mx + 0.7, y),
+                        series.color,
+                        0.3,
+                    );
+                    scene.line(
+                        Point::new(mx, y - 0.7),
+                        Point::new(mx, y + 0.7),
+                        series.color,
+                        0.3,
+                    );
                 }
                 MarkerStyle::None => {}
             }
@@ -998,7 +1048,12 @@ fn clip_segment(
     let mut t0 = 0.0f32;
     let mut t1 = 1.0f32;
     let p = [-dx, dx, -dy, dy];
-    let q = [x0 - rect.x, rect.right() - x0, y0 - rect.y, rect.bottom() - y0];
+    let q = [
+        x0 - rect.x,
+        rect.right() - x0,
+        y0 - rect.y,
+        rect.bottom() - y0,
+    ];
     for i in 0..4 {
         if p[i].abs() < 1e-9 {
             if q[i] < 0.0 {
@@ -1016,10 +1071,7 @@ fn clip_segment(
             }
         }
     }
-    Some((
-        (x0 + t0 * dx, y0 + t0 * dy),
-        (x0 + t1 * dx, y0 + t1 * dy),
-    ))
+    Some(((x0 + t0 * dx, y0 + t0 * dy), (x0 + t1 * dx, y0 + t1 * dy)))
 }
 
 /// Собрать Figure из кривых, сгруппированных по kind.
@@ -1073,7 +1125,10 @@ mod tests {
         let scene = build_figure_scene(&fig, &FigureOptions::default(), &font).unwrap();
         assert!(scene.items.len() > 20);
         assert!(scene.items.iter().any(|i| matches!(i, Item::Text(_))));
-        assert!(scene.items.iter().any(|i| matches!(i, Item::Polyline { .. })));
+        assert!(scene
+            .items
+            .iter()
+            .any(|i| matches!(i, Item::Polyline { .. })));
     }
 
     #[test]

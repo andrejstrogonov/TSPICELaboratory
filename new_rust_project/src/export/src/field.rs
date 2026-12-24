@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use crate::color::{Color, Colormap, Rect};
 use crate::error::{ExportError, Result};
-use crate::font::FontEngine;
 use crate::figure::{format_number, format_sci};
+use crate::font::FontEngine;
 use crate::image::RgbaImage;
 use crate::scene::{HAlign, Point, Scene, TextItem, VAlign};
 
@@ -193,7 +193,11 @@ impl Default for FieldOptions {
 }
 
 /// Построить сцену карты поля.
-pub fn build_field_scene(field: &FieldMap, opts: &FieldOptions, font: &FontEngine) -> Result<Scene> {
+pub fn build_field_scene(
+    field: &FieldMap,
+    opts: &FieldOptions,
+    font: &FontEngine,
+) -> Result<Scene> {
     let (lo, hi) = field.display_range();
     let width = opts.width_mm.max(40.0);
     let height = opts.height_mm.max(30.0);
@@ -225,7 +229,16 @@ pub fn build_field_scene(field: &FieldMap, opts: &FieldOptions, font: &FontEngin
     scene.rect_filled(plot, Color::rgb(250, 250, 250));
 
     match opts.mode {
-        FieldRenderMode::VectorCells => draw_vector_cells(&mut scene, field, plot, lo, hi, opts),
+        FieldRenderMode::VectorCells => {
+            // Слишком подробную карту честнее отдать встроенным растром,
+            // чем получить SVG/PDF на сотни мегабайт или обрезанную карту.
+            if count_vector_runs(field, lo, hi, opts.max_vector_cells) > opts.max_vector_cells {
+                let image = render_field_image(field, plot, lo, hi, opts.dpi.min(1200));
+                scene.image(plot, Arc::new(image));
+            } else {
+                draw_vector_cells(&mut scene, field, plot, lo, hi, opts);
+            }
+        }
         FieldRenderMode::EmbeddedRaster => {
             let image = render_field_image(field, plot, lo, hi, opts.dpi.min(1200));
             scene.image(plot, Arc::new(image));
@@ -266,6 +279,37 @@ pub fn build_field_scene(field: &FieldMap, opts: &FieldOptions, font: &FontEngin
     }
 
     Ok(scene)
+}
+
+fn count_vector_runs(field: &FieldMap, lo: f64, hi: f64, limit: usize) -> usize {
+    let quantize = |value: f64| -> Option<u8> {
+        field
+            .normalized(value, lo, hi)
+            .map(|t| (t * 255.0).round().clamp(0.0, 255.0) as u8)
+    };
+    let mut count = 0usize;
+    for row in 0..field.height {
+        let mut col = 0usize;
+        while col < field.width {
+            let Some(level) = quantize(field.values[row * field.width + col]) else {
+                col += 1;
+                continue;
+            };
+            let mut end = col + 1;
+            while end < field.width {
+                match quantize(field.values[row * field.width + end]) {
+                    Some(next) if next == level => end += 1,
+                    _ => break,
+                }
+            }
+            count += 1;
+            if count > limit {
+                return count;
+            }
+            col = end;
+        }
+    }
+    count
 }
 
 fn draw_vector_cells(
@@ -656,6 +700,23 @@ mod tests {
         opts.mode = FieldRenderMode::EmbeddedRaster;
         let raster = build_field_scene(&map, &opts, &font).unwrap();
         assert!(raster.items.iter().any(|i| matches!(i, Item::Image { .. })));
+    }
+
+    #[test]
+    fn oversized_vector_map_falls_back_to_embedded_raster() {
+        let font = FontEngine::bundled().unwrap();
+        let mut map = demo_map();
+        // Разнообразные значения, чтобы пробеги не схлопнулись.
+        for (i, v) in map.values.iter_mut().enumerate() {
+            *v = ((i * 37) % 97) as f64;
+        }
+        let mut opts = FieldOptions {
+            max_vector_cells: 4,
+            ..Default::default()
+        };
+        opts.mode = FieldRenderMode::VectorCells;
+        let scene = build_field_scene(&map, &opts, &font).unwrap();
+        assert!(scene.items.iter().any(|i| matches!(i, Item::Image { .. })));
     }
 
     #[test]

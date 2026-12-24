@@ -224,8 +224,7 @@ impl Canvas {
             }
             for (i, cov) in coverage.iter().enumerate() {
                 if *cov > 0.0 {
-                    self.image
-                        .blend_pixel(bx0 + i, py, color, cov.min(1.0));
+                    self.image.blend_pixel(bx0 + i, py, color, cov.min(1.0));
                 }
             }
         }
@@ -281,8 +280,12 @@ impl Canvas {
         let margin = 2.0;
         let x0 = (bounds.x - margin).floor().max(0.0);
         let y0 = (bounds.y - margin).floor().max(0.0);
-        let x1 = (bounds.right() + margin).ceil().min(self.image.width as f32);
-        let y1 = (bounds.bottom() + margin).ceil().min(self.image.height as f32);
+        let x1 = (bounds.right() + margin)
+            .ceil()
+            .min(self.image.width as f32);
+        let y1 = (bounds.bottom() + margin)
+            .ceil()
+            .min(self.image.height as f32);
         let w = (x1 - x0).max(0.0) as usize;
         let h = (y1 - y0).max(0.0) as usize;
         if w == 0 || h == 0 {
@@ -295,10 +298,7 @@ impl Canvas {
                 PathCmd::Move(p) => current = Some(p),
                 PathCmd::Line(p) => {
                     if let Some(q) = current {
-                        rast.draw_line(
-                            rpoint(q.x - x0, q.y - y0),
-                            rpoint(p.x - x0, p.y - y0),
-                        );
+                        rast.draw_line(rpoint(q.x - x0, q.y - y0), rpoint(p.x - x0, p.y - y0));
                     }
                     current = Some(p);
                 }
@@ -531,7 +531,7 @@ fn shift_cmd(cmd: &PathCmd, dx: f32, dy: f32) -> PathCmd {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scene::{TextItem, VAlign, HAlign};
+    use crate::scene::{HAlign, TextItem, VAlign};
 
     #[test]
     fn raster_scene_has_non_white_pixels() {

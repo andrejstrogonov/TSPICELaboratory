@@ -254,7 +254,11 @@ pub fn render(scene: &Scene, font: &FontEngine) -> Result<Vec<u8>> {
             filter
         );
     } else {
-        let _ = write!(content_obj, "<< /Length {} >>\nstream\n", content_data.len());
+        let _ = write!(
+            content_obj,
+            "<< /Length {} >>\nstream\n",
+            content_data.len()
+        );
     }
     content_obj.extend_from_slice(&content_data);
     content_obj.extend_from_slice(b"\nendstream");
@@ -263,9 +267,7 @@ pub fn render(scene: &Scene, font: &FontEngine) -> Result<Vec<u8>> {
     for image in &images {
         let (data, filter) = compress(&image.rgb)?;
         let mut obj = Vec::new();
-        let filter_part = filter
-            .map(|f| format!(" /Filter /{f}"))
-            .unwrap_or_default();
+        let filter_part = filter.map(|f| format!(" /Filter /{f}")).unwrap_or_default();
         let _ = write!(
             obj,
             "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {}{} >>\nstream\n",

@@ -63,7 +63,10 @@ pub fn render(scene: &Scene, font: &FontEngine) -> Result<String> {
                 } else {
                     format!(
                         " stroke-dasharray=\"{}\"",
-                        dash.iter().map(|v| format!("{v:.3}")).collect::<Vec<_>>().join(" ")
+                        dash.iter()
+                            .map(|v| format!("{v:.3}"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
                     )
                 };
                 writeln!(
@@ -76,7 +79,9 @@ pub fn render(scene: &Scene, font: &FontEngine) -> Result<String> {
                 .ok();
             }
             Item::Rect { rect, fill, stroke } => {
-                let fill_attr = fill.map(|c| fill_attrs(c)).unwrap_or_else(|| "fill=\"none\"".into());
+                let fill_attr = fill
+                    .map(|c| fill_attrs(c))
+                    .unwrap_or_else(|| "fill=\"none\"".into());
                 let stroke_attr = stroke
                     .map(|(c, w)| {
                         format!(
@@ -104,7 +109,9 @@ pub fn render(scene: &Scene, font: &FontEngine) -> Result<String> {
                 if d.is_empty() {
                     continue;
                 }
-                let fill_attr = fill.map(|c| fill_attrs(c)).unwrap_or_else(|| "fill=\"none\"".into());
+                let fill_attr = fill
+                    .map(|c| fill_attrs(c))
+                    .unwrap_or_else(|| "fill=\"none\"".into());
                 let stroke_attr = stroke
                     .map(|(c, w)| {
                         format!(
@@ -237,7 +244,12 @@ mod tests {
     fn svg_contains_vector_text_and_shapes() {
         let font = FontEngine::bundled().unwrap();
         let mut scene = Scene::new(80.0, 60.0, Color::WHITE);
-        scene.line(Point::new(0.0, 0.0), Point::new(10.0, 10.0), Color::BLACK, 0.3);
+        scene.line(
+            Point::new(0.0, 0.0),
+            Point::new(10.0, 10.0),
+            Color::BLACK,
+            0.3,
+        );
         scene.rect_filled(Rect::new(5.0, 5.0, 20.0, 10.0), Color::rgb(255, 0, 0));
         scene.text(TextItem::new(
             Point::new(10.0, 20.0),

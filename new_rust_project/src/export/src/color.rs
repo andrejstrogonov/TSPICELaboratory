@@ -132,7 +132,12 @@ impl Rect {
     }
 
     pub fn inset(&self, dx: f32, dy: f32) -> Self {
-        Self::new(self.x + dx, self.y + dy, (self.w - 2.0 * dx).max(0.0), (self.h - 2.0 * dy).max(0.0))
+        Self::new(
+            self.x + dx,
+            self.y + dy,
+            (self.w - 2.0 * dx).max(0.0),
+            (self.h - 2.0 * dy).max(0.0),
+        )
     }
 }
 
@@ -172,7 +177,11 @@ impl Colormap {
 
     /// Цвет в позиции `t` (0..1).
     pub fn sample(&self, t: f32) -> Color {
-        let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+        let t = if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         match self {
             Self::Viridis => interpolate(&VIRIDIS, t),
             Self::Inferno => interpolate(&INFERNO, t),
@@ -205,7 +214,11 @@ fn interpolate(stops: &[[u8; 3]], t: f32) -> Color {
     let f = scaled - i as f32;
     let a = stops[i];
     let b = stops[i + 1];
-    let mix = |a: u8, b: u8| -> u8 { (a as f32 + (b as f32 - a as f32) * f).round().clamp(0.0, 255.0) as u8 };
+    let mix = |a: u8, b: u8| -> u8 {
+        (a as f32 + (b as f32 - a as f32) * f)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
     Color::rgb(mix(a[0], b[0]), mix(a[1], b[1]), mix(a[2], b[2]))
 }
 

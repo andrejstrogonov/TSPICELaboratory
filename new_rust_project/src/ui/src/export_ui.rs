@@ -9,9 +9,8 @@ use std::path::PathBuf;
 use egui::RichText;
 use tspice_export::{
     encode_image, export_field, export_figure, export_image_figure, safe_file_stem, slice_xy,
-    slice_xz, slice_yz, Colormap, DashStyle, ExportFormat, FieldMap,
-    FieldOptions, FieldRenderMode, Figure, FigureOptions, FontEngine, ImageFigureOptions,
-    MarkerStyle, RgbaImage, Series,
+    slice_xz, slice_yz, Colormap, DashStyle, ExportFormat, FieldMap, FieldOptions, FieldRenderMode,
+    Figure, FigureOptions, FontEngine, ImageFigureOptions, MarkerStyle, RgbaImage, Series,
 };
 
 use crate::{curve_group_meta, geometry_for_kind, LabFieldVolume, TspiceWorkbenchApp};
@@ -178,13 +177,13 @@ impl TspiceWorkbenchApp {
                         ui.label("Кривые");
                         ui.horizontal_wrapped(|ui| {
                             ui.checkbox(&mut self.export_state.log_y, "лог. шкала Id для Id–Vg");
-                            if ui.button("Экспортировать все кривые").clicked() {
+                            if ui.button("Экспортировать все кривые").clicked()
+                            {
                                 match self.export_curves_action() {
                                     Ok(count) => {
                                         let dir = self.export_state.last_dir.clone();
-                                        self.export_state.push(format!(
-                                            "Кривые: {count} файлов → {dir}"
-                                        ));
+                                        self.export_state
+                                            .push(format!("Кривые: {count} файлов → {dir}"));
                                         self.status = "Экспорт кривых завершён".into();
                                         self.error = None;
                                     }
@@ -201,7 +200,9 @@ impl TspiceWorkbenchApp {
                 ui.separator();
                 ui.label(RichText::new("Карты полей").strong());
                 if self.lab_fields.is_empty() {
-                    ui.small("Выполните расчёт поля — после этого станут доступны сечения XY/XZ/YZ.");
+                    ui.small(
+                        "Выполните расчёт поля — после этого станут доступны сечения XY/XZ/YZ.",
+                    );
                 } else {
                     let field_label = self
                         .lab_fields
@@ -217,8 +218,10 @@ impl TspiceWorkbenchApp {
                             ui.end_row();
                             ui.label("Плоскость");
                             egui::ComboBox::from_id_source("export_plane_combo")
-                                .selected_text(["XY (z = const)", "XZ (y = const)", "YZ (x = const)"]
-                                    [self.export_state.plane_index.min(2)])
+                                .selected_text(
+                                    ["XY (z = const)", "XZ (y = const)", "YZ (x = const)"]
+                                        [self.export_state.plane_index.min(2)],
+                                )
                                 .show_ui(ui, |ui| {
                                     for (i, name) in
                                         ["XY (z = const)", "XZ (y = const)", "YZ (x = const)"]
@@ -277,9 +280,8 @@ impl TspiceWorkbenchApp {
                                     match self.export_fields_action(false) {
                                         Ok(count) => {
                                             let dir = self.export_state.last_dir.clone();
-                                            self.export_state.push(format!(
-                                                "Поле: {count} файлов → {dir}"
-                                            ));
+                                            self.export_state
+                                                .push(format!("Поле: {count} файлов → {dir}"));
                                             self.status = "Экспорт поля завершён".into();
                                             self.error = None;
                                         }
@@ -293,9 +295,8 @@ impl TspiceWorkbenchApp {
                                     match self.export_fields_action(true) {
                                         Ok(count) => {
                                             let dir = self.export_state.last_dir.clone();
-                                            self.export_state.push(format!(
-                                                "Поле: {count} файлов → {dir}"
-                                            ));
+                                            self.export_state
+                                                .push(format!("Поле: {count} файлов → {dir}"));
                                             self.status = "Экспорт сечений завершён".into();
                                             self.error = None;
                                         }
@@ -436,12 +437,21 @@ impl TspiceWorkbenchApp {
                 continue;
             }
             let options = self.figure_options(figure.series.len());
-            let linear_name = dir.join(format!("curves_{}.{}", safe_file_stem(kind), format.extension()));
-            let data = export_figure(&figure, &options, format, &font).map_err(|e| e.to_string())?;
+            let linear_name = dir.join(format!(
+                "curves_{}.{}",
+                safe_file_stem(kind),
+                format.extension()
+            ));
+            let data =
+                export_figure(&figure, &options, format, &font).map_err(|e| e.to_string())?;
             tspice_export::write_file(&linear_name, &data).map_err(|e| e.to_string())?;
             written += 1;
 
-            if kind == "idvg" && self.export_state.log_y && all_positive && !log_figure.series.is_empty() {
+            if kind == "idvg"
+                && self.export_state.log_y
+                && all_positive
+                && !log_figure.series.is_empty()
+            {
                 let mut options = options.clone();
                 options.show_legend = log_figure.series.len() > 1;
                 let log_name = dir.join(format!(
@@ -596,7 +606,11 @@ impl TspiceWorkbenchApp {
             .get(self.lab_field_index)
             .map(|f| f.kind.clone())
             .unwrap_or_else(|| "field".into());
-        let path = dir.join(format!("raytrace_{}.{}", safe_file_stem(&kind), format.extension()));
+        let path = dir.join(format!(
+            "raytrace_{}.{}",
+            safe_file_stem(&kind),
+            format.extension()
+        ));
         let data = if format.is_vector() {
             let font = self.export_font()?;
             let options = ImageFigureOptions {
@@ -615,5 +629,80 @@ impl TspiceWorkbenchApp {
         };
         tspice_export::write_file(&path, &data).map_err(|e| e.to_string())?;
         Ok(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{LabFieldVolume, TspiceWorkbenchApp};
+    use tspice_solver::CurveResult;
+
+    #[test]
+    fn exports_curves_and_all_field_planes() {
+        let mut app = TspiceWorkbenchApp::default();
+        let dir = std::env::temp_dir().join(format!(
+            "tspice_export_ui_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        app.export_state.dir = dir.to_string_lossy().into_owned();
+        app.export_state.format_index = 0; // SVG
+        app.export_state.width_mm = 88.0;
+        app.export_state.height_mm = 70.0;
+        app.export_state.dpi = 300;
+
+        let x: Vec<f64> = (0..21).map(|i| -0.2 + i as f64 * 0.02).collect();
+        let y: Vec<f64> = x.iter().map(|v| 1e-10 * 10f64.powf(v / 0.06)).collect();
+        app.plots = vec![CurveResult {
+            kind: "idvg".into(),
+            label: "Vd = 0.05 В".into(),
+            x_name: "Vg".into(),
+            y_name: "Id".into(),
+            x,
+            y,
+        }];
+        let curves = app.export_curves_action().expect("curves export");
+        assert!(curves >= 2, "linear + log");
+        assert!(dir.join("curves_idvg.svg").exists());
+        assert!(dir.join("curves_idvg_log.svg").exists());
+
+        let shape = [5usize, 4, 3];
+        let values: Vec<f64> = (0..shape[0] * shape[1] * shape[2])
+            .map(|i| 300.0 + i as f64)
+            .collect();
+        app.lab_fields = vec![LabFieldVolume {
+            kind: "test_field".into(),
+            label: "T".into(),
+            unit: "K".into(),
+            description: "demo".into(),
+            backend: "CPU".into(),
+            values,
+            shape,
+            log_scale: false,
+            min_display: 300.0,
+            max_display: 400.0,
+        }];
+        let files = app.export_fields_action(true).expect("field export");
+        assert_eq!(files, 3);
+        for plane in ["xy", "xz", "yz"] {
+            let path = dir.join(format!("field_test_field_{plane}.svg"));
+            assert!(path.exists(), "{}", path.display());
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains("<svg"));
+            assert!(!text.contains("NaN"));
+        }
+
+        app.export_state.format_index = 3; // PNG
+        let png_files = app.export_fields_action(false).expect("png field export");
+        assert_eq!(png_files, 1);
+        let png_path = dir.join("field_test_field_xy.png");
+        let bytes = std::fs::read(&png_path).unwrap();
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

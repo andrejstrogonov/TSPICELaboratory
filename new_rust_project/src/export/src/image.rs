@@ -6,6 +6,11 @@
 //! открывается в Word/LaTeX/Photoshop с корректным физическим размером,
 //! а не как «картинка 4000×3000 без разрешения».
 
+use std::io::Write as _;
+
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
+
 use crate::color::Color;
 use crate::error::{ExportError, Result};
 
@@ -195,7 +200,11 @@ fn encode_png(image: &RgbaImage, dpi: u32) -> Result<Vec<u8>> {
 
 fn encode_ppm(image: &RgbaImage, background: Color) -> Vec<u8> {
     let rgb = image.to_rgb(background);
-    let mut out = format!("P6\n# dpi metadata is not defined for PPM\n{} {}\n255\n", image.width, image.height).into_bytes();
+    let mut out = format!(
+        "P6\n# dpi metadata is not defined for PPM\n{} {}\n255\n",
+        image.width, image.height
+    )
+    .into_bytes();
     out.extend_from_slice(&rgb);
     out
 }
@@ -243,28 +252,43 @@ fn encode_bmp(image: &RgbaImage, dpi: u32, background: Color) -> Vec<u8> {
 }
 
 fn encode_tiff(image: &RgbaImage, dpi: u32, background: Color) -> Result<Vec<u8>> {
-    // Несжатый RGB TIFF, little-endian. Теги: width, height, bits/sample,
-    // compression=1, photometric=2, strip offsets, samples/pixel,
+    // RGB TIFF (little-endian) с Deflate-сжатием (Compression=8) для
+    // разумного размера файла 600-dpi иллюстраций. Теги: width, height,
+    // bits/sample, compression, photometric=2, strip offsets, samples/pixel,
     // rows/strip, strip byte counts, x/y resolution, planar config,
     // resolution unit=inch.
     let width = image.width as u32;
     let height = image.height as u32;
     let rgb = image.to_rgb(background);
+    let (pixels, compression) = {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder
+            .write_all(&rgb)
+            .map_err(|e| ExportError::Image(format!("TIFF deflate: {e}")))?;
+        let compressed = encoder
+            .finish()
+            .map_err(|e| ExportError::Image(format!("TIFF deflate: {e}")))?;
+        if compressed.len() < rgb.len() {
+            (compressed, 8u32)
+        } else {
+            (rgb, 1u32)
+        }
+    };
     let tags: Vec<(u16, u16, u32, u32)> = vec![
-        (256, 4, 1, width),                  // ImageWidth
-        (257, 4, 1, height),                 // ImageLength
-        (258, 3, 3, 0),                      // BitsPerSample -> offset
-        (259, 3, 1, 1),                      // Compression = none
-        (262, 3, 1, 2),                      // Photometric = RGB
-        (273, 4, 1, 0),                      // StripOffsets -> patch
-        (277, 3, 1, 3),                      // SamplesPerPixel
-        (278, 4, 1, height),                 // RowsPerStrip
-        (279, 4, 1, rgb.len() as u32),       // StripByteCounts
-        (282, 5, 1, 0),                      // XResolution -> offset
-        (283, 5, 1, 0),                      // YResolution -> offset
-        (284, 3, 1, 1),                      // PlanarConfiguration
-        (296, 3, 1, 2),                      // ResolutionUnit = inch
-        (305, 2, 11, 0),                     // Software -> offset
+        (256, 4, 1, width),               // ImageWidth
+        (257, 4, 1, height),              // ImageLength
+        (258, 3, 3, 0),                   // BitsPerSample -> offset
+        (259, 3, 1, compression),         // Compression: 8=Deflate, 1=none
+        (262, 3, 1, 2),                   // Photometric = RGB
+        (273, 4, 1, 0),                   // StripOffsets -> patch
+        (277, 3, 1, 3),                   // SamplesPerPixel
+        (278, 4, 1, height),              // RowsPerStrip
+        (279, 4, 1, pixels.len() as u32), // StripByteCounts
+        (282, 5, 1, 0),                   // XResolution -> offset
+        (283, 5, 1, 0),                   // YResolution -> offset
+        (284, 3, 1, 1),                   // PlanarConfiguration
+        (296, 3, 1, 2),                   // ResolutionUnit = inch
+        (305, 2, 11, 0),                  // Software -> offset
     ];
     let ifd_offset = 8u32;
     let ifd_size = 2 + tags.len() as u32 * 12 + 4;
@@ -281,7 +305,7 @@ fn encode_tiff(image: &RgbaImage, dpi: u32, background: Color) -> Result<Vec<u8>
     let pixel_offset = (extra_offset + 1) & !1;
     let _ = software_offset;
 
-    let mut out = Vec::with_capacity(pixel_offset as usize + rgb.len());
+    let mut out = Vec::with_capacity(pixel_offset as usize + pixels.len());
     out.extend_from_slice(b"II");
     out.extend_from_slice(&42u16.to_le_bytes());
     out.extend_from_slice(&ifd_offset.to_le_bytes());
@@ -306,7 +330,7 @@ fn encode_tiff(image: &RgbaImage, dpi: u32, background: Color) -> Result<Vec<u8>
         }
     }
     out.extend_from_slice(&0u32.to_le_bytes()); // next IFD
-    // BitsPerSample [8,8,8]
+                                                // BitsPerSample [8,8,8]
     for _ in 0..3 {
         out.extend_from_slice(&8u16.to_le_bytes());
     }
@@ -320,7 +344,7 @@ fn encode_tiff(image: &RgbaImage, dpi: u32, background: Color) -> Result<Vec<u8>
         out.push(0);
     }
     debug_assert_eq!(out.len() as u32, pixel_offset);
-    out.extend_from_slice(&rgb);
+    out.extend_from_slice(&pixels);
     Ok(out)
 }
 

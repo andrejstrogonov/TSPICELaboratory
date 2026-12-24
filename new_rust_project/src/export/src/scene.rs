@@ -240,12 +240,21 @@ pub fn polyline_path(points: &[Point], close: bool) -> Vec<PathCmd> {
 }
 
 /// Преобразовать команды контура: масштаб, поворот вокруг точки, сдвиг.
-pub fn transform_path(cmds: &[PathCmd], scale: f32, rotation_rad: f32, pivot: Point, shift: Point) -> Vec<PathCmd> {
+pub fn transform_path(
+    cmds: &[PathCmd],
+    scale: f32,
+    rotation_rad: f32,
+    pivot: Point,
+    shift: Point,
+) -> Vec<PathCmd> {
     let (sin, cos) = rotation_rad.sin_cos();
     let map = |p: Point| -> Point {
         let x = (p.x * scale) - pivot.x;
         let y = (p.y * scale) - pivot.y;
-        Point::new(pivot.x + x * cos - y * sin + shift.x, pivot.y + x * sin + y * cos + shift.y)
+        Point::new(
+            pivot.x + x * cos - y * sin + shift.x,
+            pivot.y + x * sin + y * cos + shift.y,
+        )
     };
     cmds.iter()
         .map(|cmd| match *cmd {
