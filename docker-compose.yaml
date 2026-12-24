@@ -9,11 +9,12 @@ services:
     container_name: tspice_prometheus
     restart: unless-stopped
     ports:
-      - "9090:9090"
+      - "9091:9090"   # 9090 занят Prometheus другого проекта
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
       - --web.enable-lifecycle
+      - --web.enable-remote-write-receiver
     volumes:
       - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus-data:/prometheus
@@ -105,7 +106,7 @@ services:
       - --storage.path=/var/lib/alloy/data
       - --server.http.listen-addr=0.0.0.0:12345
     ports:
-      - "12345:12345" # Alloy UI и self-metrics для Prometheus
+      - "12346:12345" # Alloy UI и self-metrics для Prometheus (12345 занят AVerMedia)
       - "4317:4317"   # OTLP gRPC (трейсы приложений -> Alloy -> Tempo)
       - "4318:4318"   # OTLP HTTP
     volumes:
@@ -135,7 +136,9 @@ services:
   # CI: JENKINS (порт 8084, т.к. 8083 занят другим проектом)
   # ----------------------------------------------------
   jenkins:
-    image: jenkins/jenkins:lts
+    build:
+      context: ./ci/jenkins
+    image: tspice-jenkins:latest
     container_name: tspice_jenkins
     restart: unless-stopped
     user: "0:0"   # доступ к docker.sock от имени jenkins внутри контейнера
@@ -144,9 +147,13 @@ services:
       - "50001:50000"  # inbound agents
     environment:
       - JENKINS_SLAVE_AGENT_PORT=50000
+      - JAVA_OPTS=-Djenkins.install.runSetupWizard=false
+      - TSPICE_ADMIN_PASSWORD=Tsp1ce-Lab-CI-2026!
     volumes:
       - jenkins-home:/var/jenkins_home
       - /var/run/docker.sock:/var/run/docker.sock
+      - .:/workspace/tspice:ro
+      - ./ci/jenkins/init.groovy.d:/var/jenkins_home/init.groovy.d:ro
 
   # ----------------------------------------------------
   # 1. DEVELOPMENT ENVIRONMENT (DEV)

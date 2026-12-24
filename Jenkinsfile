@@ -1,148 +1,176 @@
 pipeline {
     agent any
 
+    options {
+        timestamps()
+        disableConcurrentBuilds()
+        timeout(time: 90, unit: 'MINUTES')
+    }
+
     environment {
-        // Конфигурация Docker реестра в Nexus
-        NEXUS_REGISTRY       = 'localhost:8082'
-        APP_NAME             = 'tspice-laboratory-e2e'
-        VERSION              = "1.0.0-${BUILD_NUMBER}"
-
-        // Конфигурация RAW-репозитория для логов и статусов
-        NEXUS_URL            = 'http://localhost:8081'
-        RAW_REPOSITORY       = 'pipeline-statuses'
-
-        // Учетные данные в Jenkins Credentials Store
-        NEXUS_CREDENTIALS_ID = 'nexus-artifactory-credentials'
-        NEO4J_CREDENTIALS_ID = 'neo4j-prod-credentials'
+        APP_NAME    = 'tspice-laboratory'
+        VERSION     = "1.0.${BUILD_NUMBER}"
+        NEXUS_URL   = 'http://host.docker.internal:8081'
+        RAW_REPO    = 'pipeline-statuses'
+        ART_DIR     = 'artifacts'
+        PROD_NAME   = 'tspice-lab-prod'
     }
 
     stages {
-        stage('Pipeline Execution') {
+        stage('Checkout') {
             steps {
-                script {
-                    // Инициализируем статусы всех стейджей как NOT_STARTED
-                    def stagesList = [
-                        'Checkout',
-                        'Build-Docker-Image',
-                        'Push-to-Nexus',
-                        'Deploy-to-Windows',
-                        'Verify-Deployment',
-                        'Health-Check'
-                    ]
+                checkout scm
+                sh 'git log --oneline -3'
+            }
+        }
 
-                    for (st in stagesList) {
-                        sendStageStatus(st, 'NOT_STARTED', 'Stage has not been executed yet.')
-                    }
+        stage('Toolchain') {
+            steps {
+                sh 'cargo --version && rustc --version && cargo clippy --version'
+            }
+        }
 
-                    // --- STAGE: Checkout ---
-                    runStage('Checkout') {
-                        git branch: 'main', url: 'https://github.com'
-                    }
-
-                    // --- STAGE: Build Docker Image ---
-                    runStage('Build-Docker-Image') {
-                        echo "Building image: ${NEXUS_REGISTRY}/${APP_NAME}:${VERSION}"
-                        docker.build("${NEXUS_REGISTRY}/${APP_NAME}:${VERSION}")
-                    }
-
-                    // --- STAGE: Push to Nexus Registry ---
-                    runStage('Push-to-Nexus') {
-                        docker.withRegistry("http://${NEXUS_REGISTRY}", "${NEXUS_CREDENTIALS_ID}") {
-                            docker.image("${NEXUS_REGISTRY}/${APP_NAME}:${VERSION}").push()
-                        }
-                    }
-
-                    // --- STAGE: Deploy to Windows GPU Server ---
-                    runStage('Deploy-to-Windows') {
-                        withCredentials([usernamePassword(credentialsId: "${NEO4J_CREDENTIALS_ID}", usernameVariable: 'NEO4J_USER', passwordVariable: 'NEO4J_PASS')]) {
-                            sshagent(['windows-gpu-server-credentials']) {
-                                sh """
-                                    ssh user@windows-server "
-                                        docker stop ${APP_NAME} || true
-                                        docker rm ${APP_NAME} || true
-                                        docker pull ${NEXUS_REGISTRY}/${APP_NAME}:${VERSION}
-                                        docker run -d \\
-                                            --gpus all \\
-                                            -p 8000:8000 \\
-                                            -p 7474:7474 \\
-                                            -p 7687:7687 \\
-                                            -e NEO4J_AUTH=${NEO4J_USER}/${NEO4J_PASS} \\
-                                            -v \\\\host.docker.internal\\data:/app/data \\
-                                            -v \\\\host.docker.internal\\neo4j-data:/var/lib/neo4j/data \\
-                                            --name ${APP_NAME} \\
-                                            --restart unless-stopped \\
-                                            ${NEXUS_REGISTRY}/${APP_NAME}:${VERSION}
-                                    "
-                                """
-                            }
-                        }
-                    }
-
-                    // --- STAGE: Verify Deployment ---
-                    runStage('Verify-Deployment') {
-                        sleep 10
-                        sh """
-                            ssh user@windows-server "docker ps | grep ${APP_NAME}"
-                        """
-                    }
-
-                    // --- STAGE: Health Check (Django + Neo4j) ---
-                    runStage('Health-Check') {
-                        def maxRetries = 8
-                        def retryCount = 0
-                        def isHealthy = false
-
-                        while (retryCount < maxRetries && !isHealthy) {
-                            def appStatus = sh(script: "curl -f -s -o /dev/null -w '%{http_code}' http://windows-server:8000/health || echo 'failed'", returnStdout: true).trim()
-                            def neo4jStatus = sh(script: "curl -f -s -o /dev/null -w '%{http_code}' http://windows-server:7474 || echo 'failed'", returnStdout: true).trim()
-
-                            if (appStatus == '200' && neo4jStatus == '200') {
-                                isHealthy = true
-                            } else {
-                                echo "Waiting for services (Attempt ${retryCount + 1}/${maxRetries}): Django=${appStatus}, Neo4j=${neo4jStatus}"
-                                retryCount++
-                                sleep 10
-                            }
-                        }
-
-                        if (!isHealthy) {
-                            error "Health check timed out. Django (8000) or Neo4j (7474) is not responding."
-                        }
-                    }
+        stage('Format') {
+            steps {
+                catchError(buildResult: 'UNSTABLE', stageResult: 'UNSTABLE') {
+                    sh 'cargo fmt --all -- --check'
                 }
             }
         }
-        stage('Qodana') {
-            environment {
-                QODANA_TOKEN = credentials('qodana-token')
-            }
-            agent {
-                docker {
-                    args '''
-                        -v "${WORKSPACE}":/data/project
-                        --entrypoint=""
-                        '''
-                    image 'jetbrains/qodana-<linter>'
+
+        stage('Clippy') {
+            steps {
+                catchError(buildResult: 'UNSTABLE', stageResult: 'UNSTABLE') {
+                    sh 'cargo clippy --workspace --all-targets -- -D warnings'
                 }
             }
-            when {
-                branch 'master'
-                branch 'technology-gpu'
-            }
+        }
+
+        stage('Test') {
             steps {
-                sh '''qodana'''
+                sh 'cargo test --workspace --no-fail-fast'
+            }
+        }
+
+        stage('Build') {
+            steps {
+                sh 'cargo build --release --workspace'
+            }
+            post {
+                success {
+                    sh 'mkdir -p dist && cp target/release/tspice_laboratory dist/ && ls -lh dist/'
+                }
+            }
+        }
+
+        stage('Docker Image') {
+            steps {
+                sh """
+                    docker build -f Dockerfile.ci \\
+                        -t ${APP_NAME}:${VERSION} \\
+                        -t ${APP_NAME}:latest .
+                """
+            }
+        }
+
+        stage('Smoke Test') {
+            steps {
+                sh """
+                    docker rm -f ${APP_NAME}-smoke || true
+                    docker run -d --name ${APP_NAME}-smoke ${APP_NAME}:${VERSION}
+                    sleep 15
+                    RUNNING=\$(docker inspect -f '{{.State.Running}}' ${APP_NAME}-smoke)
+                    docker logs ${APP_NAME}-smoke || true
+                    docker rm -f ${APP_NAME}-smoke
+                    if [ "\$RUNNING" != "true" ]; then
+                        echo "Smoke test failed: container exited"
+                        exit 1
+                    fi
+                """
+            }
+        }
+
+        stage('Deploy (local production)') {
+            steps {
+                sh """
+                    docker stop ${PROD_NAME} 2>/dev/null || true
+                    docker rm -f ${PROD_NAME} 2>/dev/null || true
+                    docker run -d \\
+                        --name ${PROD_NAME} \\
+                        --restart unless-stopped \\
+                        ${APP_NAME}:${VERSION}
+                    sleep 15
+                    RUNNING=\$(docker inspect -f '{{.State.Running}}' ${PROD_NAME})
+                    echo "Container ${PROD_NAME} running=\$RUNNING"
+                    if [ "\$RUNNING" != "true" ]; then
+                        docker logs ${PROD_NAME} || true
+                        exit 1
+                    fi
+                """
+            }
+        }
+
+        stage('Publish to Nexus') {
+            steps {
+                withCredentials([usernamePassword(credentialsId: 'nexus-credentials',
+                                                  usernameVariable: 'NEXUS_USER',
+                                                  passwordVariable: 'NEXUS_PASS')]) {
+                    sh """
+                        docker save ${APP_NAME}:${VERSION} | gzip > ${APP_NAME}-${VERSION}-image.tar.gz
+                        curl --fail -sS -u "\$NEXUS_USER:\$NEXUS_PASS" \\
+                            --upload-file ${APP_NAME}-${VERSION}-image.tar.gz \\
+                            ${NEXUS_URL}/repository/${RAW_REPO}/${ART_DIR}/${APP_NAME}/${VERSION}/${APP_NAME}-${VERSION}-image.tar.gz
+                        tar -czf ${APP_NAME}-${VERSION}-binary.tar.gz -C dist tspice_laboratory
+                        curl --fail -sS -u "\$NEXUS_USER:\$NEXUS_PASS" \\
+                            --upload-file ${APP_NAME}-${VERSION}-binary.tar.gz \\
+                            ${NEXUS_URL}/repository/${RAW_REPO}/${ART_DIR}/${APP_NAME}/${VERSION}/${APP_NAME}-${VERSION}-binary.tar.gz
+                    """
+                }
             }
         }
     }
 
     post {
+        always {
+            script {
+                def statuses = [:]
+                try {
+                    currentBuild.rawBuild.execution.nodes.each { node ->
+                        statuses[node.displayName] = (node.result ?: 'IN_PROGRESS').toString()
+                    }
+                } catch (e) {
+                    echo "Could not collect stage statuses: ${e.message}"
+                }
+                def payload = writeJSON returnText: true, json: [
+                    job      : env.JOB_NAME,
+                    build    : env.BUILD_NUMBER.toInteger(),
+                    result   : currentBuild.currentResult,
+                    version  : env.VERSION,
+                    commit   : sh(script: 'git rev-parse HEAD', returnStdout: true).trim(),
+                    stages   : statuses
+                ]
+                writeFile file: 'build-status.json', text: payload
+                archiveArtifacts artifacts: 'build-status.json', allowEmptyArchive: true
+                try {
+                    withCredentials([usernamePassword(credentialsId: 'nexus-credentials',
+                                                      usernameVariable: 'NEXUS_USER',
+                                                      passwordVariable: 'NEXUS_PASS')]) {
+                        sh """
+                            curl --fail -sS -u "\$NEXUS_USER:\$NEXUS_PASS" \\
+                                --upload-file build-status.json \\
+                                ${NEXUS_URL}/repository/${RAW_REPO}/statuses/${env.BUILD_NUMBER}/build-status.json || true
+                        """
+                    }
+                } catch (e) {
+                    echo "Could not publish build status to Nexus: ${e.message}"
+                }
+            }
+        }
         success {
-            echo "Deployment successful!"
-            slackSend channel: '#deployments', message: "✅ Deployment of ${APP_NAME}:${VERSION} (with Neo4j) successful!"
+            echo "SUCCESS: ${APP_NAME}:${VERSION} deployed to local production (${PROD_NAME})"
         }
         failure {
-            echo "Deployment failed!"
-            slackSend channel: '#deployments', message: "❌ Deployment of ${APP_NAME}:${VERSION} failed. Check Nexus for stage logs."
+            echo "FAILURE: pipeline for ${APP_NAME}:${VERSION} failed. Check stage logs above."
         }
     }
 }
