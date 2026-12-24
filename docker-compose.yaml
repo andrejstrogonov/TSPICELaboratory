@@ -68,6 +68,55 @@ services:
       - /dev/kmsg
 
   # ----------------------------------------------------
+  # OBSERVABILITY: LOKI (LOGS) + TEMPO (TRACES) + ALLOY (COLLECTOR)
+  # ----------------------------------------------------
+  loki:
+    image: grafana/loki:latest
+    container_name: tspice_loki
+    restart: unless-stopped
+    command:
+      - -config.file=/etc/loki/loki.yaml
+    ports:
+      - "3100:3100"   # HTTP API (push/query)
+    volumes:
+      - ./monitoring/loki/loki.yaml:/etc/loki/loki.yaml:ro
+      - loki-data:/loki
+
+  tempo:
+    image: grafana/tempo:latest
+    container_name: tspice_tempo
+    restart: unless-stopped
+    user: "0:0"
+    command:
+      - -config.file=/etc/tempo/tempo.yaml
+    ports:
+      - "3200:3200"   # HTTP API (query / metrics for Grafana)
+    volumes:
+      - ./monitoring/tempo/tempo.yaml:/etc/tempo/tempo.yaml:ro
+      - tempo-data:/var/tempo
+
+  alloy:
+    image: grafana/alloy:latest
+    container_name: tspice_alloy
+    restart: unless-stopped
+    command:
+      - run
+      - /etc/alloy/config.alloy
+      - --storage.path=/var/lib/alloy/data
+      - --server.http.listen-addr=0.0.0.0:12345
+    ports:
+      - "12345:12345" # Alloy UI и self-metrics для Prometheus
+      - "4317:4317"   # OTLP gRPC (трейсы приложений -> Alloy -> Tempo)
+      - "4318:4318"   # OTLP HTTP
+    volumes:
+      - ./monitoring/alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - alloy-data:/var/lib/alloy/data
+    depends_on:
+      - loki
+      - tempo
+
+  # ----------------------------------------------------
   # SONATYPE NEXUS ARTIFACTORY
   # ----------------------------------------------------
   nexus:
@@ -81,6 +130,23 @@ services:
       - ./nexus-data:/nexus-data
     environment:
       - NEXUS_CONTEXT=ROOT
+
+  # ----------------------------------------------------
+  # CI: JENKINS (порт 8084, т.к. 8083 занят другим проектом)
+  # ----------------------------------------------------
+  jenkins:
+    image: jenkins/jenkins:lts
+    container_name: tspice_jenkins
+    restart: unless-stopped
+    user: "0:0"   # доступ к docker.sock от имени jenkins внутри контейнера
+    ports:
+      - "8084:8080"    # Web UI (http://localhost:8084)
+      - "50001:50000"  # inbound agents
+    environment:
+      - JENKINS_SLAVE_AGENT_PORT=50000
+    volumes:
+      - jenkins-home:/var/jenkins_home
+      - /var/run/docker.sock:/var/run/docker.sock
 
   # ----------------------------------------------------
   # 1. DEVELOPMENT ENVIRONMENT (DEV)
@@ -192,3 +258,7 @@ services:
 volumes:
   prometheus-data:
   grafana-data:
+  loki-data:
+  tempo-data:
+  alloy-data:
+  jenkins-home:
