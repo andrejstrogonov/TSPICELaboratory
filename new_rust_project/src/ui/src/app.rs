@@ -56,6 +56,11 @@ use tspice_solver::yield_mc::{
 #[cfg(feature = "gpu-volume")]
 pub mod volume_view;
 
+/// Расчёт характеристик прибора по параметрам и рассчитанным кривым
+/// (аналог текстового отчёта master-версии: VTH, SS, Ion/Ioff, gm, Ron/gds,
+/// Cgg/CGSO/CGDO, R_on/R_off, V_set/V_reset).
+pub mod characteristics;
+
 /// Тип GPU-состояния объёмного рендера; `()` — фолбэк без wgpu-фичи
 /// (плоские сечения egui-painter'ом).
 #[cfg(feature = "gpu-volume")]
@@ -533,6 +538,8 @@ pub struct TspiceWorkbenchApp {
     csv_path: String,
     plots: Vec<CurveResult>,
     metrics: BTreeMap<String, f64>,
+    /// Рассчитанные характеристики прибора (таблица «Характеристики прибора»).
+    characteristics: Vec<characteristics::CharRow>,
     lab_fields: Vec<LabFieldVolume>,
     lab_field_index: usize,
     lab_view: Lab3dView,
@@ -673,6 +680,7 @@ impl Default for TspiceWorkbenchApp {
             csv_path: String::new(),
             plots: Vec::new(),
             metrics: BTreeMap::new(),
+            characteristics: Vec::new(),
             lab_fields: Vec::new(),
             lab_field_index: 0,
             lab_view: Lab3dView::default(),
@@ -832,6 +840,12 @@ impl TspiceWorkbenchApp {
         Ok(self.device.clone())
     }
 
+    /// Пересчитать таблицу характеристик прибора по текущим кривым и метрикам.
+    fn update_characteristics(&mut self) {
+        self.characteristics =
+            characteristics::compute_characteristics(&self.device, &self.plots, &self.metrics);
+    }
+
     fn run_pde(&mut self) -> Result<(), String> {
         let device = self.validated_device()?;
         if !device.kind.is_mos() {
@@ -845,6 +859,7 @@ impl TspiceWorkbenchApp {
         self.plots = curves;
         self.last_backend = backend;
         self.output_text.clear();
+        self.update_characteristics();
         Ok(())
     }
 
@@ -1000,6 +1015,7 @@ impl TspiceWorkbenchApp {
         self.plots = curves;
         self.last_backend = format!("{backend} · {}", transport.backend);
         self.output_text.clear();
+        self.update_characteristics();
         Ok(())
     }
 
@@ -1121,6 +1137,7 @@ impl TspiceWorkbenchApp {
                     }
                     self.status = format!("«{label}» завершён. Бэкенд: {}", outcome.backend);
                     self.error = None;
+                    self.update_characteristics();
                 }
                 Err((label, e)) => {
                     self.error = Some(e.clone());
@@ -1179,6 +1196,7 @@ impl TspiceWorkbenchApp {
         ];
         self.last_backend = pot.backend;
         self.output_text.clear();
+        self.update_characteristics();
         Ok(())
     }
 
@@ -1278,6 +1296,7 @@ impl TspiceWorkbenchApp {
         self.last_backend = format!("{} · {}", field.backend, plan.scheme_label);
         self.quantum_plan = Some(plan);
         self.output_text.clear();
+        self.update_characteristics();
         Ok(())
     }
 
@@ -1652,6 +1671,7 @@ impl TspiceWorkbenchApp {
             self.lab_fields.clear();
             self.lab_field_index = 0;
             self.quantum_plan = None;
+            self.update_characteristics();
         }
         ui.text_edit_singleline(&mut self.device_name);
         egui::Grid::new("device_grid")
@@ -1785,9 +1805,25 @@ impl TspiceWorkbenchApp {
                 ui.separator();
                 self.raytrace_ui(ui);
                 ui.separator();
-                if !self.metrics.is_empty() {
-                    egui::CollapsingHeader::new("Метрики")
+                if !self.characteristics.is_empty() {
+                    egui::CollapsingHeader::new("Характеристики прибора")
                         .default_open(true)
+                        .show(ui, |ui| {
+                            egui::Grid::new("characteristics_grid")
+                                .striped(true)
+                                .num_columns(2)
+                                .show(ui, |ui| {
+                                    for (name, value) in &self.characteristics {
+                                        ui.label(name);
+                                        ui.label(RichText::new(value).strong());
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                }
+                if !self.metrics.is_empty() {
+                    egui::CollapsingHeader::new("Метрики расчёта")
+                        .default_open(false)
                         .show(ui, |ui| {
                             egui::Grid::new("metrics").striped(true).show(ui, |ui| {
                                 for (k, v) in &self.metrics {
@@ -1798,24 +1834,7 @@ impl TspiceWorkbenchApp {
                             });
                         });
                 }
-                if !self.plots.is_empty() {
-                    let plot = Plot::new("results_plot")
-                        .height(320.0_f32)
-                        .legend(Legend::default());
-                    plot.show(ui, |plot_ui| {
-                        for curve in &self.plots {
-                            let points: Vec<[f64; 2]> = curve
-                                .x
-                                .iter()
-                                .zip(curve.y.iter())
-                                .map(|(&x, &y)| [x, y])
-                                .collect();
-                            plot_ui.line(
-                                Line::new(PlotPoints::from(points)).name(curve.label.clone()),
-                            );
-                        }
-                    });
-                }
+                self.results_plots_ui(ui, &mut Vec::new());
                 if !self.output_text.is_empty() {
                     ui.separator();
                     ui.label("Экспорт / модель");
@@ -1831,6 +1850,102 @@ impl TspiceWorkbenchApp {
                 }
             });
         });
+    }
+
+    // ------------------------------------------------------------------
+    // UI: графики результатов
+    // ------------------------------------------------------------------
+
+    /// Графики результатов: отдельный Plot на каждую группу кривых
+    /// (Id–Vg, Id–Vd, Cgg, память, профили) с подписями осей — как в
+    /// matplotlib-версии master. Смешение кривых с разными единицами на одной
+    /// шкале (старый единый график) делало большинство кривых невидимыми.
+    /// Для Id–Vg добавляется логарифмический график подпороговой области.
+    /// `rects` — список (id группы, выделенный прямоугольник) для тестов.
+    fn results_plots_ui(&self, ui: &mut egui::Ui, rects: &mut Vec<(String, egui::Rect)>) {
+        if self.plots.is_empty() {
+            ui.label(
+                RichText::new("Графики появятся после расчёта характеристик.")
+                    .weak()
+                    .italics(),
+            );
+            return;
+        }
+        let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+        for (idx, curve) in self.plots.iter().enumerate() {
+            if let Some(group) = groups.iter_mut().find(|(kind, _)| *kind == curve.kind) {
+                group.1.push(idx);
+            } else {
+                groups.push((curve.kind.clone(), vec![idx]));
+            }
+        }
+        for (kind, indices) in &groups {
+            let first = &self.plots[indices[0]];
+            let (title, x_label, y_label) = curve_group_meta(kind, first);
+            let plot_title = if indices.len() > 1 {
+                title
+            } else {
+                first.label.clone()
+            };
+            ui.label(RichText::new(plot_title).strong());
+            let plot = Plot::new(format!("plot_{kind}"))
+                .height(300.0_f32)
+                .legend(Legend::default())
+                .x_axis_label(x_label)
+                .y_axis_label(y_label);
+            let response = plot.show(ui, |plot_ui| {
+                for &i in indices {
+                    let curve = &self.plots[i];
+                    let points: Vec<[f64; 2]> = curve
+                        .x
+                        .iter()
+                        .zip(curve.y.iter())
+                        .filter(|(x, y)| x.is_finite() && y.is_finite())
+                        .map(|(&x, &y)| [x, y])
+                        .collect();
+                    if points.is_empty() {
+                        continue;
+                    }
+                    plot_ui.line(Line::new(PlotPoints::from(points)).name(curve.label.clone()));
+                }
+            });
+            rects.push((kind.clone(), response.response.rect));
+            if kind == "idvg" {
+                let log_lines: Vec<(String, Vec<[f64; 2]>)> = indices
+                    .iter()
+                    .filter_map(|&i| {
+                        let curve = &self.plots[i];
+                        let points: Vec<[f64; 2]> = curve
+                            .x
+                            .iter()
+                            .zip(curve.y.iter())
+                            .filter(|(x, y)| x.is_finite() && y.is_finite() && **y > 1e-30)
+                            .map(|(&x, &y)| [x, y.log10()])
+                            .collect();
+                        if points.is_empty() {
+                            None
+                        } else {
+                            Some((curve.label.clone(), points))
+                        }
+                    })
+                    .collect();
+                if !log_lines.is_empty() {
+                    ui.label(RichText::new("Id–Vg (логарифмическая шкала)").strong());
+                    let log_response = Plot::new(format!("plot_{kind}_log"))
+                        .height(300.0_f32)
+                        .legend(Legend::default())
+                        .x_axis_label("Vg [В]")
+                        .y_axis_label("log₁₀(Id) [А]")
+                        .show(ui, |plot_ui| {
+                            for (name, points) in log_lines {
+                                plot_ui.line(Line::new(PlotPoints::from(points)).name(name));
+                            }
+                        });
+                    rects.push((format!("{kind}_log"), log_response.response.rect));
+                }
+            }
+            ui.add_space(8.0);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -5989,6 +6104,64 @@ fn append_lab_field_quad(
 }
 
 #[cfg_attr(not(feature = "gpu-volume"), allow(unused_variables))]
+/// Человекочитаемые заголовок и подписи осей для группы кривых (по kind).
+/// Для неизвестных групп — собственные имя/оси самой кривой.
+fn curve_group_meta(kind: &str, first: &CurveResult) -> (String, String, String) {
+    match kind {
+        "idvg" => (
+            "Передаточные характеристики Id–Vg".into(),
+            "Vg [В]".into(),
+            "Id [А]".into(),
+        ),
+        "idvd" => (
+            "Выходные характеристики Id–Vd".into(),
+            "Vd [В]".into(),
+            "Id [А]".into(),
+        ),
+        "cv_cgg" => (
+            "Ёмкость затвора Cgg–Vg".into(),
+            "Vg [В]".into(),
+            "Cgg [Ф]".into(),
+        ),
+        "memristor_iv" => (
+            "ВАХ памяти (петля гистерезиса I–V)".into(),
+            "V [В]".into(),
+            "I [А]".into(),
+        ),
+        "memristor_resistance" => (
+            "Эволюция сопротивления R(t)".into(),
+            "t [с]".into(),
+            "R [Ом]".into(),
+        ),
+        "memory_idvg" => (
+            "Передаточная характеристика памяти Id–Vg".into(),
+            "Vg [В]".into(),
+            "Id [А]".into(),
+        ),
+        "temperature_z" => (
+            "Профиль температуры T(z)".into(),
+            "z [узел]".into(),
+            "T [K]".into(),
+        ),
+        "potential" => ("Потенциал V(x)".into(), "x [узел]".into(), "V [В]".into()),
+        "efield" => (
+            "Напряжённость поля |E(x)|".into(),
+            "x [узел]".into(),
+            "|E| [В/м]".into(),
+        ),
+        "carrier_density" => (
+            "Плотность носителей n(z)".into(),
+            "z [узел]".into(),
+            "n [см⁻³]".into(),
+        ),
+        _ => (
+            first.label.clone(),
+            first.x_name.clone(),
+            first.y_name.clone(),
+        ),
+    }
+}
+
 fn lab_3d_field_ui(
     ui: &mut egui::Ui,
     geometry: &DeviceGeometry,
@@ -7260,6 +7433,90 @@ mod tests {
             .all(|value| value.is_finite() && *value > 0.0));
         if plan.use_gpu {
             assert!(app.lab_fields[0].backend.contains("GPU"));
+        }
+    }
+
+    #[test]
+    fn run_memory_populates_memristor_characteristics_and_plots() {
+        let mut app = TspiceWorkbenchApp::default();
+        app.device = Device::new("mrs", DeviceKind::Memristor);
+        app.device_name = "mrs".into();
+        app.grid = (5, 3, 5);
+        app.run_memory().expect("memory characteristics");
+        let names: Vec<&str> = app
+            .characteristics
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert!(names.contains(&"R_on (LRS)"), "{names:?}");
+        assert!(names.contains(&"R_off (HRS)"), "{names:?}");
+        assert!(names.contains(&"R_off / R_on"), "{names:?}");
+        assert!(names.contains(&"Размах состояния Δx"), "{names:?}");
+        let kinds: Vec<&str> = app.plots.iter().map(|c| c.kind.as_str()).collect();
+        assert!(kinds.contains(&"memristor_iv"), "{kinds:?}");
+        assert!(kinds.contains(&"memristor_resistance"), "{kinds:?}");
+    }
+
+    #[test]
+    fn run_pde_populates_device_characteristics_panel() {
+        let mut app = TspiceWorkbenchApp::default();
+        app.run_pde().expect("pde characteristics");
+        let names: Vec<&str> = app
+            .characteristics
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert!(names.contains(&"Cox (оксид затвора)"), "{names:?}");
+        assert!(names.contains(&"Ion (макс. Id)"), "{names:?}");
+        assert!(names.contains(&"SS (подпороговый наклон)"), "{names:?}");
+        assert!(names.contains(&"gm_max"), "{names:?}");
+        assert!(names.contains(&"Cgg (средн.)"), "{names:?}");
+        for (_, value) in &app.characteristics {
+            assert!(!value.contains("NaN") && !value.contains("—"), "{value}");
+        }
+    }
+
+    #[test]
+    fn results_plots_render_as_separate_finite_plots() {
+        let mut app = TspiceWorkbenchApp::default();
+        app.run_pde().expect("pde characteristics");
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 800.0),
+        ));
+        let app_cell = std::cell::RefCell::new(&mut app);
+        let captured: std::cell::RefCell<Vec<(String, egui::Rect)>> =
+            std::cell::RefCell::new(Vec::new());
+        for _ in 0..2 {
+            let captured_ref = &captured;
+            ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let mut rects = Vec::new();
+                            app_cell
+                                .borrow_mut()
+                                .results_plots_ui(ui, &mut rects);
+                            captured_ref.replace(rects);
+                        });
+                });
+            });
+        }
+        let rects = captured.into_inner();
+        let ids: Vec<&str> = rects.iter().map(|(id, _)| id.as_str()).collect();
+        // PDE даёт отдельные группы: Id–Vg, log Id–Vg, Cgg, Id–Vd — не один единый график.
+        assert!(ids.contains(&"idvg"), "{ids:?}");
+        assert!(ids.contains(&"idvg_log"), "{ids:?}");
+        assert!(ids.contains(&"cv_cgg"), "{ids:?}");
+        assert!(ids.contains(&"idvd"), "{ids:?}");
+        for (id, rect) in &rects {
+            assert!(rect.is_finite(), "{id}: rect не конечен: {rect:?}");
+            assert!(rect.width() > 100.0, "{id}: rect слишком узкий: {rect:?}");
+            assert!(rect.height() > 100.0, "{id}: rect слишком низкий: {rect:?}");
         }
     }
 }

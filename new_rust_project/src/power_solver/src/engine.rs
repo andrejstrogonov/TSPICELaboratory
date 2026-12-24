@@ -600,6 +600,12 @@ pub fn solve_quasistatic_electric_field(
     ))
 }
 
+/// A-5 · Публичный маппинг доменного прибора в параметры экстрактора
+/// (нужен UI для расчёта характеристик прибора по рассчитанным кривым).
+pub fn device_extraction_params(device: &Device) -> crate::extraction::DeviceParameters {
+    device.to_extraction()
+}
+
 /// A-5 · Экстракция компактной модели (BSIM4 / BSIM-CMG / поведенческая) + SPICE/JSON.
 pub fn extract_compact_model(
     device: &Device,
