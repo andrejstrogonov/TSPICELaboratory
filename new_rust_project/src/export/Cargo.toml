@@ -1,0 +1,19 @@
+[package]
+name = "tspice_export"
+version = "0.1.0"
+edition = "2021"
+description = "Publication-grade vector/raster export for TSPICE Laboratory curves and field maps"
+authors = ["TSPICE Laboratory"]
+
+[lib]
+name = "tspice_export"
+path = "src/lib.rs"
+
+[dependencies]
+ab_glyph = "0.2"
+ab_glyph_rasterizer = "0.1"
+flate2 = "1"
+png = "0.17"
+
+[dev-dependencies]
+tempfile = "3"
