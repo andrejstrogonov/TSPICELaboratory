@@ -786,6 +786,11 @@ impl TspiceWorkbenchApp {
     #[cfg_attr(not(feature = "gpu-volume"), allow(unused_mut, unused_variables))]
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let mut app = Self::default();
+        // Колесо мыши прокручивает однонаправленные ScrollArea без Shift
+        // (в частности горизонтальную полосу вкладок).
+        cc.egui_ctx.style_mut(|style| {
+            style.always_scroll_the_only_direction = true;
+        });
         #[cfg(feature = "gpu-volume")]
         {
             app.volume_gpu = volume_view::VolumeGpu::from_creation(cc);
@@ -5657,7 +5662,8 @@ impl TspiceWorkbenchApp {
     }
 
     fn tab_bar_ui(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        egui::ScrollArea::horizontal().show(ui, |ui| {
+            ui.horizontal(|ui| {
             for (tab, label) in [
                 (Tab::Lab, "Лаборатория"),
                 (Tab::Operations, "Операции"),
@@ -5677,6 +5683,7 @@ impl TspiceWorkbenchApp {
             ] {
                 ui.selectable_value(&mut self.tab, tab, label);
             }
+            });
         });
     }
 }
@@ -7039,22 +7046,29 @@ impl eframe::App for TspiceWorkbenchApp {
             });
         });
 
-        egui::CentralPanel::default().show(ctx, |ui| match self.tab {
-            Tab::Lab => self.lab_tab_ui(ui),
-            Tab::Operations => self.operations_tab_ui(ui),
-            Tab::Routes => self.routes_tab_ui(ui),
-            Tab::Batches => self.batches_tab_ui(ui),
-            Tab::Jobs => self.jobs_tab_ui(ui),
-            Tab::Calc => self.calc_tab_ui(ui),
-            Tab::Materials => self.materials_tab_ui(ui),
-            Tab::Pdk => self.pdk_tab_ui(ui),
-            Tab::PdkLayers => self.pdk_layers_tab_ui(ui),
-            Tab::Presets => self.presets_tab_ui(ui),
-            Tab::Lattice => self.lattice_tab_ui(ui),
-            Tab::Defects => self.defects_tab_ui(ui),
-            Tab::SystemScan => self.system_scan_tab_ui(ui),
-            Tab::Neural => self.neural_tab_ui(ui),
-            Tab::TestCells => self.testcells_tab_ui(ui),
+        egui::CentralPanel::default().show(ctx, |ui| {
+            // Весь контент активной вкладки прокручивается одним колесом:
+            // без этого внешняя колонка (графики, 3D-вид, таблицы) обрезалась
+            // по высоте окна и была недостижима.
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| match self.tab {
+                    Tab::Lab => self.lab_tab_ui(ui),
+                    Tab::Operations => self.operations_tab_ui(ui),
+                    Tab::Routes => self.routes_tab_ui(ui),
+                    Tab::Batches => self.batches_tab_ui(ui),
+                    Tab::Jobs => self.jobs_tab_ui(ui),
+                    Tab::Calc => self.calc_tab_ui(ui),
+                    Tab::Materials => self.materials_tab_ui(ui),
+                    Tab::Pdk => self.pdk_tab_ui(ui),
+                    Tab::PdkLayers => self.pdk_layers_tab_ui(ui),
+                    Tab::Presets => self.presets_tab_ui(ui),
+                    Tab::Lattice => self.lattice_tab_ui(ui),
+                    Tab::Defects => self.defects_tab_ui(ui),
+                    Tab::SystemScan => self.system_scan_tab_ui(ui),
+                    Tab::Neural => self.neural_tab_ui(ui),
+                    Tab::TestCells => self.testcells_tab_ui(ui),
+                });
         });
     }
 }
