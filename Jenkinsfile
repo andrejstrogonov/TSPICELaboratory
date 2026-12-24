@@ -14,6 +14,8 @@ pipeline {
         RAW_REPO    = 'pipeline-statuses'
         ART_DIR     = 'artifacts'
         PROD_NAME   = 'tspice-lab-prod'
+        // Публикация в Nexus включается после его настройки: -PNEXUS_ENABLED=true
+        NEXUS_ENABLED = "${env.NEXUS_ENABLED ?: 'false'}"
     }
 
     stages {
@@ -111,6 +113,7 @@ pipeline {
         }
 
         stage('Publish to Nexus') {
+            when { expression { return env.NEXUS_ENABLED == 'true' } }
             steps {
                 withCredentials([usernamePassword(credentialsId: 'nexus-credentials',
                                                   usernameVariable: 'NEXUS_USER',
