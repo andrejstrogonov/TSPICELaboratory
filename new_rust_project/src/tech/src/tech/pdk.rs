@@ -258,11 +258,9 @@ fn sanitize_ident(raw: &str) -> String {
 }
 
 struct TechParams {
-    ident: String,
     lib: String,
     cell: String,
     subckt: String,
-    module_va: String,
     min_w_nm: i64,
     min_s_nm: i64,
     tox_nm: f64,
@@ -295,11 +293,9 @@ fn params_for(device: &Device, route: &Route) -> TechParams {
     };
     let _ = route;
     TechParams {
-        ident,
         lib,
         cell,
         subckt,
-        module_va: String::new(),
         min_w_nm,
         min_s_nm,
         tox_nm: device.tox_nm,

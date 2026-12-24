@@ -14,7 +14,6 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use tspice_solver::cell::{catalog_for_all_materials, CellKind};
 use tspice_solver::compute_control::{
     build_compute_control, ComputeControlReport, QuantumExecutionPlan,
 };
@@ -998,6 +997,7 @@ impl TspiceWorkbenchApp {
                 lab_fields,
                 backend: field.backend,
                 output: String::new(),
+                ..BgOutcome::default()
             })
         });
         Ok(())
@@ -5247,9 +5247,9 @@ impl TspiceWorkbenchApp {
                 .ctx()
                 .load_texture("raytrace_field", image, egui::TextureOptions::LINEAR);
             ui.add(
-                egui::Image::new(egui::ImageSource::Texture(&handle))
-                    .max_width(640.0)
-                    .max_height(480.0),
+                egui::Image::new(egui::ImageSource::Texture((&handle).into()))
+                .max_width(640.0)
+                .max_height(480.0),
             );
             ui.small(format!("Бекенд: {}", img.backend));
         }
@@ -5327,7 +5327,7 @@ impl TspiceWorkbenchApp {
                             heat_color(count as f32 / max_bin),
                         );
                     }
-                    painter.rect_filled(rect, 0.0, egui::Stroke::new(1.0, egui::Color32::GRAY).color);                });
+                    painter.rect_filled(rect, 0.0, egui::Stroke::new(1.0_f32, egui::Color32::GRAY).color);                });
         }
     }
 
@@ -5871,7 +5871,7 @@ fn lab_3d_field_ui(
                         ui.selectable_value(
                             selected_idx,
                             i,
-                            format!("{} [{}]", field.label, field.unit),
+                            format!("{} [{}] ({})", field.label, field.unit, field.kind),
                         );
                     }
                 });

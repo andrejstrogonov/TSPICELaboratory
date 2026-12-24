@@ -453,7 +453,7 @@ mod tests {
     #[test]
     fn backward_render_produces_image() {
         let values: Vec<f32> = (0..8 * 8 * 8)
-            .map(|i| ((i % 17) as f32 / 16.0))
+            .map(|i| (i % 17) as f32 / 16.0)
             .collect();
         let params = RayTraceParams {
             width: 64,

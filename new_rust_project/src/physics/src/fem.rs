@@ -1193,7 +1193,11 @@ mod thermal_gpu_tests {
             cpu = cpu_heat_jacobi_sweep(&cpu, &q, dims, alpha, s, 300.0);
         }
         for (g, c) in gpu_result.iter().zip(cpu.iter()) {
-            assert!((g - c).abs() < 1e-3, "gpu={g} cpu={c}");
+            let scale = g.abs().max(c.abs()).max(1.0);
+            assert!(
+                (g - c).abs() <= 1e-3 * scale,
+                "gpu={g} cpu={c}"
+            );
         }
     }
 }

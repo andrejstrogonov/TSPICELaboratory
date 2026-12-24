@@ -43,7 +43,7 @@ fn quantum_poisson_finfet_2d() {
 
 #[test]
 fn quantum_poisson_supported_families_only() {
-    let mut d = Device::new("mem_01", DeviceKind::Memristor);
+    let d = Device::new("mem_01", DeviceKind::Memristor);
     d.validate().expect("valid memristor");
     let r = tspice_solver::solve_quantum_charge_distribution(
         &d, 1.0, 0.05, "2d", (17, 7, 17), 0.26, false,

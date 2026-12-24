@@ -504,67 +504,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
-const WG_PROCESS_ANNEAL_REACTIONS: &str = r#"
-@group(0) @binding(0) var<storage, read> bulk: array<vec4<f32>>;
-@group(0) @binding(1) var<storage, read> boundary: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read> params: array<f32>;
-@group(0) @binding(3) var<storage, read_write> next_bulk: array<vec4<f32>>;
-@group(0) @binding(4) var<storage, read_write> next_boundary: array<vec4<f32>>;
-
-fn recombination_extent(maximum: f32, interstitial: f32, vacancy: f32) -> f32 {
-    var low = 0.0;
-    var high = maximum;
-    for (var iteration = 0u; iteration < 32u; iteration = iteration + 1u) {
-        let middle = 0.5 * (low + high);
-        let residual = middle - params[0] * (interstitial - middle) * (vacancy - middle);
-        if (residual > 0.0) { high = middle; } else { low = middle; }
-    }
-    return 0.5 * (low + high);
-}
-
-fn cluster_extent(maximum: f32, interstitial: f32) -> f32 {
-    var low = 0.0;
-    var high = maximum;
-    for (var iteration = 0u; iteration < 32u; iteration = iteration + 1u) {
-        let middle = 0.5 * (low + high);
-        let remaining = interstitial - 2.0 * middle;
-        let residual = middle - params[1] * remaining * remaining;
-        if (residual > 0.0) { high = middle; } else { low = middle; }
-    }
-    return 0.5 * (low + high);
-}
-
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let index = gid.x;
-    if (index >= arrayLength(&bulk)) { return; }
-    var fields = bulk[index];
-    var surface = boundary[index];
-    let interstitial_before = fields.y;
-    let vacancy_before = fields.z;
-    let recombined = recombination_extent(
-        min(interstitial_before, vacancy_before),
-        interstitial_before,
-        vacancy_before
-    );
-    fields.y = max(interstitial_before - recombined, 0.0);
-    fields.z = max(vacancy_before - recombined, 0.0);
-    let clustered = cluster_extent(0.5 * fields.y, fields.y);
-    fields.y = max(fields.y - 2.0 * clustered, 0.0);
-    fields.w = fields.w + clustered;
-    let dissolved = fields.w * (1.0 - exp(-params[2]));
-    fields.w = fields.w - dissolved;
-    fields.y = fields.y + 2.0 * dissolved;
-    if (surface.y > 0.5) {
-        let segregated = fields.x * (1.0 - exp(-params[3]));
-        fields.x = fields.x - segregated;
-        surface.x = surface.x + segregated;
-    }
-    next_bulk[index] = fields;
-    next_boundary[index] = surface;
-}
-"#;
-
 const WG_DENSITY: &str = r#"
 @group(0) @binding(0) var<storage, read> defects: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read> params_f: array<f32>;
@@ -3408,6 +3347,36 @@ impl GpuRuntime {
                         },
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
                 ],
             });
         let pipeline_layout = self
@@ -3437,6 +3406,18 @@ impl GpuRuntime {
                     wgpu::BindGroupEntry {
                         binding: 1,
                         resource: target.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: q_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: prm_u_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: prm_f_buffer.as_entire_binding(),
                     },
                 ],
             })
