@@ -12,6 +12,7 @@ use egui_plot::{Legend, Line, Plot, PlotPoints};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tspice_solver::compute_control::{
@@ -50,6 +51,17 @@ use tspice_solver::test_cells::{run_cell_set, TestBenchConfig, TestCell, TestCel
 use tspice_solver::yield_mc::{
     default_substrate_specs, simulate_yield_monte_carlo, YieldMcConfig, YieldMcSummary,
 };
+
+/// Объёмный GPU-рендеринг полей (volume ray marching, wgpu).
+#[cfg(feature = "gpu-volume")]
+pub mod volume_view;
+
+/// Тип GPU-состояния объёмного рендера; `()` — фолбэк без wgpu-фичи
+/// (плоские сечения egui-painter'ом).
+#[cfg(feature = "gpu-volume")]
+use volume_view::VolumeGpu;
+#[cfg(not(feature = "gpu-volume"))]
+type VolumeGpu = ();
 
 const DEFAULT_DB_PATH: &str = "data/tspice_lab.sqlite";
 
@@ -492,6 +504,9 @@ struct Lab3dView {
     zoom: f32,
     show_layers: bool,
     show_field: bool,
+    /// Параметры объёмного GPU-рендера (только с фичей gpu-volume).
+    #[cfg(feature = "gpu-volume")]
+    volume: volume_view::VolumeViewParams,
 }
 
 impl Default for Lab3dView {
@@ -502,6 +517,8 @@ impl Default for Lab3dView {
             zoom: 1.0,
             show_layers: true,
             show_field: true,
+            #[cfg(feature = "gpu-volume")]
+            volume: Default::default(),
         }
     }
 }
@@ -519,6 +536,8 @@ pub struct TspiceWorkbenchApp {
     lab_fields: Vec<LabFieldVolume>,
     lab_field_index: usize,
     lab_view: Lab3dView,
+    /// GPU-состояние объёмного рендера (None — fallback или glow-рендерер).
+    volume_gpu: Option<Arc<VolumeGpu>>,
     output_text: String,
     status: String,
     error: Option<String>,
@@ -756,11 +775,24 @@ impl Default for TspiceWorkbenchApp {
             testcell_selected: Vec::new(),
             testcell_config: TestBenchConfig::default(),
             testcell_reports: None,
+            volume_gpu: None,
         }
     }
 }
 
 impl TspiceWorkbenchApp {
+    /// Создание приложения; при wgpu-рендерере инициализирует объёмный
+    /// GPU-рендер полей (volume ray marching).
+    #[cfg_attr(not(feature = "gpu-volume"), allow(unused_mut, unused_variables))]
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut app = Self::default();
+        #[cfg(feature = "gpu-volume")]
+        {
+            app.volume_gpu = volume_view::VolumeGpu::from_creation(cc);
+        }
+        app
+    }
+
     fn run(&mut self, action: &RunAction) {
         self.error = None;
         let result = match action {
@@ -1743,6 +1775,7 @@ impl TspiceWorkbenchApp {
                     &self.lab_fields,
                     &mut self.lab_field_index,
                     &mut self.lab_view,
+                    self.volume_gpu.as_ref(),
                 );
                 ui.separator();
                 self.raytrace_ui(ui);
@@ -5889,6 +5922,7 @@ fn color_with_alpha(color: egui::Color32, alpha: u8) -> egui::Color32 {
     egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
 
+#[cfg_attr(feature = "gpu-volume", allow(dead_code))]
 fn lab_grid_point(
     display: &LabGeometryDisplay,
     shape: [usize; 3],
@@ -5919,6 +5953,7 @@ fn lab_grid_point(
     ]
 }
 
+#[cfg_attr(feature = "gpu-volume", allow(dead_code))]
 fn append_lab_field_quad(
     mesh: &mut egui::Mesh,
     projector: LabProjector,
@@ -5946,12 +5981,14 @@ fn append_lab_field_quad(
     depth * 0.25
 }
 
+#[cfg_attr(not(feature = "gpu-volume"), allow(unused_variables))]
 fn lab_3d_field_ui(
     ui: &mut egui::Ui,
     geometry: &DeviceGeometry,
     fields: &[LabFieldVolume],
     selected_idx: &mut usize,
     view: &mut Lab3dView,
+    volume_gpu: Option<&Arc<VolumeGpu>>,
 ) {
     ui.heading("3D-модель прибора и распределение поля");
     if fields.is_empty() {
@@ -5985,6 +6022,28 @@ fn lab_3d_field_ui(
         ui.add(egui::Slider::new(&mut view.yaw_deg, -180.0..=180.0).text("поворот"));
         ui.add(egui::Slider::new(&mut view.pitch_deg, -80.0..=80.0).text("наклон"));
         ui.add(egui::Slider::new(&mut view.zoom, 0.5..=2.0).text("масштаб"));
+        #[cfg(feature = "gpu-volume")]
+        {
+            ui.separator();
+            egui::ComboBox::from_id_source("volume_render_mode")
+                .selected_text(match view.volume.mode {
+                    0 => "Объём",
+                    1 => "Изоповерхности",
+                    _ => "Объём + изо",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut view.volume.mode, 0, "Объём");
+                    ui.selectable_value(&mut view.volume.mode, 1, "Изоповерхности");
+                    ui.selectable_value(&mut view.volume.mode, 2, "Объём + изо");
+                });
+            ui.add(
+                egui::Slider::new(&mut view.volume.opacity, 0.1..=5.0).text("плотность"),
+            );
+            ui.add(
+                egui::Slider::new(&mut view.volume.threshold, 0.0..=1.0).text("порог градиента"),
+            );
+            ui.add(egui::Slider::new(&mut view.volume.steps, 128..=256).text("шаги луча"));
+        }
     });
 
     let desired = egui::vec2(ui.available_width().max(420.0), 470.0);
@@ -6004,6 +6063,17 @@ fn lab_3d_field_ui(
         scale: (rect.width().min(rect.height()) * 0.44 * view.zoom).max(1.0),
         center: egui::pos2(rect.center().x, rect.center().y - 12.0),
     };
+
+    let selected_field = fields.get(*selected_idx);
+
+    // Объёмный GPU-рендер (volume ray marching): добавляется ДО граней слоёв,
+    // поэтому полупрозрачные каркасы прибора композитятся поверх поля.
+    #[cfg(feature = "gpu-volume")]
+    if view.show_field {
+        if let (Some(field), Some(gpu)) = (selected_field, volume_gpu) {
+            volume_view::lab_volume_gpu_ui(&painter, gpu, view, field, &display, rect);
+        }
+    }
 
     if view.show_layers {
         let mut faces: Vec<(f32, [egui::Pos2; 4], egui::Color32, egui::Stroke)> = Vec::new();
@@ -6057,6 +6127,7 @@ fn lab_3d_field_ui(
 
     let selected_field = fields.get(*selected_idx);
     if view.show_field {
+        #[cfg(not(feature = "gpu-volume"))]
         if let Some(field) = selected_field {
             let [nx, ny, nz] = field.shape;
             if nx > 1 && nz > 1 && ny > 0 {
@@ -6314,7 +6385,7 @@ fn lab_3d_field_ui(
     }
     ui.label(
         RichText::new(
-            "Поле интерполируется между узлами расчётной сетки и отображается залитыми сечениями X-Z / X-Y; Z-ось модели сжата для видимости тонких слоёв.",
+            "Поле рендерится непрерывно: объёмный ray marching по 3D-текстуре (Turbo-палитра, передаточная функция «значение + градиент», изоповерхности с Blinn-Phong и Френелем). Z-ось модели сжата для видимости тонких слоёв.",
         )
         .small(),
     );

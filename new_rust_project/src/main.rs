@@ -6,16 +6,24 @@
 
 use tspice_ui::TspiceWorkbenchApp;
 
+/// С фичей `gpu-volume` объёмные поля рендерятся wgpu-пайплайном
+/// (volume ray marching), поэтому выбирается wgpu-рендерер eframe.
+#[cfg(feature = "gpu-volume")]
+const RENDERER: eframe::Renderer = eframe::Renderer::Wgpu;
+#[cfg(not(feature = "gpu-volume"))]
+const RENDERER: eframe::Renderer = eframe::Renderer::Glow;
+
 fn main() -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(egui::vec2(1280.0, 800.0))
             .with_title("TSPICE Laboratory — 3D TCAD / PDK"),
+        renderer: RENDERER,
         ..Default::default()
     };
     eframe::run_native(
         "TSPICE Laboratory",
         options,
-        Box::new(|_cc| Box::new(TspiceWorkbenchApp::default()) as Box<dyn eframe::App>),
+        Box::new(|cc| Box::new(TspiceWorkbenchApp::new(cc)) as Box<dyn eframe::App>),
     )
 }

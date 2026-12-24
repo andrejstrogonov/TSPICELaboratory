@@ -51,10 +51,10 @@ struct VsOut {
 @vertex
 fn vs_main(@location(0) corner: vec3<f32>) -> VsOut {
     let world = mix(u.aabb_min.xyz, u.aabb_max.xyz, corner);
-    var out: VsOut;
-    out.clip = u.view_proj * vec4<f32>(world, 1.0);
-    out.world = world;
-    return out;
+    var vout: VsOut;
+    vout.clip = u.view_proj * vec4<f32>(world, 1.0);
+    vout.world = world;
+    return vout;
 }
 
 // Ray vs AABB: returns (t_near, t_far); t_near > t_far means "miss".
@@ -132,24 +132,109 @@ fn hash12(p_in: vec3<f32>) -> f32 {
     return fract((p.x + p.y) * p.z);
 }
 
-@fragment
-fn fs_main(
-    in: VsOut,
-    @builtin(frag_coord) frag: vec4<f32>,
-) -> @location(0) vec4<f32> {
+// Ray marching (t_far > t_near guaranteed by the caller). Returns
+// premultiplied color of the volume along the ray segment.
+fn march_volume(t_near: f32, t_far: f32, frag: vec2<f32>, dir: vec3<f32>) -> vec4<f32> {
+    if (t_near >= t_far) {
+        return vec4<f32>(0.0);
+    }
+
     let cam = u.cam_pos.xyz;
     let bmin = u.aabb_min.xyz;
     let bmax = u.aabb_max.xyz;
     let span = bmax - bmin;
-    let dir = normalize(in.world - cam);
 
-    var t_near = ray_aabb(cam, dir, bmin, bmax);
-    var t_far = t_near.y;
-    t_near = t_near.x;
-    if (t_near >= t_far) {
-        discard;
-        return vec4<f32>(0.0);
+    let mode = u32(u.params.x + 0.5);
+    let steps = u32(clamp(u.params.y, 32.0, 512.0));
+    let iso_count = u32(clamp(u.params.z, 0.0, 8.0));
+    let jitter_seed = u.params.w;
+    let vmin = u.value_range.x;
+    let inv_range = 1.0 / max(u.value_range.y - vmin, 1.0e-12);
+    let opacity_scale = max(u.value_range.z, 1.0e-3);
+    let threshold = u.value_range.w;
+    let grad_scale = max(u.grid_grad.x, 1.0e-6);
+    let dims = vec3<f32>(u.grid_grad.y, u.grid_grad.z, u.grid_grad.w);
+    let texel = 1.0 / max(dims, vec3<f32>(1.0));
+
+    let step_len = (t_far - t_near) / f32(steps);
+    // Hash jitter of the ray start — removes stepping/banding artifacts.
+    var t = t_near + step_len * hash12(vec3<f32>(frag, jitter_seed));
+
+    var acc_rgb = vec3<f32>(0.0); // premultiplied front-to-back accumulation
+    var acc_a = 0.0;
+    let light = normalize(vec3<f32>(0.45, -0.55, 0.7));
+    var prev_vn = -1.0;
+    var prev_t = t;
+
+    for (var i = 0u; i < steps; i = i + 1u) {
+        let p = cam + dir * t;
+        let uvw = (p - bmin) / span;
+        let raw = sample_field(uvw);
+        let vn = clamp((raw - vmin) * inv_range, 0.0, 1.0);
+
+        // --- Volume emission–absorption contribution (modes 0 and 2).
+        if (mode == 0u || mode == 2u) {
+            let g_raw = field_gradient(uvw, texel);
+            let g_vn = length(g_raw) * inv_range;
+            let edge = smoothstep(threshold, 1.0, g_vn * grad_scale);
+            let extinction = transfer_extinction(vn, edge) * opacity_scale;
+            let a_s = clamp(extinction * step_len, 0.0, 1.0);
+            acc_rgb += (1.0 - acc_a) * a_s * turbo(vn);
+            acc_a += (1.0 - acc_a) * a_s;
+        }
+
+        // --- Isosurface contribution (modes 1 and 2): linear refinement of
+        // every level crossing between the previous and current sample.
+        if (mode == 1u || mode == 2u) {
+            if (prev_vn >= 0.0 && acc_a < 0.98) {
+                for (var li = 0u; li < iso_count; li = li + 1u) {
+                    let level = clamp(u.iso_levels[li / 4u][li % 4u], 0.0, 1.0);
+                    let a0 = prev_vn - level;
+                    let a1 = vn - level;
+                    if (a0 * a1 < 0.0) {
+                        let f = a0 / (a0 - a1);
+                        let t_hit = prev_t + f * (t - prev_t);
+                        let p_hit = cam + dir * t_hit;
+                        let uvw_hit = clamp((p_hit - bmin) / span, vec3<f32>(0.0), vec3<f32>(1.0));
+                        let g_vn = field_gradient(uvw_hit, texel) * inv_range;
+                        var n = normalize(g_vn + vec3<f32>(1.0e-6));
+                        if (dot(n, dir) > 0.0) {
+                            n = -n; // face the camera
+                        }
+                        let level_color = turbo(level);
+                        let shaded = shade_isosurface(level_color, n, -dir, light);
+                        let iso_alpha = clamp(0.85 * opacity_scale, 0.0, 1.0);
+                        acc_rgb += (1.0 - acc_a) * iso_alpha * shaded;
+                        acc_a += (1.0 - acc_a) * iso_alpha;
+                        if (acc_a > 0.98) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (acc_a > 0.98) {
+            break;
+        }
+        prev_vn = vn;
+        prev_t = t;
+        t = t + step_len;
     }
+
+    return vec4<f32>(acc_rgb, acc_a);
+}
+
+@fragment
+fn fs_main(vin: VsOut) -> @location(0) vec4<f32> {
+    // В fragment-стадии @builtin(position) — координаты фрагмента в пикселях.
+    let frag = vin.clip;
+    let cam = u.cam_pos.xyz;
+    let dir = normalize(vin.world - cam);
+
+    let hit = ray_aabb(cam, dir, u.aabb_min.xyz, u.aabb_max.xyz);
+    let t_near = hit.x;
+    var t_far = hit.y;
 
     // Clip the ray against opaque geometry depth (scene pre-pass), so the
     // volume never bleeds over opaque elements in front of it.
@@ -168,89 +253,12 @@ fn fs_main(
             var scene = u.inv_view_proj * ndc;
             scene = scene / scene.w;
             t_far = min(t_far, dot(scene.xyz - cam, dir));
-            if (t_near >= t_far) {
-                discard;
-                return vec4<f32>(0.0);
-            }
         }
     }
 
-    let mode = u32(u.params.x + 0.5);
-    let steps = u32(clamp(u.params.y, 32.0, 512.0));
-    let iso_count = u32(clamp(u.params.z, 0.0, 8.0));
-    let jitter_seed = u.params.w;
-    let vmin = u.value_range.x;
-    let inv_range = 1.0 / max(u.value_range.y - vmin, 1.0e-12);
-    let opacity_scale = max(u.value_range.z, 1.0e-3);
-    let threshold = u.value_range.w;
-    let grad_scale = max(u.grid_grad.x, 1.0e-6);
-    let dims = vec3<f32>(u.grid_grad.y, u.grid_grad.z, u.grid_grad.w);
-    let texel = 1.0 / max(dims, vec3<f32>(1.0));
-
-    let step_len = (t_far - t_near) / f32(steps);
-    // Hash jitter of the ray start — removes stepping/banding artifacts.
-    var t = t_near + step_len * hash12(vec3<f32>(frag.xy, jitter_seed));
-
-    var acc = vec4<f32>(0.0); // premultiplied front-to-back accumulation
-    let light = normalize(vec3<f32>(0.45, -0.55, 0.7));
-    var prev_vn = -1.0;
-    var prev_t = t;
-
-    for (var i = 0u; i < steps; i = i + 1u) {
-        let p = cam + dir * t;
-        let uvw = (p - bmin) / span;
-        let raw = sample_field(uvw);
-        let vn = clamp((raw - vmin) * inv_range, 0.0, 1.0);
-
-        // --- Volume emission–absorption contribution (modes 0 and 2).
-        if (mode == 0u || mode == 2u) {
-            let g_raw = field_gradient(uvw, texel);
-            let g_vn = length(g_raw) * inv_range;
-            let edge = smoothstep(threshold, 1.0, g_vn * grad_scale);
-            let extinction = transfer_extinction(vn, edge) * opacity_scale;
-            let a_s = clamp(extinction * step_len, 0.0, 1.0);
-            acc.rgb += (1.0 - acc.a) * a_s * turbo(vn);
-            acc.a += (1.0 - acc.a) * a_s;
-        }
-
-        // --- Isosurface contribution (modes 1 and 2): linear refinement of
-        // every level crossing between the previous and current sample.
-        if (mode == 1u || mode == 2u) {
-            if (prev_vn >= 0.0 && acc.a < 0.98) {
-                for (var li = 0u; li < iso_count; li = li + 1u) {
-                    let level = clamp(u.iso_levels[li / 4u][li % 4u], 0.0, 1.0);
-                    let a0 = prev_vn - level;
-                    let a1 = vn - level;
-                    if (a0 * a1 < 0.0) {
-                        let f = a0 / (a0 - a1);
-                        let t_hit = prev_t + f * (t - prev_t);
-                        let p_hit = cam + dir * t_hit;
-                        let uvw_hit = clamp((p_hit - bmin) / span, vec3<f32>(0.0), vec3<f32>(1.0));
-                        let g_vn = field_gradient(uvw_hit, texel) * inv_range;
-                        var n = normalize(g_vn + vec3<f32>(1.0e-6));
-                        if (dot(n, dir) > 0.0) {
-                            n = -n; // face the camera
-                        }
-                        let level_color = turbo(level);
-                        let shaded = shade_isosurface(level_color, n, -dir, light);
-                        let iso_alpha = clamp(0.85 * opacity_scale, 0.0, 1.0);
-                        acc.rgb += (1.0 - acc.a) * iso_alpha * shaded;
-                        acc.a += (1.0 - acc.a) * iso_alpha;
-                        if (acc.a > 0.98) {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        if (acc.a > 0.98) {
-            break;
-        }
-        prev_vn = vn;
-        prev_t = t;
-        t = t + step_len;
+    // Луч мимо прибора: фрагмент отбрасывается (без кода после discard).
+    if (t_near >= t_far) {
+        discard;
     }
-
-    return vec4<f32>(acc.rgb, acc.a);
+    return march_volume(t_near, t_far, frag.xy, dir);
 }

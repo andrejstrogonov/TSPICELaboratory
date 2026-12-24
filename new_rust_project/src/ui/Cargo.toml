@@ -13,3 +13,12 @@ eframe = "0.27"
 egui = "0.27"
 egui_plot = "0.27"
 serde_json = "1.0"
+egui-wgpu = { version = "0.27", optional = true }
+wgpu = { version = "0.19", optional = true }
+
+[features]
+default = []
+# Объёмный GPU-рендеринг полей (volume ray marching через wgpu).
+# Включает wgpu-рендерер eframe; без фичи используется CPU-fallback
+# (плоские сечения egui-painter'ом).
+gpu-volume = ["eframe/wgpu", "egui-wgpu", "wgpu"]
