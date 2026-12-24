@@ -1,4 +1,4 @@
-; --- Определение основных констант приложения ---
+﻿; --- Определение основных констант приложения ---
 ; Нативное GUI-приложение (Rust + egui/eframe). Сборка инсталлятора:
 ;   1) cargo build --release
 ;   2) ISCC.exe installer.iss
@@ -21,11 +21,12 @@ DefaultDirName={autopf}\{#MyAppName}
 DisableDirPage=no
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
-; Можно установить и без прав администратора (тогда {autopf} = %LocalAppData%\Programs)
+; Можно установить и без прав администратора: тогда autopf разрешается
+; в каталог Programs внутри профиля пользователя.
 PrivilegesRequiredOverridesAllowed=dialog
-; {localappdata} используется осознанно (типичный сценарий — установка самим
-; пользователем); приложение само создаёт свои данные в %LocalAppData%,
-; если каталог установки недоступен на запись.
+; Каталог данных пользователя используется осознанно: типичный сценарий -
+; установка самим пользователем. Приложение также само создаёт свои данные
+; в локальном каталоге профиля, если каталог установки недоступен на запись.
 UsedUserAreasWarning=no
 ; Папка для сохранения готового инсталлятора
 OutputDir=.\dist_installer
@@ -65,4 +66,4 @@ Name: "{group}\{#MyAppName} (примеры измерений)"; Filename: "{ap
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{localappdata}\{#MyAppName}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{localappdata}\{#MyAppName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{localappdata}\{#MyAppName}"; Description: "{cm:LaunchProgram,TSPICE Laboratory}"; Flags: nowait postinstall skipifsilent
