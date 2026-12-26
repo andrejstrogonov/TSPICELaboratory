@@ -14,6 +14,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY target/release/tspice_laboratory /usr/local/bin/tspice_laboratory
+COPY LICENSE /usr/local/share/doc/tspice_laboratory/LICENSE
 
 EXPOSE 9100
 

@@ -2,6 +2,7 @@
 name = "tspice_neural_gpu"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 
 [dependencies]
 burn = { version = "0.20.1", default-features = false, features = ["std", "autodiff", "wgpu"] }

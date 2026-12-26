@@ -57,6 +57,10 @@ Python, PyTorch и сетевых сервисов в рантайме.
 - Enterprise-вид: [`architecture/ENTERPRISE_ARCHITECTURE.md`](architecture/ENTERPRISE_ARCHITECTURE.md)
 - Диаграммы: [`architecture/diagrams/README.md`](architecture/diagrams/README.md)
 - Конкуренты и позиционирование: [`documentation/COMPETITORS.md`](documentation/COMPETITORS.md)
+- Вопросы и исправление проблем: [`FAQ.md`](FAQ.md)
+- Системные требования: [`SYSTEM_REQUIREMENTS.md`](SYSTEM_REQUIREMENTS.md)
+- Руководства: [`DEVELOPER_GUIDE.md`](DEVELOPER_GUIDE.md),
+  [`PHYSICIST_GUIDE.md`](PHYSICIST_GUIDE.md), [`ENGINEER_GUIDE.md`](ENGINEER_GUIDE.md)
 - Требования: [`documentation/REQUIREMENTS.md`](documentation/REQUIREMENTS.md),
   [`documentation/REQUIREMENTS_ALGORITHMS.md`](documentation/REQUIREMENTS_ALGORITHMS.md)
 
@@ -191,3 +195,9 @@ Python/Django-контуру и не используются настольны
 
 Для проектных выводов нужны калибровка материалов и граничных условий, проверка сеточной
 сходимости и сравнение с измерениями или верифицированным TCAD.
+
+## Лицензия
+
+Проект распространяется по лицензии **MIT**. Полный текст — [`LICENSE`](LICENSE).
+Гарантии и ответственность ограничены условиями MIT; публичная модель поддержки/SLA
+не предоставляется.

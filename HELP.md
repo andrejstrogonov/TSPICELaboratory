@@ -3,7 +3,10 @@
 Практическое руководство по интерфейсу. Установка описана в [`INSTALL.md`](INSTALL.md),
 сценарии — в [`USAGE.md`](USAGE.md), архитектура — в
 [`architecture/ARCHITECTURE.md`](architecture/ARCHITECTURE.md), сравнение с конкурентами —
-в [`documentation/COMPETITORS.md`](documentation/COMPETITORS.md).
+в [`documentation/COMPETITORS.md`](documentation/COMPETITORS.md), Q&A — в [`FAQ.md`](FAQ.md).
+Системные требования — [`SYSTEM_REQUIREMENTS.md`](SYSTEM_REQUIREMENTS.md), роли —
+[`DEVELOPER_GUIDE.md`](DEVELOPER_GUIDE.md), [`PHYSICIST_GUIDE.md`](PHYSICIST_GUIDE.md),
+[`ENGINEER_GUIDE.md`](ENGINEER_GUIDE.md).
 
 ---
 
@@ -286,3 +289,5 @@ I–V гистерезис → BCH(31,21).
 
 Для проектных выводов требуется калибровка, проверка сеточной сходимости и сравнение
 с измерениями или верифицированным TCAD.
+
+Лицензия: MIT, полный текст — [`LICENSE`](LICENSE). Q&A — [`FAQ.md`](FAQ.md).

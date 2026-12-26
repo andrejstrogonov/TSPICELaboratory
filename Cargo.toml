@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "TSpiceLaboratory Workbench — нативный GUI на egui/eframe"
 authors = ["TSPICE Laboratory"]
+license = "MIT"
 
 [[bin]]
 name = "tspice_laboratory"

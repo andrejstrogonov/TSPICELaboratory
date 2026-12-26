@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Publication-grade vector/raster export for TSPICE Laboratory curves and field maps"
 authors = ["TSPICE Laboratory"]
+license = "MIT"
 
 [lib]
 name = "tspice_export"

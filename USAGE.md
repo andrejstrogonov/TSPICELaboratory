@@ -5,7 +5,9 @@
 
 Приложение работает только через GUI: отдельного CLI-режима нет. Все результаты
 сохраняются в каталоге данных и могут быть экспортированы файлами. Сравнение с
-конкурентами — [`documentation/COMPETITORS.md`](documentation/COMPETITORS.md).
+конкурентами — [`documentation/COMPETITORS.md`](documentation/COMPETITORS.md),
+Q&A — [`FAQ.md`](FAQ.md), роли — [`DEVELOPER_GUIDE.md`](DEVELOPER_GUIDE.md),
+[`PHYSICIST_GUIDE.md`](PHYSICIST_GUIDE.md), [`ENGINEER_GUIDE.md`](ENGINEER_GUIDE.md).
 
 ---
 
@@ -253,3 +255,5 @@ UNCOMPRESSED, один row group.
 **Можно ли использовать без GPU?** Да, все базовые расчёты работают на CPU.
 
 **Есть ли CLI?** Нет, только GUI. Для автоматизации используйте тесты/API крейтов.
+
+Лицензия: MIT, полный текст — [`LICENSE`](LICENSE).

@@ -17,6 +17,7 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
 AppUpdatesURL={#MyAppURL}
+LicenseFile=LICENSE
 DefaultDirName={autopf}\{#MyAppName}
 DisableDirPage=no
 DefaultGroupName={#MyAppName}
@@ -53,6 +54,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: ".\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 ; Примеры измерений (IDVG/IDVD/CV) — только для чтения, как стартовые данные
 Source: ".\data\examples\*"; DestDir: "{app}\examples"; Flags: ignoreversion recursesubdirs createallsubdirs
+; Текст лицензии MIT
+Source: ".\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Dirs]
 ; Рабочая папка приложения: здесь создаются БД (data\tspice_lab.sqlite)

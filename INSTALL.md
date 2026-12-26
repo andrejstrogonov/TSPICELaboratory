@@ -2,6 +2,7 @@
 
 Приложение — нативное Rust-приложение. Python, PyTorch, Django и Neo4j для работы
 **не требуются**. Все расчёты выполняются в процессе приложения на CPU или через `wgpu`.
+Системные требования — [`SYSTEM_REQUIREMENTS.md`](SYSTEM_REQUIREMENTS.md).
 
 Содержание: [готовый установщик](#1-готовый-установщик-windows),
 [сборка из исходников](#2-сборка-из-исходников),
@@ -211,5 +212,8 @@ exports/                     # экспорт графиков/полей (по 
 | Установщик не создаётся | проверьте путь к `ISCC.exe` и наличие `target\release\tspice_laboratory.exe` |
 | Приложение не пишет в `data` | используется fallback в LocalAppData — это ожидаемо |
 
-Дополнительно: [`HELP.md`](HELP.md), [`USAGE.md`](USAGE.md),
+Дополнительно: [`HELP.md`](HELP.md), [`USAGE.md`](USAGE.md), [`FAQ.md`](FAQ.md),
+[`SYSTEM_REQUIREMENTS.md`](SYSTEM_REQUIREMENTS.md), [`DEVELOPER_GUIDE.md`](DEVELOPER_GUIDE.md),
+[`PHYSICIST_GUIDE.md`](PHYSICIST_GUIDE.md), [`ENGINEER_GUIDE.md`](ENGINEER_GUIDE.md),
 [`documentation/COMPETITORS.md`](documentation/COMPETITORS.md), [`README.md`](README.md).
+Лицензия — [`LICENSE`](LICENSE) (MIT).

@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Вычислительное ядро TSPICE Laboratory (3D FEM, Quantum-Poisson, Reduced PDE, Memory ODE, Extraction, Verification, Hybrid Runtime, CAD IO)"
 authors = ["TSPICE Laboratory"]
+license = "MIT"
 
 [lib]
 name = "tspice_solver"
