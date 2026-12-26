@@ -213,7 +213,7 @@ exports/                     # экспорт графиков/полей (по 
 | Приложение не пишет в `data` | используется fallback в LocalAppData — это ожидаемо |
 
 Дополнительно: [`HELP.md`](HELP.md), [`USAGE.md`](USAGE.md), [`FAQ.md`](FAQ.md),
-[`SYSTEM_REQUIREMENTS.md`](SYSTEM_REQUIREMENTS.md), [`DEVELOPER_GUIDE.md`](DEVELOPER_GUIDE.md),
+[`SYSTEM_REQUIREMENTS.md`](SYSTEM_REQUIREMENTS.md), [`documentation/DEVELOPER_GUIDE.md`](documentation/DEVELOPER_GUIDE.md),
 [`PHYSICIST_GUIDE.md`](PHYSICIST_GUIDE.md), [`ENGINEER_GUIDE.md`](ENGINEER_GUIDE.md),
-[`documentation/COMPETITORS.md`](documentation/COMPETITORS.md), [`README.md`](README.md).
+[`COMPETITORS.md`](COMPETITORS.md), [`README.md`](README.md).
 Лицензия — [`LICENSE`](LICENSE) (MIT).

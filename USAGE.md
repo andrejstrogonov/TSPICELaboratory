@@ -5,8 +5,8 @@
 
 Приложение работает только через GUI: отдельного CLI-режима нет. Все результаты
 сохраняются в каталоге данных и могут быть экспортированы файлами. Сравнение с
-конкурентами — [`documentation/COMPETITORS.md`](documentation/COMPETITORS.md),
-Q&A — [`FAQ.md`](FAQ.md), роли — [`DEVELOPER_GUIDE.md`](DEVELOPER_GUIDE.md),
+конкурентами — [`COMPETITORS.md`](COMPETITORS.md),
+Q&A — [`FAQ.md`](FAQ.md), роли — [`documentation/DEVELOPER_GUIDE.md`](documentation/DEVELOPER_GUIDE.md),
 [`PHYSICIST_GUIDE.md`](PHYSICIST_GUIDE.md), [`ENGINEER_GUIDE.md`](ENGINEER_GUIDE.md).
 
 ---

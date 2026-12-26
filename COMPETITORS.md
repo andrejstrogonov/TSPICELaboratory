@@ -389,11 +389,11 @@ TSPICE Laboratory сегодня — не конкурент Sentaurus/Silvaco �
 sign-off и сертификации. При закрытии пробелов по валидации, поддержке и интеграциям
 TSPICE может занять устойчивую нишу «TCAD-lite для команд и обучения».
 
-Связанные документы: [`../README.md`](../README.md), [`../HELP.md`](../HELP.md),
-[`../INSTALL.md`](../INSTALL.md), [`../USAGE.md`](../USAGE.md),
-[`../FAQ.md`](../FAQ.md), [`../SYSTEM_REQUIREMENTS.md`](../SYSTEM_REQUIREMENTS.md),
-[`../DEVELOPER_GUIDE.md`](../DEVELOPER_GUIDE.md),
-[`../PHYSICIST_GUIDE.md`](../PHYSICIST_GUIDE.md),
-[`../ENGINEER_GUIDE.md`](../ENGINEER_GUIDE.md),
-[`../architecture/ARCHITECTURE.md`](../architecture/ARCHITECTURE.md),
-[`../LICENSE`](../LICENSE).
+Связанные документы: [`README.md`](README.md), [`HELP.md`](HELP.md),
+[`INSTALL.md`](INSTALL.md), [`USAGE.md`](USAGE.md),
+[`FAQ.md`](FAQ.md), [`SYSTEM_REQUIREMENTS.md`](SYSTEM_REQUIREMENTS.md),
+[`documentation/DEVELOPER_GUIDE.md`](documentation/DEVELOPER_GUIDE.md),
+[`PHYSICIST_GUIDE.md`](PHYSICIST_GUIDE.md),
+[`ENGINEER_GUIDE.md`](ENGINEER_GUIDE.md),
+[`architecture/ARCHITECTURE.md`](architecture/ARCHITECTURE.md),
+[`LICENSE`](LICENSE).

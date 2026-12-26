@@ -3,7 +3,7 @@
 Документ описывает требования для трёх сценариев: работа с готовым приложением,
 разработка/сборка и тяжёлые расчёты (поля, Quantum-Poisson, нейросети).
 
-Связанные документы: [`INSTALL.md`](INSTALL.md), [`DEVELOPER_GUIDE.md`](DEVELOPER_GUIDE.md),
+Связанные документы: [`INSTALL.md`](INSTALL.md), [`documentation/DEVELOPER_GUIDE.md`](documentation/DEVELOPER_GUIDE.md),
 [`PHYSICIST_GUIDE.md`](PHYSICIST_GUIDE.md), [`ENGINEER_GUIDE.md`](ENGINEER_GUIDE.md),
 [`FAQ.md`](FAQ.md), [`README.md`](README.md).
 
@@ -96,7 +96,7 @@ Python, PyTorch, Django и Neo4j **не требуются** для работы
 
 ### 4.2. Для разработчика
 
-См. [`DEVELOPER_GUIDE.md`](DEVELOPER_GUIDE.md).
+См. [`documentation/DEVELOPER_GUIDE.md`](documentation/DEVELOPER_GUIDE.md).
 
 - Git.
 - Rust stable (edition 2021), `rustup`.

@@ -56,10 +56,10 @@ Python, PyTorch и сетевых сервисов в рантайме.
 - Обзор: [`architecture/ARCHITECTURE.md`](architecture/ARCHITECTURE.md)
 - Enterprise-вид: [`architecture/ENTERPRISE_ARCHITECTURE.md`](architecture/ENTERPRISE_ARCHITECTURE.md)
 - Диаграммы: [`architecture/diagrams/README.md`](architecture/diagrams/README.md)
-- Конкуренты и позиционирование: [`documentation/COMPETITORS.md`](documentation/COMPETITORS.md)
+- Конкуренты и позиционирование: [`COMPETITORS.md`](COMPETITORS.md)
 - Вопросы и исправление проблем: [`FAQ.md`](FAQ.md)
 - Системные требования: [`SYSTEM_REQUIREMENTS.md`](SYSTEM_REQUIREMENTS.md)
-- Руководства: [`DEVELOPER_GUIDE.md`](DEVELOPER_GUIDE.md),
+- Руководства: [`documentation/DEVELOPER_GUIDE.md`](documentation/DEVELOPER_GUIDE.md),
   [`PHYSICIST_GUIDE.md`](PHYSICIST_GUIDE.md), [`ENGINEER_GUIDE.md`](ENGINEER_GUIDE.md)
 - Требования: [`documentation/REQUIREMENTS.md`](documentation/REQUIREMENTS.md),
   [`documentation/REQUIREMENTS_ALGORITHMS.md`](documentation/REQUIREMENTS_ALGORITHMS.md)

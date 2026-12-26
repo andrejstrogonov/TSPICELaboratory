@@ -13,8 +13,8 @@
 Связанные документы: [`../README.md`](../README.md), [`../INSTALL.md`](../INSTALL.md),
 [`../USAGE.md`](../USAGE.md), [`../HELP.md`](../HELP.md), [`../FAQ.md`](../FAQ.md),
 [`../SYSTEM_REQUIREMENTS.md`](../SYSTEM_REQUIREMENTS.md),
-[`../DEVELOPER_GUIDE.md`](../DEVELOPER_GUIDE.md),
+[`../documentation/DEVELOPER_GUIDE.md`](../documentation/DEVELOPER_GUIDE.md),
 [`../PHYSICIST_GUIDE.md`](../PHYSICIST_GUIDE.md),
 [`../ENGINEER_GUIDE.md`](../ENGINEER_GUIDE.md),
-[`../documentation/COMPETITORS.md`](../documentation/COMPETITORS.md),
+[`../COMPETITORS.md`](../COMPETITORS.md),
 [`../LICENSE`](../LICENSE).

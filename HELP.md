@@ -3,9 +3,9 @@
 Практическое руководство по интерфейсу. Установка описана в [`INSTALL.md`](INSTALL.md),
 сценарии — в [`USAGE.md`](USAGE.md), архитектура — в
 [`architecture/ARCHITECTURE.md`](architecture/ARCHITECTURE.md), сравнение с конкурентами —
-в [`documentation/COMPETITORS.md`](documentation/COMPETITORS.md), Q&A — в [`FAQ.md`](FAQ.md).
+в [`COMPETITORS.md`](COMPETITORS.md), Q&A — в [`FAQ.md`](FAQ.md).
 Системные требования — [`SYSTEM_REQUIREMENTS.md`](SYSTEM_REQUIREMENTS.md), роли —
-[`DEVELOPER_GUIDE.md`](DEVELOPER_GUIDE.md), [`PHYSICIST_GUIDE.md`](PHYSICIST_GUIDE.md),
+[`documentation/DEVELOPER_GUIDE.md`](documentation/DEVELOPER_GUIDE.md), [`PHYSICIST_GUIDE.md`](PHYSICIST_GUIDE.md),
 [`ENGINEER_GUIDE.md`](ENGINEER_GUIDE.md).
 
 ---

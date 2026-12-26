@@ -3,7 +3,7 @@
 Частые вопросы и практическая методика диагностики/исправления. Установка —
 [`INSTALL.md`](INSTALL.md), интерфейс — [`HELP.md`](HELP.md), сценарии —
 [`USAGE.md`](USAGE.md), архитектура — [`architecture/ARCHITECTURE.md`](architecture/ARCHITECTURE.md),
-сравнение с конкурентами — [`documentation/COMPETITORS.md`](documentation/COMPETITORS.md).
+сравнение с конкурентами — [`COMPETITORS.md`](COMPETITORS.md).
 
 ---
 
@@ -309,8 +309,8 @@ cargo test --workspace --features gpu-volume
 
 - лицензия: [`LICENSE`](LICENSE) (MIT);
 - системные требования: [`SYSTEM_REQUIREMENTS.md`](SYSTEM_REQUIREMENTS.md);
-- руководства: [`DEVELOPER_GUIDE.md`](DEVELOPER_GUIDE.md),
+- руководства: [`documentation/DEVELOPER_GUIDE.md`](documentation/DEVELOPER_GUIDE.md),
   [`PHYSICIST_GUIDE.md`](PHYSICIST_GUIDE.md), [`ENGINEER_GUIDE.md`](ENGINEER_GUIDE.md);
 - архитектура: [`architecture/ARCHITECTURE.md`](architecture/ARCHITECTURE.md);
 - тесты: [`documentation/TESTING_PYRAMID.md`](documentation/TESTING_PYRAMID.md);
-- конкуренты: [`documentation/COMPETITORS.md`](documentation/COMPETITORS.md).
+- конкуренты: [`COMPETITORS.md`](COMPETITORS.md).
