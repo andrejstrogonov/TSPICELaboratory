@@ -1,0 +1,23 @@
+@startuml 13_algorithm_neural_unet
+title A-7 · U-Net суррогаты (Rust, burn/wgpu)
+!theme plain
+skinparam monochrome true
+skinparam shadowing false
+
+start
+:Выбор сети:\npoisson | magnetostatic | carriers;
+:Генерация детерминированной синтетики\n(FieldDataset);
+if (обучение?) then (да)
+  :Forward/backward U-Net\n(burn autodiff, wgpu при наличии);
+  :AdamW, эпохи, held-out валидация;
+  :EvalMetrics (MSE/RMSE/MAE/max|err|);
+  :save_checkpoint (бинарный формат);
+else (инференс)
+  :load_checkpoint;
+endif
+:Прогноз поля;
+:Визуализация каналов;
+:Warm start 3D\npredict_field_warm_start;
+:Передача начального поля физическому решателю;
+stop
+@enduml

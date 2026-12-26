@@ -1,0 +1,110 @@
+@startuml 06_data_sqlite
+title TSPICE Laboratory — схема SQLite (технологический контур)
+!theme plain
+skinparam monochrome true
+skinparam shadowing false
+hide methods
+hide stereotypes
+
+entity "materials" as MATERIALS {
+  id : INTEGER <<PK>>
+  --
+  slug / name / kind
+  bandgap_ev / epsilon_r
+  electron_mobility_cm2_vs
+  hole_mobility_cm2_vs
+  thermal_conductivity_w_mk
+  cte_ppm_k / notes
+}
+
+entity "operations" as OPS {
+  id : INTEGER <<PK>>
+  --
+  name / category / kind
+  temperature_c / duration_min
+  dose_cm2 / energy_kev
+  material_id <<FK>>
+  notes
+}
+
+entity "routes" as ROUTES {
+  id : INTEGER <<PK>>
+  --
+  name / device_kind / substrate
+  description
+}
+
+entity "route_steps" as STEPS {
+  id : INTEGER <<PK>>
+  --
+  route_id <<FK>>
+  operation_id <<FK>>
+  step_order / enabled
+}
+
+entity "batches" as BATCHES {
+  id : INTEGER <<PK>>
+  --
+  name / route_id <<FK>>
+  wafer_count / status
+}
+
+entity "jobs" as JOBS {
+  id : INTEGER <<PK>>
+  --
+  batch_id <<FK>>
+  name / status
+  started_at / finished_at
+}
+
+entity "job_logs" as LOGS {
+  id : INTEGER <<PK>>
+  --
+  job_id <<FK>>
+  level / message / ts
+}
+
+entity "artifacts" as ARTIFACTS {
+  id : INTEGER <<PK>>
+  --
+  job_id <<FK>>
+  kind / path / size
+}
+
+entity "substrate_presets" as PRESETS {
+  id : TEXT <<PK>>
+  --
+  label / diameter_mm
+  wafer_count / device_kind
+  tech_node / material_slug
+}
+
+entity "pdk_layers" as LAYERS {
+  id : INTEGER <<PK>>
+  --
+  name / purpose / gds / datatype
+  color / thickness_nm / eps
+  sheet_ohm / cap_ff_um
+}
+
+entity "test_cell_runs" as TCELL {
+  id : INTEGER <<PK>>
+  --
+  config_json / report_json / ts
+}
+
+entity "defect_reports" as DEFECTS {
+  id : INTEGER <<PK>>
+  --
+  kind / report_json / ts
+}
+
+MATERIALS ||--o{ OPS
+ROUTES ||--o{ STEPS
+OPS ||--o{ STEPS
+ROUTES ||--o{ BATCHES
+BATCHES ||--o{ JOBS
+JOBS ||--o{ LOGS
+JOBS ||--o{ ARTIFACTS
+@enduml
+

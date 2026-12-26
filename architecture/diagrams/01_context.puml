@@ -1,0 +1,42 @@
+@startuml 01_context
+title TSPICE Laboratory — системный контекст (C4 L1)
+!theme plain
+skinparam monochrome true
+skinparam shadowing false
+skinparam componentStyle rectangle
+left to right direction
+
+actor "Инженер-исследователь" as Engineer
+actor "QA-инженер" as QA
+
+rectangle "TSPICE Laboratory\nнативное Rust-приложение (egui/eframe)" as TSL {
+  component "Лаборатория приборов\n10 семейств · ВАХ/ВФХ · 3D-поля" as LAB
+  component "Технологический контур\nоперации · маршруты · партии · джобы · PDK" as TECH
+  component "Решётка и дефекты\nParquet · GPU/CPU" as LATTICE
+  component "Нейросетевые суррогаты\nU-Net · GNN · warm start" as AI
+  component "Экспорт\nSVG/PDF/EPS/PNG/TIFF/BMP/PPM/JPEG" as EXPORT
+}
+
+rectangle "Файлы пользователя\nCSV · STL · JSON" as USERFILES
+rectangle "Локальное хранилище\nSQLite · Parquet · artifacts · чекпоинты" as STORE
+rectangle "GPU / wgpu\nDX12 / Vulkan · shader-f64" as GPU
+rectangle "Jenkins + Nexus\nCI/CD и артефакты (опционально)" as CI
+rectangle "Целевые EDA\nVirtuoso · Tanner · ngspice · Micro-Cap" as EDA
+
+Engineer --> LAB
+Engineer --> TECH
+Engineer --> LATTICE
+Engineer --> AI
+QA --> TECH
+QA --> LATTICE
+
+LAB --> USERFILES
+LAB --> STORE
+TECH --> STORE
+LATTICE --> STORE
+AI --> GPU
+LAB --> GPU
+TECH --> EDA : генерирует файлы\n(без вызова EDA)
+TECH --> CI : REST-триггер джобы\n(опционально)
+EXPORT --> USERFILES
+@enduml

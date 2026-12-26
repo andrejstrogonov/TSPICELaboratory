@@ -1,182 +1,240 @@
-# TSPICE Laboratory — Enterprise Architecture
+# TSPICE Laboratory — Enterprise-архитектура (действующая)
 
-Итоговая архитектурная модель платформы сквозного моделирования полупроводниковых структур
-и экстракции компактных моделей. Документ связывает **бизнес-возможности → слои → доменную
-модель данных → алгоритмы → требования**.
+Документ описывает текущую систему в терминах бизнес-возможностей, слоёв, домена,
+данных, алгоритмов и эксплуатации. Он согласован с кодом Rust-workspace и заменяет
+предыдущую версию (PyQt6 + FastAPI + Django + Neo4j).
 
-Все диаграммы — PlantUML, лежат рядом и проверены на синтаксис. Источник истины для схемы БД —
-`../src`, для доменных классов — `src/model.py`, `src/extractors.py`,
-`src/simulation.py`, `src/neural_physics.py`, для вычислительного ядра — `../new_rust_project/runs/tspice_solver`.
+Связанные документы: [`ARCHITECTURE.md`](ARCHITECTURE.md),
+[`../README.md`](../README.md), [`../INSTALL.md`](../INSTALL.md),
+[`../USAGE.md`](../USAGE.md), [`../HELP.md`](../HELP.md).
 
 ---
 
 ## 1. Enterprise-карта слоёв
 
-| Слой | Ответственность | Реализация | Диаграмма |
-|---|---|---|---|
-| Presentation | ввод параметров, графики ВАХ/ВФХ, 3D-сцена, телеметрия GPU | PyQt6 (`src/main.py`, `TransistorWorkbench`, 4 × QThread Worker) | `../src`, `../src/ui` |
-| API-контракт | серверный режим, OpenAPI | `specifications/BACKEND.yaml` (`/api/v1`) | `enterprise/L2_CONTAINERS.puml` |
-| Application | валидация, очередь задач, ORM, транзакции, права | Django (`django-app/`) | `enterprise/L2_CONTAINERS.puml` |
-| Domain (pure) | инварианты структур, метрики, экспорт карт | `src/model.py`, `src/extractors.py` | `enterprise/L4_CLASSES_DOMAIN.puml` |
-| Compute | FEM, quantum-Poisson, reduced-order PDE, state-модели, суррогаты | `src/simulation.py`, `src/neural_physics.py` | `enterprise/L3_COMPONENTS.puml` |
-| Native core | ONNX-инференс + точная доводка warm start | Rust (`pyo3`, `ort`, `sprs`) | `enterprise/L3_COMPONENTS.puml` |
-| Data | справочники + операционные данные + журналы | SQLite (`../src`) | `database/D0`, `D1` |
-| Integration | компиляция Verilog-A, прогон нетлистов | OpenVAF → OSDI, ngspice, Micro-Cap 12 | `backend/EXTRACTION_VERIFICATION_CORE.puml` |
-| Platform | CUDA FP64, CI/CD, артефакты | PyTorch, Jenkins, Sonatype Nexus | `deploy/DEPLOY.puml` |
+| Слой | Ответственность | Реализация |
+|---|---|---|
+| Presentation | формы, графики, 3D-поля, очередь джоб, экспорт | `tspice_ui` (`eframe/egui`) |
+| Application / orchestration | маршрутизация расчётов, фоновые задачи, выбор backend | `tspice_solver::engine`, `physics::runtime`, `ui::app` |
+| Domain | приборы, геометрии, кривые, поля, инварианты | `tspice_domain` |
+| Compute | FEM, Quantum-Poisson, reduced PDE, память, дефекты, TCAD | `tspice_physics` |
+| AI / surrogate | U-Net, GNN, PINN, warm start, quality gates | `tspice_neural_gpu` |
+| Technology / PDK | операции, маршруты, партии, джобы, материалы, PDK | `tspice_tech` |
+| Data | SQLite, Parquet, JSON, CSV/STL, чекпоинты | `rusqlite`, `tspice_domain` |
+| Export | вектор/растр, отчёты, карты полей | `tspice_export` |
+| Platform / delivery | сборка, Docker, Jenkins, Nexus, установщик | `Cargo`, `Dockerfile.ci`, `Jenkinsfile`, `installer.iss` |
 
-Ключевое архитектурное решение (**гибридный принцип**): нейросеть выдаёт **только стартовый
-вектор**, физическую точность финального результата всегда определяет детерминированный
-решатель (Rust/FEM/SciPy). Поэтому деградация суррогата влияет на *время до сходимости*, но не
-на корректность итога.
+Ключевое архитектурное решение: **суррогат выдаёт только стартовое приближение**, а
+физическую точность результата определяет детерминированный решатель (FEM/PDE/ODE).
+Деградация нейросети влияет на скорость сходимости, но не на корректность итогового
+расчёта, если включены quality gates и повторный физический расчёт.
 
-```
-Visitor → Presentation → Application → Domain → { Compute | Data | Integration }
-                                                ↘ Neural Surrogate → warm start → Compute
+```text
+Инженер → GUI → engine → { FEM | Quantum-Poisson | Reduced PDE | Memory ODE | Behavioral }
+                         ↘ U-Net/GNN warm start
+                         ↘ tech::runner → process-модель → PDK/Verilog-A/SPICE
+                         ↘ SQLite + artifacts + Parquet
 ```
 
 ---
 
-## 2. Доменная область (глубоко разработанная)
+## 2. Бизнес-возможности
 
-### 2.1. Модель данных: уровни нормализации
-
-| Уровень | Содержимое | Диаграмма |
+| ID | Возможность | Реализующие элементы |
 |---|---|---|
-| D0 · Reference Data | `device_labels` (10 семейств), `geometry_fields` (32 поля с min/max/unit), `axis_labels` (41 ось), `characteristic_specs` (39 характеристик), `characteristic_requirements`, `metric_labels` (66 метрик) — реализовано в SQL | `database/D0_REFERENCE_CATALOG.puml` |
-| D1 · Operational | профили → структуры → значения (EAV) → задачи → поля → сессии → параметры → карты → верификация → отчёты; контексты Configuration / Computation / AI Platform / Extraction / Verification | `database/D1_CORE_OPERATIONAL.puml` |
-| D-v · Per-device | таблицы параметров, вычисляемых величин, характеристик, формул метрик и формата карты по каждому семейству | `devices/DEVICE_*.puml` |
+| CAP-1 | Конфигурирование 10 семейств приборов | `domain::DeviceKind`, `domain::Device`, `domain::geometry` |
+| CAP-2 | Импорт измерений и CAD | `domain::io::{load_measurement, load_stl, load_cad_device_model}` (CSV — в UI диагностически; STL/JSON — API) |
+| CAP-3 | Физические расчёты | `engine::{solve_pde_characteristics, solve_steady_thermal, solve_quasistatic_electric_field, solve_quantum_*}`, `solve_behavioral_characteristics` |
+| CAP-4 | Память и нейроморфные приборы | `physics::memory_state`, `physics::memory_transport` |
+| CAP-5 | Экстракция компактных моделей | `physics::extraction`, `engine::extract_compact_model` |
+| CAP-6 | Генерация Verilog-A/SPICE/PDK | `physics::verification`, `tech::export`, `tech::pdk` |
+| CAP-7 | Технологический контур | `tech::store`, `tech::process`, `tech::runner` |
+| CAP-8 | Решётка, дефекты, выход годных | `physics::lattice`, `physics::defects`, `physics::yield_mc` |
+| CAP-9 | Нейросетевые суррогаты | `neural`, `neural_gnn`, `power_solver::tcad_ml` |
+| CAP-10 | Публикационный экспорт | `tspice_export`, `ui::export_ui` |
+| CAP-11 | Диагностика ресурсов | `physics::system_scan`, `physics::compute_control`, `GpuRuntime` |
+| CAP-12 | Артефакты и воспроизводимость | SQLite `jobs/job_logs/artifacts`, `data/artifacts`, Parquet |
 
-Проектируемые расширения (на D1 помечены синим): `solver_catalog`, `solver_iterations`,
-`neural_runs`, `surrogate_models`, `training_runs`, `training_samples`, `verification_runs`,
-`reports`, `device_field_map`, `curve_metric_map`. Они закрывают разрыв между тем, что уже
-есть в SQL, и тем, что требуется для трассируемости Enterprise-контура (реестр моделей,
-журнал сходимости, журнал верификации).
+---
 
-### 2.2. Семейства приборов и их табличные профили
+## 3. Домен
 
-| Семейство | Специфичные поля (из `DEVICE_GEOMETRY_FIELDS`) | Метод | Карта | Диаграмма |
-|---|---|---|---|---|
-| Planar Bulk MOSFET | — (только W, L, Tox, профиль легирования) | полный compact-model flow, `least_squares` | **BSIM4 `.model`** (LEVEL 54 / 14) | `devices/DEVICE_PLANAR_MOSFET.puml` |
-| FD-SOI | `body_thickness_nm`, `buried_oxide_nm`, `back_gate_voltage` | Laplace FEM + ёмкостная связь BOX | BSIM4 (запрошенная совместимость) | `devices/DEVICE_FD_SOI.puml` |
-| FinFET | `fin_width_nm`, `fin_height_nm`, `fin_count`, `fin_pitch_nm` | геометрический FEM, `W_eff = N·(2H+W)` | LEVEL 72 | `devices/DEVICE_FINFET.puml` |
-| GAA nanosheet / nanowire | `sheet_width/thickness/count/pitch_nm`, `wire_diameter_nm`, `wire_count` | периметральный FEM + тепло в каждом листе | LEVEL 72 | `devices/DEVICE_GAA.puml` |
-| TFET | `tunnel_length_nm`, `channel_thickness_nm`, `source/drain_doping_cm3` | пиковое поле на переходе (FEM Лапласа) | поведенческая `.subckt` | `devices/DEVICE_TFET_HEMT.puml` |
-| HEMT | `barrier_thickness_nm`, `sheet_density_cm2`, `channel_mobility_cm2_vs`, `access_resistance_ohm_mm`, `gate_recess_nm` | феноменологическая модель + тепловой FEM | поведенческая `.subckt` | `devices/DEVICE_TFET_HEMT.puml` |
-| Мемристор | `active_layer_nm`, `substrate_oxide_nm`, `ion_mobility_cm2_vs`, `low/high_resistance_ohm`, `set/reset_voltage_v`, `activation_energy_ev`, `initial_state` | Струков / Biolek, rate-dependent | Verilog-A (OpenVAF) | `devices/DEVICE_MEMRISTOR.puml` |
-| Мемтранзистор | те же + `state_relaxation_ms`, `gate_coupling` | связанное ОДУ + модуляция канала по `x(t)` | Verilog-A | `devices/DEVICE_MEMTRANSISTOR.puml` |
-| CAD-транзистор | STL (binary/ASCII), единицы м/мм/нм + JSON-параметры | поле переносится на поверхность по габаритам | JSON + поведенческая `.subckt` | `devices/DEVICE_CAD.puml` |
+### 3.1. Семейства приборов
 
-Сводная матрица покрытия «семейство × решатель × метрики» — `devices/D10_DEVICE_MATRIX.puml`.
+| Семейство | Ключевые параметры | Основной маршрут | Экспорт |
+|---|---|---|---|
+| Planar MOSFET | `W`, `L`, `Tox`, легирование, `ε` | A-3 reduced PDE, A-1 FEM, A-2 | BSIM4 `.model` |
+| FD-SOI | `body_thickness_nm`, `buried_oxide_nm` | A-3 + геом. поправка BOX | BSIM4 (совместимость) |
+| FinFET | `fin_width/height/count/pitch` | A-3, A-2, FEM | LEVEL 72 / `.subckt` |
+| GAA nanosheet | `sheet_width/thickness/count/pitch` | A-3, A-2, FEM | LEVEL 72 / `.subckt` |
+| GAA nanowire | `wire_diameter_nm`, `wire_count` | A-3, A-2, FEM | LEVEL 72 / `.subckt` |
+| TFET | `tunnel_length_nm`, `channel_thickness_nm`, doping | S10 поведенческая B-source | поведенческий `.subckt` + JSON |
+| HEMT | `barrier_thickness_nm`, `sheet_density_cm2`, mobility, access R | S10 поведенческая B-source | поведенческий `.subckt` + JSON |
+| Мемристор | `active_layer_nm`, `R_on/R_off`, `V_set/V_reset`, `Ea`, `initial_state` | A-4 state-ODE + поля переноса | Verilog-A |
+| Мемтранзистор | те же + `state_relaxation_ms`, `gate_coupling` | A-4 state-ODE | Verilog-A |
+| CAD-транзистор | STL + JSON-параметры | параметрический прибор, field mapping | JSON + поведенческий `.subckt` |
 
-### 2.3. Инварианты домена (`DeviceParameters.validate()`)
+### 3.2. Инварианты (`Device` / `DeviceGeometry`)
 
-- все физические величины положительны и конечны; `fin_count`, `sheet_count`, `wire_count` — целые;
+- физические величины конечны и положительны;
+- счётчики `fin_count`, `sheet_count`, `wire_count` — целые;
 - `fin_pitch_nm ≥ fin_width_nm`, `sheet_pitch_nm ≥ sheet_thickness_nm`;
-- для памяти: `R_on < R_off`, `V_set > 0`, `V_reset < 0`, `initial_state ∈ [0, 1]`;
-- имя модели без пробелов; материал барьера/перехода непустой.
+- память: `R_on < R_off`, `V_set > 0`, `V_reset < 0`, `initial_state ∈ [0, 1]`;
+- геометрия: непустые `kind/title`, положительная постоянная решётки, слои без разрывов.
 
-### 2.4. Метрики
+### 3.3. Метрики
 
-10 функциональных групп (`metric_labels`, 66 идентификаторов), привязка к семействам —
-секция `MF1…MF10` в `devices/D10_DEVICE_MATRIX.puml`:
+Метрики сосредоточены в `tspice_ui::characteristics` и
+`physics::extraction::{extract_curve_metrics, ...}`:
 
-- подключение: `ION`, `IOFF`, `ION_IOFF`, `VTH_CONSTANT_CURRENT_V`;
-- передача: `GM_MAX_S`, `SS_MV_DEC`, `U0`, `NFACTOR`, `VTH0`;
+- подключение: `ION`, `IOFF`, `ION/IOFF`, `VTH_CONSTANT_CURRENT_V`;
+- передача: `GM_MAX_S`, `SS_MV_DEC`, `VTH0`, `U0`, `NFACTOR`;
 - выход: `RON_OHM`, `GDS_S`, `IDS_MAX`, `VBR_KNEE_V`;
 - ёмкости: `CGG`, `CGSO`, `CGDO`, `CGS/CGD/CGB_MEAN_F`;
 - ВЧ: `FT_HZ`, `FMAX_HZ`, `H21_MAX`, `MASON_U_MAX`;
 - переключение: `TON_10_90_S`, `TOFF_90_10_S`, `QG_C`;
 - BJT: `BETA_MAX`, `IC_MAX_A`, `IB_MAX_A`;
-- тепло: `TMAX_K`, `DELTA_T_K`, `RTH_K_W`;
-- память: `MEMRISTOR_*`, `MEMTRANSISTOR_*`, `MEMORY_STATE_SWING`;
-- качество модели: `RMSE_LOG10`, `fitness_score`, `final_mse_validation`.
+- тепло: `TMAX_K`, `DELTA_TMAX_K`, `RTH_K_W`;
+- память: `R_ON/R_OFF`, `V_SET/V_RESET`, площадь/ширина петли;
+- качество: `MSE`, `RMSE`, `MAE`, `Max |err|`, quality gates GNN.
 
 ---
 
-## 3. Алгоритмы
+## 4. Данные и нормализация
 
-| № | Алгоритм | Ключевые шаги | Диаграмма |
-|---|---|---|---|
-| A-1 | 3D FEM (электрика/тепло) | бюджет сетки → адаптивное сгущение → сборка → выбор CUDA/CPU → CG (matvec) → карты `|E|`, `Tmax`, `Rth`, `C`; CUDA OOM → CPU | `algorithms/A1_FEM_PIPELINE.puml` |
-| A-2 | Quantum-Poisson 2D/3D | Шрёдингер-подзоны → Fermi–Dirac → ρ → шаблон с переменным ε → CG FP64 → контроль Δψ | `algorithms/A2_QUANTUM_POISSON.puml` |
-| A-3 | Reduced-order PDE | батч 1D Poisson (Thomas) → интеграл плавного канала → `Cgg = dQg/dVg` | `algorithms/A3_REDUCED_PDE.puml` |
-| A-4 | State-модели памяти | окно Biolek / релаксация и сдвиг порога → `R(x)`, `I(t)` → площадь петли | `algorithms/A4_MEMORY_STATE.puml` |
-| A-5 | Экстракция BSIM4 | стартовые точки по `gm` → дифференцированная ошибка → `least_squares` → 6 шагов BSIM4 → curve metrics → гладкие ёмкости | `algorithms/A5_EXTRACTION.puml` |
-| A-6 | Верификация | предварительный фит → OpenVAF → loopback ngspice → нетлист Micro-Cap → валидатор гистерезиса | `algorithms/A6_VERIFICATION_LOOPBACK.puml` |
-| A-7 | U-Net суррогат | 3 независимые сети → обучение (AMP/TF32) → инференс → warm start → ONNX | `algorithms/A7_UNET_SURROGATE.puml` |
-| A-8 | **Graph NN суррогат** | меш → граф, MP-слои (GCN/GraphSAGE/GAT), physics-informed loss, active learning, backprop-якобиан, gate-проверки, ONNX | `algorithms/A8_GRAPH_NN.puml` |
-| A-9 | Гибридный runtime | маршрутизация «задача → метод → backend», журналирование, асинхронные QThread | `algorithms/A9_HYBRID_RUNTIME.puml` |
-| A-10 | Стратегии производных | численные / аналитические / AD / символьные / нейросетевые — и почему только последние три допустимы для Ньютона | `algorithms/A10_GRADIENT_STRATEGIES.puml` |
+Диаграммы: [`diagrams/06_data_sqlite.puml`](diagrams/06_data_sqlite.puml),
+[`diagrams/07_data_lattice_parquet.puml`](diagrams/07_data_lattice_parquet.puml).
 
-### 3.1. Graph NN — целевой метод ускорения характеристик
-
-В коде зафиксировано `TODO: Добавить Graph Networks измерить все на метриках`
-(`src/neural_physics.py`), зависимости `torch-geometric` и `torchmetrics` уже в
-`requirements.txt`. Проектируемый конвейер (A-8):
-
-1. **Кодирование** — узлы = узлы тетраэдрального меша (или параметрические контрольные точки),
-   признаки: координаты, материал, ε/μ/N_D/N_A, тип границы, потенциал контакта; рёбра — вершины
-   тетраэдров или k-NN; контекст `u = (Vg, Vd, Vb, T, семейство)`.
-2. **Сеть** — L слоёв message passing с edge-features, декодеры: поэлементные поля
-   (`ψ, n, p, T`) и интегральный readout (`I_d`, `Q_g`, `Q_d`, `Q_s`).
-3. **Loss** — `αL_data + βL_Poisson + γL_continuity + δL_BC + ζL_charge` (Тихонов-регуляризация).
-4. **Active learning** — неуверенность выше порога ⇒ локальный точный FEM ⇒ on-line fine-tune
-   без остановки расчёта (ФТ.5.4).
-5. **Инференс** — `O(1)` по размеру сетки, якобиан через backprop (ФТ.5.3), проверки
-   монотонности ВАХ и `C²`-непрерывности как **gate** (НФТ.5.2).
-6. **Сопряжение** — warm start в Newton/FEM (3–5 итераций вместо 100–200), экспорт ONNX (opset 17),
-   метрики в `neural_runs`. При нарушении физической невязки — принудительный прямой FEM.
-
-Почему GNN, а не только U-Net: тетраэдральный меш и CAD-геометрия нерегулярны, а одна графовая
-модель покрывает все семейства приборов без интерполяции на регулярную сетку.
-
----
-
-## 4. Трассировка требований → артефакты
-
-| Требование | Реализующий элемент | Диаграмма |
+| Уровень | Содержимое | Реализация |
 |---|---|---|
-| FR-CORE-01 (сетка, сгущение) | `_make_tetrahedral_mesh`, `_adaptive_axis` | A-1 шаг 2 |
-| FR-CORE-02/03 (тепло, Лаплас) | `solve_steady_thermal`, `solve_quasistatic_electric_field` | A-1 шаги 3–6 |
-| FR-CORE-04 (Био–Савар) | `solve_quasistatic_electric_field` (аналитическая карта) | A-1 шаг 6, A-9 |
-| FR-CORE-05 / NFR-REL-03 (VRAM) | `Backend Selector`, перехват OOM | A-1 шаг 5, `backend/core/FEM_CORE.puml` |
-| FR-EXT-01 (стартовые точки) | `extract_idvg` (max gm, экстраполяция) | A-5 шаг 1 |
-| FR-EXT-02 (multi-device fit) | `least_squares`, общие параметры + `W_eff` | A-5 шаг 3 |
-| FR-EXT-03 (гладкие ёмкости) | tanh/EKV-формы, запрет `POLY(2)` | A-5 шаг 6 |
-| FR-EXT-04 (6 шагов BSIM4) | пошаговая последовательность | A-5 шаг 4 |
-| FR-EXT-05 (валидация мемристора) | OpenVAF + ngspice, отбраковка прямой линии | A-6, D-7 |
-| FR-EXT-06/07 (2 этапа, loopback) | двухэтапный цикл + loopback | A-6 |
-| FR-EXP-01 (дифференцированный экспорт) | BSIM4 только для planar, иначе JSON | D-1, D-v |
-| NFR-REL-01 (дифференцированная ошибка) | `log10` для подпорога, `%` для надпорога | A-5 шаг 2 |
-| NFR-PERF-03 (≥30 % итераций) | warm start суррогата | A-7 шаг 4, A-8 G6 |
-| ФТ.5.1–5.4 / НФТ.5.1–5.4 (AI) | GNN/U-Net конвейер | A-8, A-7 |
-| NFR-USA-01 (отчёты) | JSON/LaTeX builder | D1 `reports`, A-6 |
+| D0 · справочники | `device_labels`, `geometry_fields`, `axis_labels`, `characteristic_specs`, `characteristic_requirements`, `metric_labels`, `selected_output_characteristics` | `src/sql/*.sql` |
+| D1 · операционные данные | `materials`, `operations`, `routes/route_steps`, `batches`, `jobs/job_logs/artifacts`, `substrate_presets`, `pdk_layers`, `test_cell_runs`, `defect_reports`, калибровки | `tech::store::TechStore` |
+| D2 · вычислительные артефакты | Parquet-решётки, чекпоинты U-Net, экспорт, PDK-файлы | `data/`, `domain::parquet`, `neural` |
+
+Где хранится:
+
+- SQLite: `data/tspice_lab.sqlite` или `%LocalAppData%\TSPICE Laboratory\data\tspice_lab.sqlite`.
+- Артефакты джоб: `<data_root>/artifacts`.
+- Parquet: путь задаётся в UI (`data/lattice_<family>.parquet` по умолчанию).
+- Чекпоинты: путь задаётся в UI (`data/neural_models/*.bin`).
 
 ---
 
-## 5. Индекс диаграмм
+## 5. Алгоритмы и верификация
 
+| № | Алгоритм | Реализация | Диаграмма |
+|---|---|---|---|
+| A-1 | 3D тетраэдральный FEM (тепло, Лаплас, Био–Савар) | `physics::fem` | `08_algorithm_fem.puml` |
+| A-2 | Quantum-Poisson 2D/3D, подзоны Шрёдингера, Fermi–Dirac | `physics::quantum::quantum_poisson` | `09_algorithm_quantum_poisson.puml` |
+| A-3 | Reduced-order 1D Poisson + gradual channel | `physics::analysis::reduced_pde` | `10_algorithm_reduced_pde.puml` |
+| A-4 | State-ODE памяти (Biolek/релаксация) + hopping/вакансии | `memory_state`, `memory_transport` | `11_algorithm_memory_state.puml` |
+| A-5 | Экстракция BSIM4/CMG/поведенческая + curve metrics | `physics::extraction` | `12_algorithm_extraction_verification.puml` |
+| A-6 | Верификация loopback/hysteresis/netlist (trait API) и Verilog-A | `physics::verification` | `12_algorithm_extraction_verification.puml` |
+| A-7 | U-Net суррогаты (poisson, magnetostatic, carriers) | `neural` | `13_algorithm_neural_unet.puml` |
+| A-8 | GNN/PINN, якобиан, quality gates, warm start | `neural_gnn` | `14_algorithm_gnn.puml` |
+| A-9 | Гибридная маршрутизация и compute-control | `runtime::hybrid_runtime`, `compute_control` | `15_algorithm_hybrid_runtime.puml` |
+| A-10 | Стратегии производных (численные/AD/символьные/нейро) | `gradient_comparison` | `15_algorithm_hybrid_runtime.puml` |
+| S10 | Поведенческая ВАХ TFET/HEMT (B-source) | `engine::solve_behavioral_characteristics` | `12_algorithm_extraction_verification.puml` |
+
+### 5.1. Верификация
+
+`physics::verification` содержит:
+
+- `VerificationPipeline` с бюджетом времени и этапами;
+- trait-контракты `OpenVafCompiler`, `NgspiceRunner`, `MicroCapRunner`;
+- генератор Verilog-A для мемристора/мемтранзистора;
+- адаптацию карты `LEVEL=54 → LEVEL=14` для Micro-Cap;
+- валидатор гистерезиса (площадь, форма «восьмёрки», отклонение).
+
+**Статус:** вычислительная логика и генерация текста реализованы; адаптеры,
+запускающие внешние `openvaf`/`ngspice`/Micro-Cap, в репозиторий не входят и
+подключаются потребителем.
+
+### 5.2. Нейросетевые суррогаты
+
+- U-Net: 3 независимые сети (Poisson, магнитостатика `Az`, концентрации носителей),
+  обучение `burn` (autodiff + wgpu), AdamW, held-out метрики, чекпоинты.
+- GNN: графовое кодирование меша, message passing, PINN-loss, интегральный readout,
+  малосигнальный якобиан, quality gates по монотонности и `C²`-непрерывности.
+- Warm start: поля/начальные векторы для физического решателя; при нарушении гейта
+  выполняется прямой физический расчёт.
+
+---
+
+## 6. Технологический контур и PDK
+
+Диаграмма: [`diagrams/16_tech_process_flow.puml`](diagrams/16_tech_process_flow.puml).
+
+```text
+материал/подложка → операция → маршрут → партия → джоба
+   → process-модель элемента и пластины
+   → curve metrics / экстракция
+   → Verilog-A / SPICE / JSON
+   → PDK-пакет (Virtuoso/Tanner/ngspice/…)
+   → артефакты + SQLite-журнал
 ```
-architecture/diagrams/
-├── enterprise/          L1_SYSTEM_CONTEXT · L2_CONTAINERS · L3_COMPONENTS · L4_CLASSES_DOMAIN
-├── database/            D0_REFERENCE_CATALOG · D1_CORE_OPERATIONAL
-├── devices/             DEVICE_PLANAR_MOSFET · DEVICE_FD_SOI · DEVICE_FINFET · DEVICE_GAA
-│                        DEVICE_TFET_HEMT · DEVICE_MEMRISTOR · DEVICE_MEMTRANSISTOR
-│                        DEVICE_CAD · D10_DEVICE_MATRIX · _TEMPLATE_DEVICE_PROFILE
-├── algorithms/          A1_FEM_PIPELINE · A2_QUANTUM_POISSON · A3_REDUCED_PDE
-│                        A4_MEMORY_STATE · A5_EXTRACTION · A6_VERIFICATION_LOOPBACK
-│                        A7_UNET_SURROGATE · A8_GRAPH_NN · A9_HYBRID_RUNTIME
-│                        A10_GRADIENT_STRATEGIES
-├── backend/             (существующие: схема приложения, FEM-ядро, экстракция, тесты)
-├── ui/                  (существующие: UI, UI_STATE, ActivitiesAndroid)
-└── deploy/              (существующий: Jenkins ↔ Nexus ↔ Windows GPU)
-```
 
-### Ограничения, зафиксированные в модели намеренно
+- `tech::process` — имплантация, диффузия/отжиг, окисление Deal–Grove, термобюджет,
+  топография Level-Set, механика, перенос процесса в прибор.
+- `tech::pdk` — целевые пакеты PDK, слои, techfile/display/SKILL/corners/testbench.
+- `tech::export` — Verilog-A, `.subckt`, `.model`, JSON, валидация синтаксиса.
+- `tech::runner` — статусы джоб, логи, артефакты, опциональный Jenkins REST-триггер
+  (`TSPICE_JENKINS_URL`, `TSPICE_JENKINS_JOB`, `TSPICE_JENKINS_USER/TOKEN`).
 
-- FEM-электрика — линейное уравнение Лапласа (без подвижного заряда); quantum-Poisson — отдельный
-  self-consistent расчёт без уравнений непрерывности и impact ionization.
-- CAD STL задаёт отображение поля, а не расчётный объём; DWG/STEP не читаются.
-- Мемристор/мемтранзистор — иллюстративные state-модели, не калиброванный материал.
-- TFET/HEMT — curve metrics и поведенческие `.subckt`, а не ASM-HEMT/MVSG/BTBT-физика.
-- LEVEL=54 для FD-SOI — запрошенная совместимость, не физически корректная BSIM-SOI.
+QC-статусы джоб: `queued`, `running`, `success`, `failed`. Блокировка экспорта
+реализуется на уровне UI/раннера по статусу джобы и наличию артефактов.
+
+---
+
+## 7. Эксплуатация, качество и CI/CD
+
+| Аспект | Реализация |
+|---|---|
+| Сборка | `cargo build --release --workspace` |
+| Установка | `installer.iss` (Inno Setup), `dist_installer/` |
+| Headless-контейнер | `Dockerfile.ci` + Xvfb |
+| CI | `Jenkinsfile`: fmt, clippy, test, build, Docker, smoke, deploy, Nexus |
+| Мониторинг | `docker-compose.yaml`: Prometheus, Grafana, Loki, Tempo, Alloy |
+| Артефакты | Nexus (`NEXUS_ENABLED=true`) |
+| Тесты | unit + integration + E2E, GPU-aware skip |
+| Диагностика | вкладка «Сканер ПК», `system_scan`, `compute_control` |
+
+Нефункциональные свойства:
+
+- автономность и холодный старт без сетевых служб;
+- CPU-fallback при отсутствии `shader-f64`/GPU;
+- воспроизводимость через сохранение параметров, логов и артефактов;
+- масштабирование сетки ограничено ресурсами и настройками UI.
+
+---
+
+## 8. Риски и ограничения
+
+| Риск/ограничение | Митигация/статус |
+|---|---|
+| Упрощённая физика (Лаплас, reduced PDE) | явно указано в UI и документации; для проектных выводов нужна калибровка |
+| Нейросеть может дать физически неверный результат | quality gates + детерминированный решатель, суррогат только warm start |
+| Внешние EDA не вызываются | trait-API готов, адаптеры подключаются отдельно |
+| CAD STL не является расчётной сеткой | поле переносится по габаритам; FEM считается на параметрической области |
+| Устаревшие `Dockerfile`/`web-*` в compose | не используются настольным приложением; помечены в документации |
+| GPU-различия | фактический backend всегда возвращается в результате и показывается в UI |
+
+---
+
+## 9. Трассировка требований
+
+| Требование | Элемент |
+|---|---|
+| FR-UI-01..06 | `tspice_ui::app`, `system_scan`, `export_ui` |
+| FR-IO-01..05 | `domain::io`, `domain::geometry`, `tech::export` |
+| FR-CORE-01..05 | `physics::fem`, `physics::gpu`, `runtime::compute_control` |
+| FR-EXT-01..07 | `physics::extraction`, `physics::verification`, `engine` |
+| FR-EXT-08..10 | `engine::{solve_steady_thermal, solve_quasistatic_electric_field}` |
+| FR-PDK/TNR | `tech::pdk`, `tech::layers`, `TechStore` |
+| FR-FLOW/CKP | `tech::runner`, `tech::process`, SQLite |
+| NFR-REL-03 | CPU-fallback в решателях и `GpuRuntime` |
+| NFR-PERF-03 | `neural`/`neural_gnn` warm start |
+| NFR-REL-04 | held-out `EvalMetrics`, `TrainingReport` |
+
+Полная матрица требований — [`../documentation/REQUIREMENTS.md`](../documentation/REQUIREMENTS.md)
+и [`../documentation/REQUIREMENTS_ALGORITHMS.md`](../documentation/REQUIREMENTS_ALGORITHMS.md).

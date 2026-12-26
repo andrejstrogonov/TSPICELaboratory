@@ -1,0 +1,42 @@
+@startuml 17_deployment
+title TSPICE Laboratory — сборка и развёртывание
+!theme plain
+skinparam monochrome true
+skinparam shadowing false
+skinparam componentStyle rectangle
+
+node "Машина разработчика / CI-агент" {
+  component "cargo build --release" as BUILD
+  component "cargo test / clippy / fmt" as TEST
+  component "Inno Setup\ninstaller.iss" as ISS
+  component "Dockerfile.ci\nDebian + Xvfb" as DOCKER
+}
+
+node "Jenkins" {
+  component "Jenkinsfile\nfmt → clippy → test → build\n→ docker → smoke → deploy" as JENKINS
+}
+
+node "Nexus" {
+  component "RAW repository\nобраз + бинарник + статусы" as NEXUS
+}
+
+node "Рабочая станция пользователя" {
+  component "tspice_laboratory.exe\nавтономный GUI" as APP
+  database "SQLite / Parquet / artifacts" as DATA
+  component "wgpu-адаптер\nGPU или CPU-fallback" as GPU
+}
+
+node "Docker host" {
+  component "tspice-lab-prod\nheadless smoke" as PROD
+}
+
+TEST --> BUILD
+BUILD --> ISS : setup.exe
+BUILD --> DOCKER : runtime image
+JENKINS --> BUILD
+JENKINS --> NEXUS : публикация (опционально)
+JENKINS --> PROD : локальный deploy
+ISS --> APP : установка
+APP --> DATA
+APP --> GPU
+@enduml

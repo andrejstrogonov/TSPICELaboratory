@@ -1,0 +1,97 @@
+@startuml 05_domain_classes
+title TSPICE Laboratory — доменные классы
+!theme plain
+skinparam monochrome true
+skinparam shadowing false
+skinparam classAttributeIconSize 0
+
+enum DeviceKind {
+  planar_mosfet
+  fd_soi
+  finfet
+  gaa_nanosheet
+  gaa_nanowire
+  tfet
+  hemt
+  memristor
+  memtransistor
+  cad_custom
+}
+
+class Device {
+  +name: String
+  +kind: DeviceKind
+  +epsilon_r: f64
+  +epsilon_r_ox: f64
+  +electron_mobility_cm2_vs: f64
+  +hole_mobility_cm2_vs: f64
+  +bandgap_ev: f64
+  +doping_cm3: f64
+  +tox_nm: f64
+  +width_um: f64
+  +length_um: f64
+  +body_thickness_nm: f64
+  +substrate_thickness_um: f64
+  +temperature_k: f64
+  +geometry: HashMap<String, f64>
+  +memory params: R_on/R_off/V_set/V_reset...
+  +thermal_conductivity_w_mk: f64
+  +buried_oxide_nm: Option<f64>
+  +effective_width_um(): f64
+  +validate(): Result
+}
+
+class SweepConfig {
+  +vg_min_v / vg_max_v
+  +vd_min_v / vd_max_v
+  +vd_linear_v / vd_sat_v
+  +gate_points / drain_points
+  +channel_points / poisson_nodes
+  +use_gpu: bool
+}
+
+class CurveResult {
+  +kind: String
+  +label: String
+  +x_name / y_name
+  +x: Vec<f64>
+  +y: Vec<f64>
+}
+
+class FieldResult {
+  +values: Vec<f64>
+  +shape: [usize;3]
+  +backend: String
+  +metrics: Map
+  +description: String
+}
+
+class DeviceGeometry {
+  +kind / title
+  +lattice: LatticeSpec
+  +bounding_box_nm
+  +parameters: BTreeMap
+  +layers: Vec<GeometryLayer>
+  +validate(): Result
+}
+
+class Measurement {
+  +kind: String
+  +x / y: Vec<f64>
+  +label: String
+  +columns: HashMap
+}
+
+class StlMesh {
+  +triangles
+  +bounds
+}
+
+Device --> DeviceKind
+Device --> SweepConfig : расчёт
+SweepConfig --> CurveResult
+SweepConfig --> FieldResult
+Device --> DeviceGeometry : каталог
+Device --> Measurement : импорт
+Device --> StlMesh : CAD
+@enduml

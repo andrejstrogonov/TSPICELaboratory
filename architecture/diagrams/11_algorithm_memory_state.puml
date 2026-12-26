@@ -1,0 +1,23 @@
+@startuml 11_algorithm_memory_state
+title A-4 · State-ODE памяти (мемристор / мемтранзистор)
+!theme plain
+skinparam monochrome true
+skinparam shadowing false
+
+start
+:Вход: параметры памяти\nactive_layer · R_on/R_off · V_set/V_reset\nEa · initial_state · relaxation · gate_coupling;
+:Bipolar sweep напряжения;
+repeat
+  :Состояние x(t) ∈ [0,1]\n(окно Biolek / релаксация);
+  if (мемтранзистор?) then (да)
+    :Сдвиг порога по x(t)\nи gate coupling;
+  endif
+  :R(x), I(t);
+  :Шаг интегрирования ОДУ;
+repeat while (sweep не завершён)
+:Петля I–V и R–time;
+:Метрики: R_on/R_off, V_set/V_reset,\nплощадь и ширина петли;
+:Поля переноса: hopping-ток и миграция вакансий;
+:CurveResult[] + summary;
+stop
+@enduml

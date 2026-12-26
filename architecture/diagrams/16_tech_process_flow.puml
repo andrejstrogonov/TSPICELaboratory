@@ -1,0 +1,26 @@
+@startuml 16_tech_process_flow
+title Технологический контур: операция → маршрут → джоба → PDK
+!theme plain
+skinparam monochrome true
+skinparam shadowing false
+
+start
+:Материалы и подложка\n(materials · substrate_presets);
+:Операции\n(37 видов · 10 категорий);
+:Маршрут\n(route_steps · step_order);
+:Партия\n(batch · wafer_count);
+:Джоба\nqueued → running;
+:Process-модель\nимплантация · диффузия/отжиг · окисление · топография · стресс;
+:Модель элемента и пластины\n(zone metrics · сводка);
+:Экстракция / curve metrics;
+:Экспорт\nVerilog-A · SPICE · JSON;
+:PDK\nVirtuoso / Tanner / ngspice / Qucs;
+:Артефакты + job_logs + artifacts;
+if (TSPICE_JENKINS_URL задан?) then (да)
+  :REST-триггер Jenkins;
+else (нет)
+  :Встроенный раннер;
+endif
+:Статус success/failed;
+stop
+@enduml

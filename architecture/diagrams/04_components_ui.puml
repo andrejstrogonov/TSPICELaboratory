@@ -1,0 +1,29 @@
+@startuml 04_components_ui
+title TSPICE Laboratory — компоненты GUI (C4 L3)
+!theme plain
+skinparam monochrome true
+skinparam shadowing false
+skinparam componentStyle rectangle
+
+component "TspiceWorkbenchApp\nsrc/ui/src/app.rs" as APP {
+  component "Формы прибора\nDevice / геометрия" as FORM
+  component "Запуск расчётов\nRunAction" as RUN
+  component "Фоновые задачи\nBgJob + mpsc" as BG
+  component "Графики egui_plot" as PLOT
+  component "3D-поля\nсечения / ray marching" as VIEW3D
+  component "Характеристики\ncharacteristics.rs" as CHAR
+  component "Экспорт\nexport_ui.rs" as EXP
+}
+
+component "volume_view.rs\nwgpu (feature gpu-volume)" as VOL
+component "tspice_solver::engine" as ENGINE
+component "tspice_export" as EXPORT
+
+FORM --> RUN
+RUN --> BG
+BG --> ENGINE
+PLOT --> CHAR
+VIEW3D --> VOL
+EXP --> EXPORT
+CHAR --> ENGINE
+@enduml

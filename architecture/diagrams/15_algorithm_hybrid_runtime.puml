@@ -1,0 +1,34 @@
+@startuml 15_algorithm_hybrid_runtime
+title A-9/A-10 · Гибридная маршрутизация, compute-control и производные
+!theme plain
+skinparam monochrome true
+skinparam shadowing false
+left to right direction
+
+actor "UI\nRunAction" as UI
+rectangle "hybrid_runtime\nдиспетчер семейства" as HYB
+rectangle "compute_control\nCPU/GPU, профиль, схема" as CC
+rectangle "system_scan\nCPU · RAM · GPU" as SCAN
+rectangle "A-3 reduced PDE" as PDE
+rectangle "A-4 memory ODE" as MEM
+rectangle "S10 behavioral" as S10
+rectangle "A-1 FEM" as FEM
+rectangle "A-2 Quantum-Poisson" as QP
+rectangle "GpuRuntime\nwgpu + WGSL" as GPU
+rectangle "CPU fallback" as CPU
+rectangle "gradient_comparison\nчисленные / AD / символьные / нейро" as GRAD
+
+UI --> HYB
+HYB --> PDE
+HYB --> MEM
+HYB --> S10
+HYB --> FEM
+HYB --> QP
+CC --> SCAN
+CC --> HYB
+FEM --> GPU
+FEM --> CPU
+QP --> GPU
+QP --> CPU
+GRAD --> HYB
+@enduml

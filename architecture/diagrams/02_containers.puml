@@ -1,0 +1,36 @@
+@startuml 02_containers
+title TSPICE Laboratory — контейнеры (C4 L2)
+!theme plain
+skinparam monochrome true
+skinparam shadowing false
+skinparam componentStyle rectangle
+
+package "tspice_laboratory.exe" {
+  component "tspice_ui\neframe/egui 0.27\negui_plot" as UI
+  component "tspice_solver\nengine · маршрутизация · python/onnx (feature)" as SOLVER
+  component "tspice_domain\nDevice · geometry · io · parquet" as DOMAIN
+  component "tspice_physics\nFEM · Quantum-Poisson · PDE · память · TCAD · GPU" as PHYS
+  component "tspice_neural_gpu\nburn 0.20 (autodiff + wgpu)" as NN
+  component "tspice_tech\nSQLite · process · PDK · runner" as TECH
+  component "tspice_export\nвектор/растр · графики · поля" as EXPORT
+}
+
+database "SQLite\nrusqlite (bundled)" as DB
+folder "Каталог данных\ndata/ или %LocalAppData%\nTSPICE Laboratory\data" as DATA
+cloud "wgpu-адаптер\nDX12/Vulkan" as GPU
+
+UI --> SOLVER
+UI --> EXPORT
+SOLVER --> DOMAIN
+SOLVER --> PHYS
+SOLVER --> NN
+SOLVER --> TECH
+PHYS --> DOMAIN
+TECH --> DOMAIN
+TECH --> PHYS
+TECH --> DB
+TECH --> DATA
+UI --> DATA
+PHYS --> GPU
+NN --> GPU
+@enduml

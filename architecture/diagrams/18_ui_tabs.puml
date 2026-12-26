@@ -1,0 +1,47 @@
+@startuml 18_ui_tabs
+title TSPICE Laboratory — вкладки и потоки UI
+!theme plain
+skinparam monochrome true
+skinparam shadowing false
+left to right direction
+
+rectangle "TspiceWorkbenchApp" {
+  component "Лаборатория" as LAB
+  component "Операции" as OPS
+  component "Маршруты" as ROUTES
+  component "Партии" as BATCH
+  component "Джобы" as JOBS
+  component "Расчёт пластины / элемента" as CALC
+  component "Материалы" as MAT
+  component "PDK / Слои PDK" as PDK
+  component "Пресеты подложек" as PRESET
+  component "Решётка / Parquet" as LAT
+  component "Дефекты" as DEF
+  component "Сканер ПК" as SCAN
+  component "Нейросети (Rust)" as NN
+  component "Тест-ячейки" as CELLS
+}
+
+LAB --> ENGINE : характеристики · FEM · Quantum
+LAB --> EXPORT : графики · поля
+LAT --> GPU : решётка/дефекты
+NN --> GPU : U-Net/GNN
+OPS --> DB
+ROUTES --> DB
+BATCH --> DB
+JOBS --> RUNNER
+CALC --> RUNNER
+MAT --> DB
+PDK --> DB
+PRESET --> DB
+DEF --> GPU
+SCAN --> SYS
+CELLS --> DB
+
+component "engine" as ENGINE
+component "tspice_export" as EXPORT
+component "SQLite" as DB
+component "tech::runner" as RUNNER
+component "wgpu" as GPU
+component "system_scan" as SYS
+@enduml

@@ -1,0 +1,32 @@
+@startuml 08_algorithm_fem
+title A-1 · 3D FEM: тепло и квазистатическая электрика
+!theme plain
+skinparam monochrome true
+skinparam shadowing false
+
+start
+:Вход: Device + рабочая точка (Vg, Vd, Id)\n+ grid_shape;
+if (Тепловая задача?) then (да)
+  :Q = Vds·Id в канале;\nДирихле T = T_amb на внешних гранях;
+else (электрика)
+  :Дирихле V_src / V_dr / V_gate;\n∂V/∂n = 0 на прочих гранях;
+endif
+:Тетраэдральная сетка\nсо сгущением у канала/затвора/слоёв;
+:Сборка разреженной матрицы K;
+if (wgpu-адаптер + shader-f64?) then (да)
+  :GPU FP64 matvec / CG;
+else (нет)
+  :CPU (sprs/CG);
+endif
+if (OOM или потеря адаптера?) then (да)
+  :Очистка буферов;\nCPU-fallback;
+endif
+:Решение;
+if (тепло) then (да)
+  :T(x,y,z) · TMAX · ΔT · RTH;
+else (электрика)
+  :φ(x,y,z) · |E| · C_geo · энергия;\nаналитическая карта |B| (Био–Савар);
+endif
+:FieldResult + backend + metrics;
+stop
+@enduml

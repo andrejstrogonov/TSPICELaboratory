@@ -1,0 +1,79 @@
+@startuml 03_components_solver
+title TSPICE Laboratory — компоненты вычислительного ядра (C4 L3)
+!theme plain
+skinparam monochrome true
+skinparam shadowing false
+skinparam componentStyle rectangle
+
+package "tspice_solver::engine (фасад)" {
+  [solve_pde_characteristics] as PDE
+  [solve_memory_characteristics] as MEM
+  [solve_memory_transport_fields] as MEMT
+  [solve_behavioral_characteristics] as S10
+  [solve_steady_thermal] as TH
+  [solve_quasistatic_electric_field] as EL
+  [solve_quantum_charge_distribution] as QN
+  [solve_quantum_fields] as QF
+  [extract_compact_model] as EXT
+  [generate_memory_verilog_a] as VA
+  [measurement_to_idvg_sweeps] as MEAS
+}
+
+package "physics::analysis" {
+  [reduced_pde] as RPDE
+  [extraction] as EXTR
+  [verification] as VER
+  [gradient_comparison] as GRAD
+  [yield_mc] as YMC
+}
+
+package "physics::device" {
+  [memory_state] as MSTATE
+  [memory_transport] as MTRANS
+  [rlc_load] as RLC
+  [test_cells] as CELLS
+}
+
+package "physics::quantum / tcad" {
+  [quantum_poisson] as QP
+  [negf] as NEGF
+  [tcad FVM/MNA/trajectory] as TCAD
+}
+
+package "physics::fem / gpu" {
+  [fem (Лаплас, тепло)] as FEM
+  [GpuRuntime (wgpu, WGSL)] as GPU
+  [field_render / volume_render] as RENDER
+}
+
+package "physics::runtime" {
+  [hybrid_runtime] as HYB
+  [compute_control] as CC
+  [system_scan] as SCAN
+}
+
+PDE --> RPDE
+MEM --> MSTATE
+MEMT --> MTRANS
+S10 --> GRAD
+TH --> FEM
+EL --> FEM
+QN --> QP
+QF --> QP
+EXT --> EXTR
+EXT --> MEAS
+VA --> VER
+QN --> GPU
+TH --> GPU
+EL --> GPU
+HYB --> PDE
+HYB --> MEM
+HYB --> S10
+HYB --> TH
+HYB --> EL
+HYB --> QN
+CC --> SCAN
+CC --> GPU
+FEM --> GPU
+QP --> GPU
+@enduml

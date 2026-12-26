@@ -1,0 +1,23 @@
+@startuml 14_algorithm_gnn
+title A-8 · Графовая сеть, PINN и quality gates
+!theme plain
+skinparam monochrome true
+skinparam shadowing false
+
+start
+:Меш / TCAD-состояние / параметрические точки;
+:GraphMeshEncoder\nузлы: координаты, материал, ε, μ, N_D/N_A, границы;\nрёбра: тетраэдры / k-NN;\nглобальный u = (Vg,Vd,Vb,T,family);
+:SemiconductorGnn\nmessage passing (SiLU/tanh, LayerNorm);
+:Декодеры:\nузловые поля (ψ,n,p,T) и интегралы (Id,Qg,Qd,Qs);
+:PhysicsInformedLoss\nαL_data + βL_Poisson + γL_continuity + δL_BC + ζL_charge;
+:compute_iv_jacobian\ngm · gds · gmb · Cgg · Cgd;
+:check_iv_quality_gates\nмонотонность · C² · ложные экстремумы;
+if (гейт пройден?) then (да)
+  :prepare_warm_start\nψ0, n0, p0, T0;
+  :Суррогат ускоряет физический решатель;
+else (нет)
+  :Прямой физический расчёт\n(суррогат не используется);
+endif
+:Метрики и журнал;
+stop
+@enduml

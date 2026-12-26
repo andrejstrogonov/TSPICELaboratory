@@ -1,0 +1,18 @@
+@startuml 10_algorithm_reduced_pde
+title A-3 · Reduced-order PDE: Id–Vg, Id–Vd, Cgg
+!theme plain
+skinparam monochrome true
+skinparam shadowing false
+
+start
+:Вход: MOS-семейство + SweepConfig;
+:Batch 1D Poisson\n(трёхдиагональный решатель);
+:Поверхностный потенциал и заряд;
+:Интеграл плавного канала (GCA)\n→ Id(Vg, Vd);
+:Семейство Id–Vd\n(4 выходные кривые);
+:Cgg = dQg/dVg;
+:Метрики: VTH, SS, gm, Ion/Ioff;
+:Маршрут backend: CPU batch / GPU (use_gpu);
+:CurveResult[] + diagnostics;
+stop
+@enduml

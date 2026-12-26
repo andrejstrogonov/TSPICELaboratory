@@ -1,0 +1,28 @@
+@startuml 12_algorithm_extraction_verification
+title A-5/A-6/S10 · Экстракция, поведенческая ВАХ и верификация
+!theme plain
+skinparam monochrome true
+skinparam shadowing false
+
+start
+:Кривые Id–Vg / Id–Vd / C–V;
+if (семейство?) then (TFET/HEMT)
+  :S10 поведенческая B-source\nsymbolic + bytecode;
+else (MOS/FinFET/GAA/CAD)
+  :A-3 reduced PDE или импорт измерений;
+endif
+:Стартовые точки: max gm, экстраполяция VTH;
+:Дифференцированная ошибка\n(log10 в подпороге, % над порогом);
+:least_squares / пошаговый фиттинг;
+:Стратегия карты:\n  Planar/FD-SOI → BSIM4 LEVEL 54/14\n  FinFET/GAA → LEVEL 72\n  TFET/HEMT/CAD → поведенческий .subckt;
+:Curve metrics (SS, gm, Ron, gds, Cgg...);
+if (модель памяти?) then (да)
+  :Генерация Verilog-A;
+else (нет)
+  :SPICE / JSON-отчёт;
+endif
+:VerificationPipeline (A-6)\nOpenVAF → ngspice → Micro-Cap\nчерез trait-адаптеры;
+:Валидатор гистерезиса\n(площадь, «восьмёрка», отклонение);
+:Артефакты + JSON + SQLite;
+stop
+@enduml
